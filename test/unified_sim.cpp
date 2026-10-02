@@ -76,6 +76,8 @@ struct Options {
     double vbias = 0.0; int debias = 0;
     double twlow = -1;   // air-data low-airspeed pull time [s]
     double afrz = -1;    // air-data along-track freeze threshold [m/s^2]
+    double rrec = -1;    // air-data gate recovery time [s] (0: never)
+    double drel = -1;    // reserve_x release at this reference deceleration [m/s^2] (0: never)
    // injected vertical-velocity bias [m/s] (PX4's, measured +-0.09-0.15); remove it
    // gust-statistics averaging / slow-mean times [s]
     int jit = 0, mdelay = 0;   // jit: odometry sampled off the control tick, transport U(4,13) ms (SITL-measured);
@@ -144,6 +146,8 @@ Options parse(int argc, char **argv) {
         else if (k == "vbias") { o.vbias = std::stod(v); }
         else if (k == "twlow") { o.twlow = std::stod(v); }
         else if (k == "afrz") { o.afrz = std::stod(v); }
+        else if (k == "rrec") { o.rrec = std::stod(v); }
+        else if (k == "drel") { o.drel = std::stod(v); }
         else if (k == "debias") { o.debias = std::stoi(v); }
         else if (k == "tmean") { o.tmean = std::stod(v); }
         else if (k == "mdelay") { o.mdelay = std::stoi(v); }
@@ -325,6 +329,8 @@ int main(int argc, char **argv) {
     if (o.tcov > 0) { cfg.air.tau_cov = o.tcov; }
     if (o.twlow >= 0) { cfg.air.tau_wlow = o.twlow; }
     if (o.afrz >= 0) { cfg.air.a_freeze = o.afrz; }
+    if (o.rrec >= 0) { cfg.air.reject_recovery_s = o.rrec; }
+    if (o.drel >= 0) { cfg.config.reserve_decel_release = o.drel; }
     if (o.tmean > 0) { cfg.air.tau_mean = o.tmean; }
     if (o.p0kt >= 0) { cfg.air.p0_kt = o.p0kt; }
     if (o.p0b >= 0) { cfg.air.p0_bias = o.p0b; }
@@ -547,6 +553,7 @@ int main(int argc, char **argv) {
     double energy = 0.0;
     for (auto &kv : stats) { energy += kv.second.power * 0.01; }
     std::printf("  ENERGY %.0f J, mean power %.1f W\n", energy, energy / Ttot);
+    std::printf("  AIRDATA rejected %d, gate recoveries %d\n", C.airData().rejected(), C.airData().recoveries());
     if (!ctl_us.empty()) {
         std::sort(ctl_us.begin(), ctl_us.end());
         std::printf("  CONTROLLER %.0f us median, %.0f us p99, %.0f us max per 10 ms cycle\n", ctl_us[ctl_us.size() / 2],

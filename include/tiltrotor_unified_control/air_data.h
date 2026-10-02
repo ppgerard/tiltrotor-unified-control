@@ -51,6 +51,14 @@ struct AirDataConfig {
     double wind_max = 15.0;    // bound on |w| [m/s]
     double bias_max = 6.0;     // bound on |b| [N]
     double nis_gate = 25.0;    // reject a measurement with NIS above this
+    // The gate must not be a one-way door. In SITL turbulence (2 Oct) the wind estimate
+    // drifted 3 m/s at hover (unobservable there), and as speed built the innovation grew
+    // until EVERY measurement was rejected: the estimate froze at +4.9 m/s against a true
+    // -0.7 while the model's vertical residual reached -35 N, and the aircraft sank 7 m.
+    // (Replayed with the TRUE wind the model's residual stayed within +-2 N: the model was
+    // right, the gate locked the estimator out.) After reject_recovery_s of continuous
+    // rejection, the wind covariance is reopened and the measurement accepted.
+    double reject_recovery_s = 0.3;   // [s] (0: never recover, the old behaviour)
     double tau_mean = 10.0;    // slow mean of the wind [s]
     double tau_cov = 8.0;      // gust-covariance averaging [s]
     double converged_var = 2.0;   // horizontal wind variance below which the gust statistics run [m^2/s^2]
@@ -133,6 +141,8 @@ public:
         sigma_raw_ = sigma_;
         initialised_ = false;
         rejected_ = 0;
+        recoveries_ = 0;
+        reject_time_ = 0.0;
     }
 
     // a_spf_b: measured specific force, body FLU [m/s^2]. v_W: ground velocity.
@@ -200,8 +210,28 @@ public:
         const Mat3 S = H * P_ * H.transpose() + Rm;
         const Mat3 S_inv = S.inverse();
         nis_ = nu.dot(S_inv * nu);
-        if (nis_ < cfg_.nis_gate || !initialised_) {
-            const Eigen::Matrix<double, N, 3> K = P_ * H.transpose() * S_inv;
+        bool accept = nis_ < cfg_.nis_gate || !initialised_;
+        Mat3 S_use_inv = S_inv;
+        if (accept) {
+            reject_time_ = 0.0;
+        } else {
+            reject_time_ += dt;
+            if (cfg_.reject_recovery_s > 0.0 && reject_time_ >= cfg_.reject_recovery_s) {
+                // Recovery: decorrelate the mean wind and reopen its covariance.
+                const Vec3 p0(cfg_.p0_xy * cfg_.p0_xy, cfg_.p0_xy * cfg_.p0_xy, 1.0);
+                for (int i = 0; i < 3; ++i) {
+                    const double d = std::max(P_(i, i), p0(i));
+                    P_.row(i).setZero(); P_.col(i).setZero(); P_(i, i) = d;
+                }
+                S_use_inv = (H * P_ * H.transpose() + Rm).inverse();
+                trend_init_ = false;   // the trend held the wrong estimate too
+                reject_time_ = 0.0;
+                ++recoveries_;
+                accept = true;
+            }
+        }
+        if (accept) {
+            const Eigen::Matrix<double, N, 3> K = P_ * H.transpose() * S_use_inv;
             const VecN dx = K * nu;
             Vec3 dwm = dx.head<3>();
             const double vh = v_W.head<2>().norm();
@@ -276,6 +306,7 @@ public:
     Mat3 covariance() const { return P_.topLeftCorner<3, 3>(); }
     double nis() const { return nis_; }
     int rejected() const { return rejected_; }
+    int recoveries() const { return recoveries_; }
     // Overrides the gust covariance (a test, or a known turbulence level).
     void setGustCovariance(const Mat3 &s) { sigma_ = s; sigma_raw_ = s; }
 
@@ -293,6 +324,8 @@ private:
     Mat3 sigma_raw_ = Mat3::Identity() * 0.01;
     double nis_ = 0.0;
     int rejected_ = 0;
+    int recoveries_ = 0;
+    double reject_time_ = 0.0;
     bool initialised_ = false;
 };
 

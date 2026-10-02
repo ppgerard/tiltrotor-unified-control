@@ -75,6 +75,14 @@ struct ConfigSolverConfig {
     double reserve_k = 2.5;       // reserve = k * gust-force std
     double reserve_min = 0.0;     // [N]
     double reserve_max = 10.0;    // [N]
+    // The along-body-x reserve keeps the rotor force R_x forward of the backward-tilt
+    // stop. A commanded deceleration needs exactly that force for braking: with a 5 N
+    // reserve and ~20 N of rotor lift the rotors could not brake at all (Fp_x >= +2.6 N),
+    // so braking came from pitching the wing up into stall (SITL and offline, 20 m/s ->
+    // 0). The known demand outranks the gust margin: R_x is released in proportion to
+    // the reference's along-track deceleration, fully at reserve_decel_release.
+    double reserve_decel_release = 0.0;   // [m/s^2] (0: never release). REJECTED (2 Oct): offline the
+                                          // 20 m/s deceleration got WORSE (rms 24 -> 27 cm, worst 88 -> 106).
     double yaw_tilt_margin = 4.0 * M_PI / 180.0;   // differential tilt kept for yaw, minimum
     double yaw_tilt_margin_max = 25.0 * M_PI / 180.0;
     double yaw_margin_gain = 1.3;   // margin = gain * asin(|Mz| / (T_front * arm)), see setYawDemand
@@ -139,6 +147,8 @@ public:
     // at 8 m/s, against 1.7 N per m/s of side drag broadside). In hover the
     // commanded heading holds; in forward flight coordination takes over.
     void setReferenceSpeed(double v_ref) { v_ref_ = std::max(0.0, v_ref); }
+    // Along-track deceleration the reference commands [m/s^2] (>= 0).
+    void setReferenceDecel(double d) { decel_ref_ = std::max(0.0, d); }
 
     // The yaw moment the attitude loop needs [N m] and the front pair's total
     // thrust [N]. In hover yaw IS differential tilt, and the backward stop
@@ -217,6 +227,9 @@ public:
         reserve_x_ = reserve_z_ = 0.0;
         if (cfg_.reserve_enable) {
             reserve_x_ = std::clamp(cfg_.reserve_k * diag_.gust_force_std.x(), cfg_.reserve_min, cfg_.reserve_max);
+            if (cfg_.reserve_decel_release > 0.0) {
+                reserve_x_ *= std::clamp(1.0 - decel_ref_ / cfg_.reserve_decel_release, 0.0, 1.0);
+            }
             reserve_z_ = std::clamp(cfg_.reserve_k * diag_.gust_force_std.z(), cfg_.reserve_min, cfg_.reserve_max);
         }
         diag_.reserve_x = reserve_x_;
@@ -386,6 +399,7 @@ private:
     int wing_ = 0;
     bool initialised_ = false;
     double reserve_x_ = 0.0, reserve_z_ = 0.0, alpha_limit_ = 0.3;
+    double decel_ref_ = 0.0;
     double w_heading_ = 1.0, w_beta_ = 0.0, psi_ref_ = 0.0;
     double w_level_ = 3.0, w_alpha_ = 0.0;
     double yaw_margin_ = 4.0 * M_PI / 180.0;

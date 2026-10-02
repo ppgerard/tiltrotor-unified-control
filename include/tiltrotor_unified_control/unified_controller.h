@@ -379,6 +379,10 @@ public:
         }
         diag_.heading_offset = heading_offset_;
         solver_.setReferenceSpeed(v_r_.head<2>().norm());
+        {
+            const double vrh = v_r_.head<2>().norm();
+            solver_.setReferenceDecel(vrh > 0.5 ? -a_r_.head<2>().dot(v_r_.head<2>()) / vrh : 0.0);
+        }
         const Mat3 R_d = solver_.solve(F_cfg_lp_, v_air_lp_, sigma, x_act, psi_r_ + heading_offset_, hw,
                                        dt, &R_);
         diag_.mz_demand = mz_lp_;

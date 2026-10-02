@@ -93,6 +93,8 @@ public:
         cfg.air.v_obs = declare_parameter<double>("air_v_obs", 4.0);
         // ...and freeze the along-track wind update while the reference changes speed.
         cfg.air.a_freeze = declare_parameter<double>("air_a_freeze", 0.0);
+        // Re-open the wind estimate after this long of continuous gate rejection (0: never).
+        cfg.air.reject_recovery_s = declare_parameter<double>("air_reject_recovery", 0.3);
         cfg.direct_force = declare_parameter<bool>("direct_force", true);
         cfg.alloc.coupled_ailerons = declare_parameter<bool>("coupled_ailerons", true);
         heading_weight_ = declare_parameter<double>("heading_weight", -1.0);
@@ -219,6 +221,12 @@ private:
         controller_.setImu(a_spf_, omega_dot_, accel_fresh_);
         controller_.setReference(p_r_, v_r_, a_r_, psi_r_);
         const unified::Act &cmd = controller_.update();
+        if (controller_.airData().recoveries() != air_recoveries_) {
+            air_recoveries_ = controller_.airData().recoveries();
+            const Eigen::Vector3d w = controller_.airData().wind();
+            RCLCPP_WARN(get_logger(), "Air data: gate recovery #%d (estimate was locked out); wind now (%.1f, %.1f, %.1f) m/s.",
+                        air_recoveries_, w.x(), w.y(), w.z());
+        }
         publishActuators(cmd);
         publishDiagnostics(cmd);
     }
@@ -319,6 +327,7 @@ private:
     uint64_t odo_sample_us_ = 0;
     bool measured_delay_ = true;
     unified::VelocityDebias debias_;
+    int air_recoveries_ = 0;
     double max_delay_ = 0.08, fixed_delay_ = 0.01;
 
     rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
