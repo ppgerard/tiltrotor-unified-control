@@ -165,6 +165,10 @@ public:
         mz_air_signed_ = 0.0;
     }
 
+    // Prediction horizon for the latency compensation [s]: the age of the
+    // state sample at this cycle. The node sets it from the odometry's own
+    // timestamp; the fixed cfg.state_delay is the fallback.
+    void setStateDelay(double d) { cfg_.state_delay = d; }
     void setState(const Vec3 &p_W, const Vec3 &v_W, const Mat3 &R_WB, const Vec3 &omega_b) {
         p_meas_ = p_W; v_meas_ = v_W; R_ = R_WB; omega_ = omega_b;
     }

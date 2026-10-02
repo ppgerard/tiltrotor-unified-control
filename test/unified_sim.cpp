@@ -69,6 +69,9 @@ struct Options {
     double sigma_fixed = -1;
     double qw = -1, qwz = -1, p0w = -1;   // wind estimator process noise and initial std
     int ebias = -1, ekt = -1; double p0kt = -1;
+    int sdelay = 1; double cdelay = -1;   // odometry delay [steps]; controller's state_delay [s]
+    int jit = 0, mdelay = 0;   // jit: odometry sampled off the control tick, transport U(4,13) ms (SITL-measured);
+                               // mdelay: the controller predicts over each sample's ACTUAL age (the node does)
     double p0b = -1, rz = -1, qb = -1, wrate = -1, tauwxy = -1; int gdob = -1, gstate = -1; double gdev = -1, trate = -1;   // gust intensity the reserve is designed for, applied ALWAYS (non-adaptive baseline)   // allocator wrench weights "Fx,Fy,Fz,Mx,My,Mz"
     std::string csv;
 };
@@ -126,6 +129,10 @@ Options parse(int argc, char **argv) {
         else if (k == "p0w") { o.p0w = std::stod(v); }
         else if (k == "ebias") { o.ebias = std::stoi(v); }
         else if (k == "ekt") { o.ekt = std::stoi(v); }
+        else if (k == "sdelay") { o.sdelay = std::max(1, std::stoi(v)); }
+        else if (k == "cdelay") { o.cdelay = std::stod(v); }
+        else if (k == "jit") { o.jit = std::stoi(v); }
+        else if (k == "mdelay") { o.mdelay = std::stoi(v); }
         else if (k == "p0kt") { o.p0kt = std::stod(v); }
         else if (k == "p0b") { o.p0b = std::stod(v); }
         else if (k == "rz") { o.rz = std::stod(v); }
@@ -279,7 +286,7 @@ int main(int argc, char **argv) {
 
     UnifiedConfig cfg;
     cfg.dt = dt_ctl;
-    cfg.state_delay = 0.010;   // the odometry delay below
+    cfg.state_delay = o.cdelay >= 0 ? o.cdelay : 0.010 * o.sdelay;   // the odometry delay below
     cfg.direct_force = o.direct;
     cfg.config.reserve_enable = o.reserve;
     cfg.alloc.coupled_ailerons = o.ail_coupled != 0;
@@ -334,6 +341,11 @@ int main(int argc, char **argv) {
     std::normal_distribution<double> N(0.0, 1.0);
     auto n3 = [&](double s) { return Vec3(s * N(nrng), s * N(nrng), s * N(nrng)); };
     std::deque<Meas> delay;
+    struct Pending { double ts, td; Meas m; };
+    std::deque<Pending> pend;
+    Meas last_meas; double last_ts = -1.0, last_td = -1.0;
+    std::uniform_real_distribution<double> U(0.004, 0.013);
+    int k_odo = 7;   // odometry phase: 3 ms after the control tick
     Vec3 gyro_prev = Vec3::Zero(), wdot_f = Vec3::Zero(), wdot_f2 = Vec3::Zero();
     const double a30 = 1.0 - std::exp(-dt_sim * 2 * M_PI * 30.0);
 
@@ -359,8 +371,28 @@ int main(int argc, char **argv) {
         wdot_f2 += a30 * (wdot_f - wdot_f2);
         gyro_prev = gyro;
 
+        auto sample = [&]() {
+            Meas mm;
+            mm.p = P.p + n3(0.01 * o.noise * o.nz_pos);
+            mm.v = P.v + n3(0.02 * o.noise * o.nz_vel);
+            mm.R = P.q.toRotationMatrix() * Eigen::AngleAxisd(0.003 * o.noise * o.nz_att * N(nrng), Vec3::UnitX()).toRotationMatrix();
+            mm.omega = gyro;
+            mm.a_spf = P.a_spf + n3(0.3 * o.noise * o.nz_acc);
+            mm.omega_dot = wdot_f2;
+            return mm;
+        };
+        if (o.jit && ++k_odo >= 10) {   // PX4 publishes at 100 Hz, unsynchronised with the node's timer
+            k_odo = 0;
+            last_td = std::max(last_td, t + U(nrng));   // DDS delivers in order
+            pend.push_back({t, last_td, sample()});
+        }
         if (++k_ctl < 10) { continue; }
         k_ctl = 0;
+        if (o.jit) {
+            while (!pend.empty() && pend.front().td <= t + 1e-9) { last_meas = pend.front().m; last_ts = pend.front().ts; pend.pop_front(); }
+            if (last_ts < 0.0) { continue; }
+            if (o.mdelay) { C.setStateDelay(t - last_ts); }
+        }
         Meas mm;
         mm.p = P.p + n3(0.01 * o.noise * o.nz_pos);
         mm.v = P.v + n3(0.02 * o.noise * o.nz_vel);
@@ -368,8 +400,8 @@ int main(int argc, char **argv) {
         mm.omega = gyro;
         mm.a_spf = P.a_spf + n3(0.3 * o.noise * o.nz_acc);
         mm.omega_dot = wdot_f2;
-        delay.push_back(mm);
-        if (delay.size() < 2) { continue; }
+        if (o.jit) { mm = last_meas; delay.push_back(mm); } else { delay.push_back(mm); }
+        if (!o.jit && delay.size() < static_cast<size_t>(o.sdelay) + 1) { continue; }
         const Meas d = delay.front();
         delay.pop_front();
 

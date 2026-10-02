@@ -72,6 +72,15 @@ public:
         unified::UnifiedConfig cfg;
         cfg.dt = 0.01;
         cfg.state_delay = declare_parameter<double>("state_delay", 0.01);
+        // Predict over the MEASURED age of each odometry sample (now minus its
+        // timestamp_sample; the uXRCE-DDS client time-syncs PX4 stamps to this
+        // clock). Measured in SITL: 15-22 ms median, 5-38 ms p5-p95, against
+        // the fixed 10 ms -- the aircraft flew ~v*(age-10 ms) ahead of the
+        // reference in cruise. state_delay is the fallback when the age is
+        // implausible (no timesync).
+        measured_delay_ = declare_parameter<bool>("measured_delay", true);
+        max_delay_ = declare_parameter<double>("max_delay", 0.08);
+        fixed_delay_ = cfg.state_delay;
         cfg.config.reserve_enable = declare_parameter<bool>("reserve_enable", true);
         cfg.direct_force = declare_parameter<bool>("direct_force", true);
         cfg.alloc.coupled_ailerons = declare_parameter<bool>("coupled_ailerons", true);
@@ -185,6 +194,15 @@ private:
             RCLCPP_INFO(get_logger(), "Airborne: observers and integral released.");
         }
         controller_.setGrounded(!airborne_);
+        if (measured_delay_) {
+            const double age = 1e-6 * (static_cast<double>(now().nanoseconds() / 1000) - static_cast<double>(odo_sample_us_));
+            const bool ok = std::isfinite(age) && age >= 0.0 && age <= max_delay_;
+            controller_.setStateDelay(ok ? age : fixed_delay_);
+            if (!ok) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                                     "Odometry age %.1f ms implausible (no timesync?): fixed %.0f ms delay.", 1e3 * age, 1e3 * fixed_delay_);
+            }
+        }
         controller_.setState(p_, v_, R_, omega_);
         controller_.setImu(a_spf_, omega_dot_, accel_fresh_);
         controller_.setReference(p_r_, v_r_, a_r_, psi_r_);
@@ -287,6 +305,8 @@ private:
     bool have_odom_ = false, have_ref_ = false, accel_fresh_ = false, active_ = false, airborne_ = false;
     double z_engage_ = 0.0;
     uint64_t odo_sample_us_ = 0;
+    bool measured_delay_ = true;
+    double max_delay_ = 0.08, fixed_delay_ = 0.01;
 
     rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_sub_;
