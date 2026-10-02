@@ -79,6 +79,16 @@ struct AirDataConfig {
     // there, weighted by (1 - V_air/v_obs). A real steady wind keeps V_air above v_obs.
     double tau_wlow = 5.0;     // [s] (0: off). SITL turbulence: 306 -> 14 cm on the trap case
     double v_obs = 4.0;        // [m/s]
+    // ALONG-TRACK FREEZE: the trap is the wind estimate moving ALONG the direction of
+    // travel while the aircraft changes speed (SITL turbulence, 20 m/s: +2.6 -> +4.9 m/s
+    // against a true -0.7, rising at 1.5 m/s^2 while the aircraft accelerated at 2.4;
+    // the controller then saw 5-8 m/s of airspeed at 11-14 and sank 7 m). Real wind
+    // has no reason to accelerate with the aircraft, and the REFERENCE says when the
+    // speed is changing: while its tangential acceleration exceeds a_freeze, the
+    // along-track component of the mean-wind update is dropped. Cross-track and
+    // vertical keep updating; at constant speed (turns included) along-track resumes.
+    double a_freeze = 0.0;     // [m/s^2] (0: off). REJECTED (2 Oct): offline, a steady 5 m/s head/tailwind
+                               // then diverges (173-283 cm vs 2-5): a real wind must be allowed to correct.
     // GUST state: zero-mean, first-order Gauss-Markov. It lets the airspeed
     // follow gusts (the models need it) while the rate-limited MEAN cannot
     // follow the aircraft's own acceleration -- a gust that tried to would
@@ -128,7 +138,7 @@ public:
     // a_spf_b: measured specific force, body FLU [m/s^2]. v_W: ground velocity.
     // u: the modelled actuator state (the allocator's).
     void update(const Vec3 &a_spf_b, const Vec3 &v_W, const Mat3 &R, const Vec3 &omega_b,
-                const Act &u, double dt) {
+                const Act &u, double dt, const Vec3 &a_ref_W = Vec3::Zero()) {
         // ---- Predict ----
         MatN F = MatN::Identity();
         const double dz = std::exp(-dt / cfg_.tau_wz);
@@ -194,6 +204,14 @@ public:
             const Eigen::Matrix<double, N, 3> K = P_ * H.transpose() * S_inv;
             const VecN dx = K * nu;
             Vec3 dwm = dx.head<3>();
+            const double vh = v_W.head<2>().norm();
+            if (cfg_.a_freeze > 0.0 && vh > 1.0) {
+                const Eigen::Vector2d uh = v_W.head<2>() / vh;
+                if (std::abs(a_ref_W.head<2>().dot(uh)) > cfg_.a_freeze) {
+                    dwm.head<2>() -= dwm.head<2>().dot(uh) * uh;
+                    frozen_ = true;
+                } else { frozen_ = false; }
+            } else { frozen_ = false; }
             if (cfg_.wind_rate_max > 0.0 && dwm.norm() > cfg_.wind_rate_max * dt) {
                 dwm *= cfg_.wind_rate_max * dt / dwm.norm();
             }
@@ -253,6 +271,7 @@ public:
     const Vec3 &gust() const { return wg_; }
     const Vec3 &bias() const { return b_; }
     double thrustScale() const { return kt_; }
+    bool alongTrackFrozen() const { return frozen_; }
     const Mat3 &gustCovariance() const { return sigma_; }
     Mat3 covariance() const { return P_.topLeftCorner<3, 3>(); }
     double nis() const { return nis_; }
@@ -265,6 +284,7 @@ private:
     AirDataConfig cfg_;
     Vec3 wm_ = Vec3::Zero(), wg_ = Vec3::Zero(), b_ = Vec3::Zero();
     double kt_ = 0.0;
+    bool frozen_ = false;
     Vec3 trend_ = Vec3::Zero();
     bool trend_init_ = false;
     Vec3 w_slow_ = Vec3::Zero();

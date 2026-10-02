@@ -75,6 +75,7 @@ struct Options {
     double tcov = -1, tmean = -1;
     double vbias = 0.0; int debias = 0;
     double twlow = -1;   // air-data low-airspeed pull time [s]
+    double afrz = -1;    // air-data along-track freeze threshold [m/s^2]
    // injected vertical-velocity bias [m/s] (PX4's, measured +-0.09-0.15); remove it
    // gust-statistics averaging / slow-mean times [s]
     int jit = 0, mdelay = 0;   // jit: odometry sampled off the control tick, transport U(4,13) ms (SITL-measured);
@@ -142,6 +143,7 @@ Options parse(int argc, char **argv) {
         else if (k == "tcov") { o.tcov = std::stod(v); }
         else if (k == "vbias") { o.vbias = std::stod(v); }
         else if (k == "twlow") { o.twlow = std::stod(v); }
+        else if (k == "afrz") { o.afrz = std::stod(v); }
         else if (k == "debias") { o.debias = std::stoi(v); }
         else if (k == "tmean") { o.tmean = std::stod(v); }
         else if (k == "mdelay") { o.mdelay = std::stoi(v); }
@@ -322,6 +324,7 @@ int main(int argc, char **argv) {
     if (o.ekt >= 0) { cfg.air.estimate_thrust_scale = o.ekt != 0; }
     if (o.tcov > 0) { cfg.air.tau_cov = o.tcov; }
     if (o.twlow >= 0) { cfg.air.tau_wlow = o.twlow; }
+    if (o.afrz >= 0) { cfg.air.a_freeze = o.afrz; }
     if (o.tmean > 0) { cfg.air.tau_mean = o.tmean; }
     if (o.p0kt >= 0) { cfg.air.p0_kt = o.p0kt; }
     if (o.p0b >= 0) { cfg.air.p0_bias = o.p0b; }

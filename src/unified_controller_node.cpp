@@ -91,6 +91,8 @@ public:
         // observable (air_data.h). 0 disables.
         cfg.air.tau_wlow = declare_parameter<double>("air_tau_wlow", 5.0);
         cfg.air.v_obs = declare_parameter<double>("air_v_obs", 4.0);
+        // ...and freeze the along-track wind update while the reference changes speed.
+        cfg.air.a_freeze = declare_parameter<double>("air_a_freeze", 0.0);
         cfg.direct_force = declare_parameter<bool>("direct_force", true);
         cfg.alloc.coupled_ailerons = declare_parameter<bool>("coupled_ailerons", true);
         heading_weight_ = declare_parameter<double>("heading_weight", -1.0);

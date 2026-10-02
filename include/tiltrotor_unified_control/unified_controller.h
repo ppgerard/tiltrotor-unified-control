@@ -212,7 +212,7 @@ public:
         }
 
         // ---- Air data ----
-        if (imu_fresh_ && !grounded_) { air_.update(a_spf_, v_, R_, omega_, x_act, dt); }
+        if (imu_fresh_ && !grounded_) { air_.update(a_spf_, v_, R_, omega_, x_act, dt, a_r_); }
         const Vec3 wind = wind_override_ ? wind_true_ : Vec3(air_.wind());
         const Vec3 v_air_W = v_ - wind;
         const Vec3 v_air_b = R_.transpose() * v_air_W;
