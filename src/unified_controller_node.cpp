@@ -36,6 +36,7 @@
 
 #include "px4_offboard_lowlevel/common/px4_frame_conversions.h"
 #include "px4_offboard_lowlevel/unified/unified_controller.h"
+#include "px4_offboard_lowlevel/unified/velocity_debias.h"
 
 using namespace std::chrono_literals;
 using std::placeholders::_1;
@@ -79,6 +80,10 @@ public:
         // reference in cruise. state_delay is the fallback when the age is
         // implausible (no timesync).
         measured_delay_ = declare_parameter<bool>("measured_delay", true);
+        // PX4's reported velocity is biased (vz +-0.09-0.15 m/s per SITL run) where
+        // its position is not; the bias settles as a -b/Lambda position offset.
+        // Remove it against the position derivative (velocity_debias.h). 0 disables.
+        debias_ = unified::VelocityDebias(declare_parameter<double>("velocity_debias_tau", 1.0));
         max_delay_ = declare_parameter<double>("max_delay", 0.08);
         fixed_delay_ = cfg.state_delay;
         cfg.config.reserve_enable = declare_parameter<bool>("reserve_enable", true);
@@ -121,6 +126,7 @@ private:
         Eigen::Quaterniond q;
         px4_frames::eigenOdometryFromPX4Msg(msg, p_, q, v_, omega_);
         odo_sample_us_ = msg->timestamp_sample;
+        v_ = debias_.update(p_, v_, 1e-6 * static_cast<double>(msg->timestamp_sample));
         q.normalize();
         R_ = q.toRotationMatrix();
         have_odom_ = true;
@@ -306,6 +312,7 @@ private:
     double z_engage_ = 0.0;
     uint64_t odo_sample_us_ = 0;
     bool measured_delay_ = true;
+    unified::VelocityDebias debias_;
     double max_delay_ = 0.08, fixed_delay_ = 0.01;
 
     rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
