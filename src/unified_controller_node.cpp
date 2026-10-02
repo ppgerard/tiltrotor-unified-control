@@ -1,0 +1,308 @@
+// ROS 2 node for the unified (whole-envelope) controller of the T2 tiltrotor.
+//
+// The law itself is ROS-free (include/px4_offboard_lowlevel/unified/); this node
+// only moves data. In:  PX4 odometry, the accelerometer (sensor_combined), the
+// angular acceleration (vehicle_angular_velocity.xyz_derivative), the vehicle
+// status, and the reference on command/trajectory. Out: all nine actuators as
+// PX4 direct-actuator commands (actuator_motors, actuator_servos) in offboard,
+// plus a diagnostics vector for the recorders.
+//
+// Actuator mapping (gz T2 airframe 4047, CA_SV_CS_COUNT 4):
+//   actuator_motors[0..2]  rotor_0 (right front), rotor_1 (left front), tail;
+//                          throttle = (w - ec_min) / (ec_max - ec_min)
+//   actuator_servos[0..3]  left aileron, right aileron, elevator, rudder;
+//                          normalised = joint angle / surface_travel
+//   actuator_servos[4..5]  tilt of rotor_0, rotor_1; [-1, 1] over [tilt_min, tilt_max]
+// The real T2 has ONE aileron output (CA_SV_CS_COUNT 3, tilts on 3/4): set the
+// servo indices from parameters; the law already deflects the ailerons
+// antisymmetrically only.
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <memory>
+#include <string>
+
+#include <rclcpp/rclcpp.hpp>
+#include <px4_msgs/msg/actuator_motors.hpp>
+#include <px4_msgs/msg/actuator_servos.hpp>
+#include <px4_msgs/msg/offboard_control_mode.hpp>
+#include <px4_msgs/msg/sensor_combined.hpp>
+#include <px4_msgs/msg/vehicle_angular_velocity.hpp>
+#include <px4_msgs/msg/vehicle_odometry.hpp>
+#include <px4_msgs/msg/vehicle_status.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
+#include <trajectory_msgs/msg/multi_dof_joint_trajectory_point.hpp>
+
+#include "px4_offboard_lowlevel/common/px4_frame_conversions.h"
+#include "px4_offboard_lowlevel/unified/unified_controller.h"
+
+using namespace std::chrono_literals;
+using std::placeholders::_1;
+
+namespace {
+
+double yawOf(const Eigen::Quaterniond &q) {
+    const Eigen::Matrix3d R = q.toRotationMatrix();
+    return std::atan2(R(1, 0), R(0, 0));
+}
+
+}  // namespace
+
+class UnifiedControllerNode : public rclcpp::Node {
+public:
+    UnifiedControllerNode() : Node("unified_controller_node") {
+        // Topics (same names as the other laws' SITL configuration).
+        odom_topic_ = declare_parameter<std::string>("odometry_topic", "/fmu/out/vehicle_odometry");
+        status_topic_ = declare_parameter<std::string>("status_topic", "/fmu/out/vehicle_status_v1");
+        traj_topic_ = declare_parameter<std::string>("command_traj_topic", "command/trajectory");
+        // Output mapping.
+        ec_min_ = declare_parameter<double>("ec_min", 10.0);
+        ec_max_ = declare_parameter<double>("ec_max", 1139.0);
+        surface_travel_deg_ = declare_parameter<double>("surface_travel_deg", 45.0);
+        tilt_min_deg_ = declare_parameter<double>("tilt_min_deg", -7.0);
+        tilt_max_deg_ = declare_parameter<double>("tilt_max_deg", 90.0);
+        idx_ail_l_ = declare_parameter<int>("servo_ail_l", 0);
+        idx_ail_r_ = declare_parameter<int>("servo_ail_r", 1);
+        idx_elev_ = declare_parameter<int>("servo_elev", 2);
+        idx_rud_ = declare_parameter<int>("servo_rud", 3);
+        idx_tilt0_ = declare_parameter<int>("servo_tilt0", 4);
+        idx_tilt1_ = declare_parameter<int>("servo_tilt1", 5);
+        // Law configuration (defaults are the offline-validated ones).
+        unified::UnifiedConfig cfg;
+        cfg.dt = 0.01;
+        cfg.state_delay = declare_parameter<double>("state_delay", 0.01);
+        cfg.config.reserve_enable = declare_parameter<bool>("reserve_enable", true);
+        cfg.direct_force = declare_parameter<bool>("direct_force", true);
+        cfg.alloc.coupled_ailerons = declare_parameter<bool>("coupled_ailerons", true);
+        heading_weight_ = declare_parameter<double>("heading_weight", -1.0);
+        airborne_height_ = declare_parameter<double>("airborne_height", 0.3);
+        controller_.configure(cfg);
+        controller_.setHeadingWeight(heading_weight_);
+
+        const rmw_qos_profile_t qp = rmw_qos_profile_sensor_data;
+        const auto qos = rclcpp::QoS(rclcpp::QoSInitialization(qp.history, 5), qp);
+        odom_sub_ = create_subscription<px4_msgs::msg::VehicleOdometry>(
+            odom_topic_, qos, std::bind(&UnifiedControllerNode::onOdometry, this, _1));
+        status_sub_ = create_subscription<px4_msgs::msg::VehicleStatus>(
+            status_topic_, qos, std::bind(&UnifiedControllerNode::onStatus, this, _1));
+        accel_sub_ = create_subscription<px4_msgs::msg::SensorCombined>(
+            "/fmu/out/sensor_combined", qos, std::bind(&UnifiedControllerNode::onSensorCombined, this, _1));
+        wdot_sub_ = create_subscription<px4_msgs::msg::VehicleAngularVelocity>(
+            "/fmu/out/vehicle_angular_velocity", qos,
+            std::bind(&UnifiedControllerNode::onAngularVelocity, this, _1));
+        traj_sub_ = create_subscription<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>(
+            traj_topic_, 10, std::bind(&UnifiedControllerNode::onTrajectory, this, _1));
+
+        motors_pub_ = create_publisher<px4_msgs::msg::ActuatorMotors>("/fmu/in/actuator_motors", 10);
+        servos_pub_ = create_publisher<px4_msgs::msg::ActuatorServos>("/fmu/in/actuator_servos", 10);
+        offboard_pub_ = create_publisher<px4_msgs::msg::OffboardControlMode>("/fmu/in/offboard_control_mode", 10);
+        diag_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>("/unified/diag", 10);
+
+        offboard_timer_ = create_wall_timer(100ms, [this]() { publishOffboardMode(); });
+        control_timer_ = create_wall_timer(10ms, [this]() { step(); });
+        RCLCPP_INFO(get_logger(), "Unified controller: state_delay %.3f s, reserve %d, direct force %d, "
+                    "coupled ailerons %d, heading weight %.2f",
+                    cfg.state_delay, cfg.config.reserve_enable, cfg.direct_force, cfg.alloc.coupled_ailerons,
+                    heading_weight_);
+    }
+
+private:
+    void onOdometry(const px4_msgs::msg::VehicleOdometry::SharedPtr msg) {
+        Eigen::Quaterniond q;
+        px4_frames::eigenOdometryFromPX4Msg(msg, p_, q, v_, omega_);
+        odo_sample_us_ = msg->timestamp_sample;
+        q.normalize();
+        R_ = q.toRotationMatrix();
+        have_odom_ = true;
+        RCLCPP_INFO_ONCE(get_logger(), "First odometry.");
+    }
+    void onSensorCombined(const px4_msgs::msg::SensorCombined::SharedPtr msg) {
+        a_spf_ = px4_frames::rotateVectorFromToFRD_FLU(Eigen::Vector3d(
+            msg->accelerometer_m_s2[0], msg->accelerometer_m_s2[1], msg->accelerometer_m_s2[2]));
+        accel_fresh_ = true;
+        RCLCPP_INFO_ONCE(get_logger(), "First specific force.");
+    }
+    void onAngularVelocity(const px4_msgs::msg::VehicleAngularVelocity::SharedPtr msg) {
+        omega_dot_ = px4_frames::rotateVectorFromToFRD_FLU(
+            Eigen::Vector3d(msg->xyz_derivative[0], msg->xyz_derivative[1], msg->xyz_derivative[2]));
+        RCLCPP_INFO_ONCE(get_logger(), "First angular acceleration.");
+    }
+    void onStatus(const px4_msgs::msg::VehicleStatus::SharedPtr msg) {
+        const bool offboard = msg->nav_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD;
+        const bool armed = msg->arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+        const bool active = offboard && armed;
+        if (active && !active_) {
+            // Engage from the pad: rotors idle, nacelles up, surfaces centred.
+            unified::Act x0 = unified::Act::Zero();
+            x0.head<3>().setConstant(ec_min_);
+            controller_.setState(p_, v_, R_, omega_);
+            controller_.reset(x0);
+            z_engage_ = p_.z();
+            airborne_ = false;
+            RCLCPP_INFO(get_logger(), "Offboard + armed: unified controller engaged at z = %.2f m.", p_.z());
+        }
+        active_ = active;
+    }
+    void onTrajectory(const trajectory_msgs::msg::MultiDOFJointTrajectoryPoint &msg) {
+        if (msg.transforms.empty()) { return; }
+        const auto &tr = msg.transforms[0];
+        p_r_ = Eigen::Vector3d(tr.translation.x, tr.translation.y, tr.translation.z);
+        psi_r_ = yawOf(Eigen::Quaterniond(tr.rotation.w, tr.rotation.x, tr.rotation.y, tr.rotation.z));
+        v_r_.setZero();
+        a_r_.setZero();
+        if (!msg.velocities.empty()) {
+            v_r_ = Eigen::Vector3d(msg.velocities[0].linear.x, msg.velocities[0].linear.y, msg.velocities[0].linear.z);
+        }
+        if (!msg.accelerations.empty()) {
+            a_r_ = Eigen::Vector3d(msg.accelerations[0].linear.x, msg.accelerations[0].linear.y,
+                                   msg.accelerations[0].linear.z);
+        }
+        have_ref_ = true;
+    }
+
+    void publishOffboardMode() {
+        px4_msgs::msg::OffboardControlMode m;
+        m.position = false; m.velocity = false; m.acceleration = false;
+        m.attitude = false; m.body_rate = false; m.thrust_and_torque = false;
+        m.direct_actuator = true;
+        m.timestamp = now().nanoseconds() / 1000;
+        offboard_pub_->publish(m);
+    }
+
+    void step() {
+        if (!have_odom_) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Waiting for odometry on %s.", odom_topic_.c_str());
+            return;
+        }
+        if (!active_) { return; }
+        if (!have_ref_) {   // hold where engaged until a reference arrives
+            p_r_ = p_; v_r_.setZero(); a_r_.setZero(); psi_r_ = yawOf(Eigen::Quaterniond(R_));
+        }
+        // Airborne once the body has risen clear of the pad (latched).
+        if (!airborne_ && p_.z() - z_engage_ > airborne_height_) {
+            airborne_ = true;
+            RCLCPP_INFO(get_logger(), "Airborne: observers and integral released.");
+        }
+        controller_.setGrounded(!airborne_);
+        controller_.setState(p_, v_, R_, omega_);
+        controller_.setImu(a_spf_, omega_dot_, accel_fresh_);
+        controller_.setReference(p_r_, v_r_, a_r_, psi_r_);
+        const unified::Act &cmd = controller_.update();
+        publishActuators(cmd);
+        publishDiagnostics(cmd);
+    }
+
+    void publishActuators(const unified::Act &u) {
+        using unified::ActIdx;
+        const float nan = std::nanf("1");
+        px4_msgs::msg::ActuatorMotors mm;
+        const double span = ec_max_ - ec_min_;
+        for (int i = 0; i < 12; ++i) { mm.control[i] = nan; }
+        for (int i = 0; i < 3; ++i) {
+            const double thr = std::clamp((u(i) - ec_min_) / span, 0.0, 1.0);
+            mm.control[i] = std::isfinite(thr) ? static_cast<float>(thr) : 0.0f;
+        }
+        mm.reversible_flags = 0;
+        mm.timestamp = now().nanoseconds() / 1000;
+        mm.timestamp_sample = mm.timestamp;
+        motors_pub_->publish(mm);
+
+        px4_msgs::msg::ActuatorServos sm;
+        for (int i = 0; i < 8; ++i) { sm.control[i] = nan; }
+        auto surf = [&](double rad) {
+            const double n = rad * 180.0 / M_PI / surface_travel_deg_;
+            return static_cast<float>(std::isfinite(n) ? std::clamp(n, -1.0, 1.0) : 0.0);
+        };
+        auto tilt = [&](double rad) {
+            const double deg = std::clamp(rad * 180.0 / M_PI, tilt_min_deg_, tilt_max_deg_);
+            const double n = 2.0 * (deg - tilt_min_deg_) / (tilt_max_deg_ - tilt_min_deg_) - 1.0;
+            return static_cast<float>(std::isfinite(n) ? std::clamp(n, -1.0, 1.0) : 0.0);
+        };
+        if (idx_ail_l_ >= 0) { sm.control[idx_ail_l_] = surf(u(unified::AIL_L)); }
+        if (idx_ail_r_ >= 0) { sm.control[idx_ail_r_] = surf(u(unified::AIL_R)); }
+        if (idx_elev_ >= 0) { sm.control[idx_elev_] = surf(u(unified::ELEV)); }
+        if (idx_rud_ >= 0) { sm.control[idx_rud_] = surf(u(unified::RUD)); }
+        sm.control[idx_tilt0_] = tilt(u(unified::CHI0));
+        sm.control[idx_tilt1_] = tilt(u(unified::CHI1));
+        sm.timestamp = mm.timestamp;
+        sm.timestamp_sample = mm.timestamp;
+        servos_pub_->publish(sm);
+    }
+
+    // Layout (keep in step with tools/unified_record.py):
+    //  0 t | 1-3 p | 4-6 v | 7-9 p_r | 10-12 v_r | 13 psi_r | 14-16 e_R | 17-25 actuator cmd
+    //  26-34 actuator model state | 35-37 F_req | 38-40 F_d | 41-43 tau_d | 44-46 wind est
+    //  47 airspeed | 48 alpha | 49 beta | 50 Rx | 51 Rz | 52 sat | 53 grounded | 54-56 R_d euler
+    //  57-59 a_r | 60-62 Fp (config) | 63 heading offset
+    //  64 odometry timestamp_sample [s, PX4 clock] (for time-aligned groundtruth)
+    void publishDiagnostics(const unified::Act &cmd) {
+        const auto &d = controller_.diagnostics();
+        const auto &cd = controller_.configDiagnostics();
+        std_msgs::msg::Float64MultiArray m;
+        auto &a = m.data;
+        a.reserve(65);
+        a.push_back(now().seconds());
+        for (int i = 0; i < 3; ++i) { a.push_back(p_(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(v_(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(p_r_(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(v_r_(i)); }
+        a.push_back(psi_r_);
+        for (int i = 0; i < 3; ++i) { a.push_back(d.e_R(i)); }
+        for (int i = 0; i < unified::kNumAct; ++i) { a.push_back(cmd(i)); }
+        const unified::Act &x = controller_.allocator().state();
+        for (int i = 0; i < unified::kNumAct; ++i) { a.push_back(x(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(d.F_req(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(d.F_d_hat(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(d.tau_d_hat(i)); }
+        const Eigen::Vector3d w = controller_.airData().wind();
+        for (int i = 0; i < 3; ++i) { a.push_back(w(i)); }
+        a.push_back(cd.airspeed);
+        a.push_back(cd.alpha);
+        a.push_back(cd.beta);
+        a.push_back(cd.reserve_x);
+        a.push_back(cd.reserve_z);
+        a.push_back(d.alloc_saturated ? 1.0 : 0.0);
+        a.push_back(airborne_ ? 0.0 : 1.0);
+        const Eigen::Vector3d ed = unified::ConfigSolver::euler(d.R_d);
+        for (int i = 0; i < 3; ++i) { a.push_back(ed(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(a_r_(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(cd.F_p(i)); }
+        a.push_back(d.heading_offset);
+        a.push_back(1e-6 * static_cast<double>(odo_sample_us_));
+        diag_pub_->publish(m);
+    }
+
+    unified::UnifiedController controller_;
+    std::string odom_topic_, status_topic_, traj_topic_;
+    double ec_min_ = 10.0, ec_max_ = 1139.0, surface_travel_deg_ = 45.0, tilt_min_deg_ = -7.0, tilt_max_deg_ = 90.0;
+    int idx_ail_l_ = 0, idx_ail_r_ = 1, idx_elev_ = 2, idx_rud_ = 3, idx_tilt0_ = 4, idx_tilt1_ = 5;
+    double heading_weight_ = -1.0, airborne_height_ = 0.3;
+
+    Eigen::Vector3d p_ = Eigen::Vector3d::Zero(), v_ = Eigen::Vector3d::Zero(), omega_ = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d R_ = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d a_spf_ = Eigen::Vector3d(0, 0, 9.81), omega_dot_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d p_r_ = Eigen::Vector3d::Zero(), v_r_ = Eigen::Vector3d::Zero(), a_r_ = Eigen::Vector3d::Zero();
+    double psi_r_ = 0.0;
+    bool have_odom_ = false, have_ref_ = false, accel_fresh_ = false, active_ = false, airborne_ = false;
+    double z_engage_ = 0.0;
+    uint64_t odo_sample_us_ = 0;
+
+    rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
+    rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_sub_;
+    rclcpp::Subscription<px4_msgs::msg::SensorCombined>::SharedPtr accel_sub_;
+    rclcpp::Subscription<px4_msgs::msg::VehicleAngularVelocity>::SharedPtr wdot_sub_;
+    rclcpp::Subscription<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>::SharedPtr traj_sub_;
+    rclcpp::Publisher<px4_msgs::msg::ActuatorMotors>::SharedPtr motors_pub_;
+    rclcpp::Publisher<px4_msgs::msg::ActuatorServos>::SharedPtr servos_pub_;
+    rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr diag_pub_;
+    rclcpp::TimerBase::SharedPtr offboard_timer_, control_timer_;
+};
+
+int main(int argc, char **argv) {
+    rclcpp::init(argc, argv);
+    rclcpp::spin(std::make_shared<UnifiedControllerNode>());
+    rclcpp::shutdown();
+    return 0;
+}

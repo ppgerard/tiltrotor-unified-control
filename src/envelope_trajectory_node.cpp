@@ -1,0 +1,110 @@
+// Whole-envelope reference for the unified controller: one of the offline
+// simulator's scenarios (include/px4_offboard_lowlevel/unified/trajectory.h),
+// prefixed by a vertical takeoff from wherever the vehicle sits when it is
+// armed in offboard. Publishes command/trajectory at 100 Hz (position, heading,
+// velocity, acceleration), the topic every control law in this package reads.
+//
+//   ros2 run px4_offboard_lowlevel envelope_trajectory_node --ros-args
+//       -p scenario:=transition -p takeoff_alt:=25.0
+
+#include <chrono>
+#include <cmath>
+#include <memory>
+#include <string>
+
+#include <rclcpp/rclcpp.hpp>
+#include <px4_msgs/msg/vehicle_odometry.hpp>
+#include <px4_msgs/msg/vehicle_status.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
+#include <trajectory_msgs/msg/multi_dof_joint_trajectory_point.hpp>
+
+#include "px4_offboard_lowlevel/common/px4_frame_conversions.h"
+#include "px4_offboard_lowlevel/unified/trajectory.h"
+
+using namespace std::chrono_literals;
+using std::placeholders::_1;
+
+class EnvelopeTrajectoryNode : public rclcpp::Node {
+public:
+    EnvelopeTrajectoryNode() : Node("envelope_trajectory_node") {
+        scenario_ = declare_parameter<std::string>("scenario", "hover");
+        takeoff_alt_ = declare_parameter<double>("takeoff_alt", 25.0);
+        climb_rate_ = declare_parameter<double>("climb_rate", 1.5);
+        const auto qp = rmw_qos_profile_sensor_data;
+        const auto qos = rclcpp::QoS(rclcpp::QoSInitialization(qp.history, 5), qp);
+        odom_sub_ = create_subscription<px4_msgs::msg::VehicleOdometry>(
+            "/fmu/out/vehicle_odometry", qos, [this](px4_msgs::msg::VehicleOdometry::SharedPtr m) {
+                Eigen::Quaterniond q; Eigen::Vector3d v, w;
+                px4_frames::eigenOdometryFromPX4Msg(m, p_, q, v, w);
+                const Eigen::Matrix3d R = q.normalized().toRotationMatrix();
+                yaw_ = std::atan2(R(1, 0), R(0, 0));
+                have_odom_ = true;
+            });
+        status_sub_ = create_subscription<px4_msgs::msg::VehicleStatus>(
+            "/fmu/out/vehicle_status_v1", qos, [this](px4_msgs::msg::VehicleStatus::SharedPtr m) {
+                active_ = m->nav_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD &&
+                          m->arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+            });
+        pub_ = create_publisher<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>("command/trajectory", 10);
+        seg_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>("/unified/reference_info", 10);
+        timer_ = create_wall_timer(10ms, [this]() { tick(); });
+        RCLCPP_INFO(get_logger(), "Envelope trajectory '%s', takeoff to +%.1f m at %.1f m/s.",
+                    scenario_.c_str(), takeoff_alt_, climb_rate_);
+    }
+
+private:
+    void tick() {
+        if (!have_odom_) { return; }
+        if (!started_) {
+            if (!active_) { return; }
+            traj_ = unified::EnvelopeTrajectory::scenario(scenario_, p_, takeoff_alt_, climb_rate_, yaw_);
+            t0_ = now();
+            started_ = true;
+            RCLCPP_INFO(get_logger(), "Started at (%.2f, %.2f, %.2f), heading %.1f deg, %.1f s long.",
+                        p_.x(), p_.y(), p_.z(), yaw_ * 180.0 / M_PI, traj_.duration());
+        }
+        const double t = (now() - t0_).seconds();
+        const unified::RefPoint r = traj_.at(t);
+        trajectory_msgs::msg::MultiDOFJointTrajectoryPoint m;
+        geometry_msgs::msg::Transform tr;
+        tr.translation.x = r.p.x(); tr.translation.y = r.p.y(); tr.translation.z = r.p.z();
+        const Eigen::Quaterniond q(Eigen::AngleAxisd(r.psi, Eigen::Vector3d::UnitZ()));
+        tr.rotation.w = q.w(); tr.rotation.x = q.x(); tr.rotation.y = q.y(); tr.rotation.z = q.z();
+        m.transforms.push_back(tr);
+        geometry_msgs::msg::Twist v;
+        v.linear.x = r.v.x(); v.linear.y = r.v.y(); v.linear.z = r.v.z();
+        m.velocities.push_back(v);
+        geometry_msgs::msg::Twist a;
+        a.linear.x = r.a.x(); a.linear.y = r.a.y(); a.linear.z = r.a.z();
+        m.accelerations.push_back(a);
+        m.time_from_start = rclcpp::Duration::from_seconds(t);
+        pub_->publish(m);
+        std_msgs::msg::Float64MultiArray info;
+        info.data = {now().seconds(), t, static_cast<double>(r.segment), r.speed, traj_.duration()};
+        seg_pub_->publish(info);
+        if (t > traj_.duration() + 1.0 && !done_reported_) {
+            RCLCPP_INFO(get_logger(), "Scenario complete.");
+            done_reported_ = true;
+        }
+    }
+
+    std::string scenario_;
+    double takeoff_alt_ = 25.0, climb_rate_ = 1.5;
+    unified::EnvelopeTrajectory traj_;
+    Eigen::Vector3d p_ = Eigen::Vector3d::Zero();
+    double yaw_ = 0.0;
+    bool have_odom_ = false, active_ = false, started_ = false, done_reported_ = false;
+    rclcpp::Time t0_;
+    rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
+    rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_sub_;
+    rclcpp::Publisher<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>::SharedPtr pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr seg_pub_;
+    rclcpp::TimerBase::SharedPtr timer_;
+};
+
+int main(int argc, char **argv) {
+    rclcpp::init(argc, argv);
+    rclcpp::spin(std::make_shared<EnvelopeTrajectoryNode>());
+    rclcpp::shutdown();
+    return 0;
+}

@@ -1,0 +1,242 @@
+#ifndef PX4_OFFBOARD_UNIFIED_AIR_DATA_H
+#define PX4_OFFBOARD_UNIFIED_AIR_DATA_H
+
+// Air data without a pitot tube: the wind is estimated from the force the
+// airframe FEELS, through the same aerodynamic model the controller flies on.
+//
+//   measured:  y = m * R * a_spf                     (accelerometer, world frame)
+//   model:     h(w, b) = R * ( F_total(u, R^T (v - w), omega) + b )
+//
+// STATES: the wind w (world, random walk; vertical weakly pulled to zero) AND a
+// force bias b (body frame, slow random walk). The bias is what makes this
+// robust. A force residual has two possible causes -- wind, or model error
+// (thrust coefficient, mass, ...) -- and with the wind alone every model error
+// was explained AS wind: a 4.7% thrust error put a 1.5 m/s "wind" into a hover,
+// and during an acceleration the estimate then followed the ground speed to
+// 14.5 m/s (the controller believed it was flying at 1 m/s at 15 m/s), because
+// at low estimated airspeed the force barely depends on the wind and the
+// allocator's rotor speeds -- chosen at that airspeed -- make the wrong branch
+// self-consistent. A body-fixed bias absorbs a constant model error; the wind
+// is world-fixed, so any turn tells the two apart.
+//
+// Gust statistics: the high-pass of the wind estimate (w - w_slow), LESS the
+// estimator's own covariance, gives the gust covariance Sigma_w. The
+// configuration solver turns it into the direct-force reserve.
+//
+// ROS-free, header-only.
+
+#include <algorithm>
+#include <cmath>
+
+#include <eigen3/Eigen/Eigen>
+
+#include "px4_offboard_lowlevel/unified/vehicle_model.h"
+
+namespace unified {
+
+struct AirDataConfig {
+    double q_wind_xy = 0.3;    // wind random-walk density [m/s / sqrt(s)]
+    double q_wind_z = 0.2;
+    double q_bias = 0.05;      // force-bias random walk [N / sqrt(s)]
+    double r_force_xy = 1.2;   // measurement std (vibration + model error) [N]
+    double r_force_z = 3.0;    // thrust-model error lands on body z in hover
+    double tau_wz = 5.0;       // vertical wind decays to zero with this time [s]
+    double wind_max = 15.0;    // bound on |w| [m/s]
+    double bias_max = 6.0;     // bound on |b| [N]
+    double nis_gate = 25.0;    // reject a measurement with NIS above this
+    double tau_mean = 10.0;    // slow mean of the wind [s]
+    double tau_cov = 8.0;      // gust-covariance averaging [s]
+    double converged_var = 2.0;   // horizontal wind variance below which the gust statistics run [m^2/s^2]
+    double p0_xy = 6.0;           // initial horizontal wind std [m/s]
+    double p0_bias = 5.0;         // initial force-bias std [N]: ~20% of weight, the plausible thrust/mass
+                                  // model error. At 2 N a 13% thrust deficit was explained as a 4.5 m/s
+                                  // "headwind" in hover (cheaper under the priors), and the estimate then
+                                  // followed the ground speed through the acceleration.
+    bool estimate_bias = true;
+    // The MEAN wind cannot change faster than this [m/s^2] (0: unbounded). A
+    // wind estimate that keeps pace with an accelerating aircraft is exactly
+    // the trap: at an estimated airspeed near zero, lift and drag have zero
+    // slope with respect to the wind, so no residual -- not even 20 N of
+    // unexplained lift -- can pull the estimate back.
+    double wind_rate_max = 0.0;   // superseded by the trend constraint below (it starved gust tracking)
+    double tau_wxy = 0.0;      // horizontal wind pulled toward zero with this time [s] (0: off)
+    // GUST state: zero-mean, first-order Gauss-Markov. It lets the airspeed
+    // follow gusts (the models need it) while the rate-limited MEAN cannot
+    // follow the aircraft's own acceleration -- a gust that tried to would
+    // be pulled back to zero by its own dynamics within tau.
+    bool gust_state = false;   // measured: helps some cases, breaks others; off
+    // TREND CONSTRAINT (the trap guard): the estimate may deviate from a slow,
+    // rate-limited trend by at most gust_dev_max per axis. Turbulence moves
+    // the wind by gust-sized amounts around a slowly changing mean; a "wind"
+    // that follows the aircraft to 15 m/s in 8 s does not. 0 disables.
+    double trend_tau = 5.0;        // [s]
+    double trend_rate_max = 0.3;   // [m/s^2]
+    double gust_dev_max = 3.0;     // [m/s] per axis (~3 sigma of turbulence)
+    double tau_gust_xy = 2.0, tau_gust_z = 1.0;     // [s]
+    double sigma_gust_xy = 1.5, sigma_gust_z = 1.0; // stationary std [m/s]
+};
+
+class AirDataEstimator {
+public:
+    static constexpr int N = 9;   // mean wind (0-2), gust (3-5), force bias (6-8)
+    using VecN = Eigen::Matrix<double, N, 1>;
+    using MatN = Eigen::Matrix<double, N, N>;
+
+    void configure(const VehicleModel &m, const AirDataConfig &c) {
+        model_ = m;
+        cfg_ = c;
+        reset();
+    }
+    void reset() {
+        wm_.setZero(); wg_.setZero(); b_.setZero();
+        trend_.setZero(); trend_init_ = false;
+        w_slow_.setZero();
+        P_.setZero();
+        P_.diagonal() << cfg_.p0_xy * cfg_.p0_xy, cfg_.p0_xy * cfg_.p0_xy, 1.0,
+            cfg_.sigma_gust_xy * cfg_.sigma_gust_xy, cfg_.sigma_gust_xy * cfg_.sigma_gust_xy,
+            cfg_.sigma_gust_z * cfg_.sigma_gust_z,
+            cfg_.p0_bias * cfg_.p0_bias, cfg_.p0_bias * cfg_.p0_bias, cfg_.p0_bias * cfg_.p0_bias;
+        if (!cfg_.gust_state) { P_.block<3, 3>(3, 3).setZero(); P_.block<3, 3>(3, 0).setZero(); P_.block<3, 3>(0, 3).setZero(); }
+        if (!cfg_.estimate_bias) { P_.block<3, 3>(6, 6).setZero(); }
+        sigma_ = Mat3::Identity() * 0.01;
+        sigma_raw_ = sigma_;
+        initialised_ = false;
+        rejected_ = 0;
+    }
+
+    // a_spf_b: measured specific force, body FLU [m/s^2]. v_W: ground velocity.
+    // u: the modelled actuator state (the allocator's).
+    void update(const Vec3 &a_spf_b, const Vec3 &v_W, const Mat3 &R, const Vec3 &omega_b,
+                const Act &u, double dt) {
+        // ---- Predict ----
+        MatN F = MatN::Identity();
+        const double dz = std::exp(-dt / cfg_.tau_wz);
+        F(2, 2) = dz;
+        if (cfg_.tau_wxy > 0.0) { F(0, 0) = F(1, 1) = std::exp(-dt / cfg_.tau_wxy); }
+        const Vec3 tg(cfg_.tau_gust_xy, cfg_.tau_gust_xy, cfg_.tau_gust_z);
+        const Vec3 sg(cfg_.sigma_gust_xy, cfg_.sigma_gust_xy, cfg_.sigma_gust_z);
+        Vec3 ag = Vec3::Ones();
+        if (cfg_.gust_state) { for (int i = 0; i < 3; ++i) { ag(i) = std::exp(-dt / tg(i)); F(3 + i, 3 + i) = ag(i); } }
+        wm_.z() *= dz;
+        if (cfg_.tau_wxy > 0.0) { wm_.head<2>() *= F(0, 0); }
+        if (cfg_.gust_state) { wg_ = wg_.cwiseProduct(ag); } else { wg_.setZero(); }
+        P_ = F * P_ * F.transpose();
+        P_(0, 0) += cfg_.q_wind_xy * cfg_.q_wind_xy * dt;
+        P_(1, 1) += cfg_.q_wind_xy * cfg_.q_wind_xy * dt;
+        P_(2, 2) += cfg_.q_wind_z * cfg_.q_wind_z * dt;
+        if (cfg_.gust_state) {
+            for (int i = 0; i < 3; ++i) { P_(3 + i, 3 + i) += sg(i) * sg(i) * (1.0 - ag(i) * ag(i)); }
+        }
+        if (cfg_.estimate_bias) {
+            for (int i = 6; i < 9; ++i) { P_(i, i) += cfg_.q_bias * cfg_.q_bias * dt; }
+        }
+
+        // ---- Update ----
+        const Vec3 y = model_.mass * (R * a_spf_b);
+        auto h = [&](const Vec3 &w) {
+            const Vec3 v_air_b = R.transpose() * (v_W - w);
+            return Vec3(R * (totalWrench(model_, u, v_air_b, omega_b).F + b_));
+        };
+        const Vec3 w = wm_ + wg_;
+        const Vec3 h0 = h(w);
+        Mat3 Hw;
+        for (int j = 0; j < 3; ++j) {
+            Vec3 d = Vec3::Zero();
+            d(j) = 0.05;
+            Hw.col(j) = (h(w + d) - h(w - d)) / 0.1;
+        }
+        Eigen::Matrix<double, 3, N> H = Eigen::Matrix<double, 3, N>::Zero();
+        H.leftCols<3>() = Hw;
+        if (cfg_.gust_state) { H.block<3, 3>(0, 3) = Hw; }
+        if (cfg_.estimate_bias) { H.rightCols<3>() = R; }
+        const Vec3 rb(cfg_.r_force_xy, cfg_.r_force_xy, cfg_.r_force_z);
+        const Mat3 Rm = R * Eigen::Matrix3d(rb.cwiseProduct(rb).asDiagonal()) * R.transpose();
+        const Vec3 nu = y - h0;
+        const Mat3 S = H * P_ * H.transpose() + Rm;
+        const Mat3 S_inv = S.inverse();
+        nis_ = nu.dot(S_inv * nu);
+        if (nis_ < cfg_.nis_gate || !initialised_) {
+            const Eigen::Matrix<double, N, 3> K = P_ * H.transpose() * S_inv;
+            const VecN dx = K * nu;
+            Vec3 dwm = dx.head<3>();
+            if (cfg_.wind_rate_max > 0.0 && dwm.norm() > cfg_.wind_rate_max * dt) {
+                dwm *= cfg_.wind_rate_max * dt / dwm.norm();
+            }
+            wm_ += dwm;
+            if (cfg_.gust_state) { wg_ += dx.segment<3>(3); }
+            if (cfg_.estimate_bias) { b_ += dx.tail<3>(); }
+            P_ = (MatN::Identity() - K * H) * P_;
+            P_ = 0.5 * (P_ + P_.transpose());
+        } else {
+            ++rejected_;
+        }
+        if (wm_.norm() > cfg_.wind_max) { wm_ *= cfg_.wind_max / wm_.norm(); }
+        for (int i = 0; i < 3; ++i) { wg_(i) = std::clamp(wg_(i), -3.0 * sg(i), 3.0 * sg(i)); }
+        // Trend constraint.
+        if (cfg_.gust_dev_max > 0.0) {
+            if (!trend_init_) { trend_ = wm_ + wg_; trend_init_ = true; }
+            Vec3 dtr = (1.0 - std::exp(-dt / cfg_.trend_tau)) * ((wm_ + wg_) - trend_);
+            if (dtr.norm() > cfg_.trend_rate_max * dt) { dtr *= cfg_.trend_rate_max * dt / dtr.norm(); }
+            trend_ += dtr;
+            const Vec3 dev = (wm_ + wg_) - trend_;
+            const Vec3 dev_c = dev.cwiseMax(-cfg_.gust_dev_max).cwiseMin(cfg_.gust_dev_max);
+            wm_ += dev_c - dev;
+        }
+        if (b_.norm() > cfg_.bias_max) { b_ *= cfg_.bias_max / b_.norm(); }
+        if (!wm_.allFinite() || !wg_.allFinite() || !b_.allFinite()) { reset(); }
+
+        // ---- Gust statistics (the wind estimate's high-pass, less its own
+        // uncertainty). The controller can take them from its force observer
+        // instead (UnifiedGains::gust_from_dob).
+        if (!initialised_) { w_slow_ = wm_ + wg_; initialised_ = true; }
+        const Vec3 wt = wm_ + wg_;
+        const bool converged = (P_(0, 0) + P_(1, 1)) < cfg_.converged_var;
+        if (!converged) {
+            w_slow_ = wt;
+        } else {
+            w_slow_ += (1.0 - std::exp(-dt / cfg_.tau_mean)) * (wt - w_slow_);
+            const Vec3 g = wt - w_slow_;
+            sigma_raw_ += (1.0 - std::exp(-dt / cfg_.tau_cov)) * (g * g.transpose() - sigma_raw_);
+        }
+        const Mat3 Pw = P_.topLeftCorner<3, 3>() + P_.block<3, 3>(3, 3) + P_.block<3, 3>(0, 3) + P_.block<3, 3>(3, 0);
+        sigma_ = sigma_raw_;
+        for (int i = 0; i < 3; ++i) { sigma_(i, i) = std::max(0.0, sigma_raw_(i, i) - Pw(i, i)); }
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                if (i != j) {
+                    const double lim = std::sqrt(sigma_(i, i) * sigma_(j, j));
+                    sigma_(i, j) = std::clamp(sigma_raw_(i, j), -lim, lim);
+                }
+            }
+        }
+    }
+
+    Vec3 wind() const { return wm_ + wg_; }
+    const Vec3 &windMean() const { return wm_; }
+    const Vec3 &gust() const { return wg_; }
+    const Vec3 &bias() const { return b_; }
+    const Mat3 &gustCovariance() const { return sigma_; }
+    Mat3 covariance() const { return P_.topLeftCorner<3, 3>(); }
+    double nis() const { return nis_; }
+    int rejected() const { return rejected_; }
+    // Overrides the gust covariance (a test, or a known turbulence level).
+    void setGustCovariance(const Mat3 &s) { sigma_ = s; sigma_raw_ = s; }
+
+private:
+    VehicleModel model_;
+    AirDataConfig cfg_;
+    Vec3 wm_ = Vec3::Zero(), wg_ = Vec3::Zero(), b_ = Vec3::Zero();
+    Vec3 trend_ = Vec3::Zero();
+    bool trend_init_ = false;
+    Vec3 w_slow_ = Vec3::Zero();
+    MatN P_ = MatN::Identity();
+    Mat3 sigma_ = Mat3::Identity() * 0.01;
+    Mat3 sigma_raw_ = Mat3::Identity() * 0.01;
+    double nis_ = 0.0;
+    int rejected_ = 0;
+    bool initialised_ = false;
+};
+
+}  // namespace unified
+
+#endif  // PX4_OFFBOARD_UNIFIED_AIR_DATA_H

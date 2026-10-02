@@ -1,0 +1,517 @@
+#ifndef PX4_OFFBOARD_UNIFIED_CONTROLLER_H
+#define PX4_OFFBOARD_UNIFIED_CONTROLLER_H
+
+// One control law for the whole flight envelope of the T2 tiltrotor: hover,
+// transition at any nacelle angle, wing-borne flight. No modes, no tilt
+// schedule, no blending. Three layers, all in acceleration/force units:
+//
+//   L1  translational super-twisting (the landing law's outer loop):
+//         s = e_v + Lambda e_p,   a_cmd = a_ref - Lambda e_v + u_STA(s)
+//         F_req = m (a_cmd + g e3) - F_d_hat
+//       F_d_hat: what the model does not explain, measured (accelerometer
+//       minus the full propulsion + aerodynamics model) -- non-recursive, so
+//       no windup, and its sync filters make it an INDI increment in DOB form.
+//
+//   L2  configuration (config_solver.h), on a LOW-PASSED F_req: the attitude
+//       at which the propulsion is asked for the rest, keeping a gust-sized
+//       reserve on the fast direct-force channel, the wing below stall, and
+//       the side force at zero (coordinated flight at speed).
+//
+//   L3  attitude: geometric errors, PD to an angular acceleration, the
+//       measured torque residual subtracted (torque DOB); then ONE allocation
+//       (wrench_allocator.h) of the total wrench over all nine actuators,
+//       their dynamics inverted. The force target is the FAST F_req at the
+//       CURRENT attitude: what the attitude has not yet turned into lift,
+//       tilt and thrust deliver now. That is the direct-force path.
+//
+// Air data without a pitot (air_data.h) feeds the aerodynamic model
+// everywhere it is used.
+//
+// ROS-free, header-only (the offline simulator and the node share it).
+
+#include <algorithm>
+#include <cmath>
+
+#include <eigen3/Eigen/Eigen>
+
+#include "px4_offboard_lowlevel/control/sta_reaching_law.h"
+#include "px4_offboard_lowlevel/unified/air_data.h"
+#include "px4_offboard_lowlevel/unified/config_solver.h"
+#include "px4_offboard_lowlevel/unified/vehicle_model.h"
+#include "px4_offboard_lowlevel/unified/wrench_allocator.h"
+
+namespace unified {
+
+struct UnifiedGains {
+    Vec3 lambda = Vec3(1.5, 1.5, 2.0);           // surface slope [1/s]
+    Vec3 k1 = Vec3(0.30, 0.30, 0.40);            // STA sqrt branch [m/s^2 / sqrt(m/s)]
+    Vec3 k2 = Vec3(0.12, 0.12, 0.20);            // STA integral [m/s^3]
+    Vec3 k4 = Vec3::Zero();
+    Vec3 beta = Vec3(1.05, 1.05, 0.0);
+    Vec3 sta_w_limit = Vec3(3.0, 3.0, 3.0);      // [m/s^2]
+    Vec3 accel_max = Vec3(6.0, 6.0, 6.0);        // bound on a_cmd [m/s^2]
+    Vec3 K_R = Vec3(25.0, 25.0, 6.0);            // attitude [rad/s^2 per rad]
+    Vec3 K_W = Vec3(8.0, 8.0, 4.0);              // rate [rad/s^2 per rad/s]
+    double force_dob_hz = 4.0;
+    double torque_dob_hz = 8.0;
+    double dob_force_max = 0.6;                  // fraction of weight
+    Vec3 dob_alpha_max = Vec3(8.0, 8.0, 3.0);    // torque bound as angular acceleration
+    double config_input_hz = 1.5;                // low-pass on F_req for L2
+    double omega_ref_hz = 2.0;
+    double closure_tau = 0.04;                   // allocator wrench closure [s]
+    // Bandwidth of the direct-force target [Hz] (2nd-order, critically
+    // damped). The fast force actuators (30 ms tilt servo, 36 ms rotors)
+    // cannot turn content above ~5 Hz into force, and the super-twisting
+    // term's infinite slope at s = 0 turns sensor noise into a sign flip
+    // every sample: unfiltered, that went straight to the tilt servos
+    // (39 deg/s of travel in a still-air hover, 0.5 deg per sample).
+    double direct_hz = 0.0;   // 0: off (5 Hz destabilised the transition: the loop needs that path)
+    double tail_off_q = 110.0;                   // dynamic pressure at which the tail rotor is parked [Pa]
+    double tail_reserve_n = 2.0;                 // vertical reserve [N] above which the tail stays spinning
+    // Hand-back of the unmet force from the fast channel to the configuration
+    // (L3 -> L2): integration time constant [s], leak [s], bound (fraction of
+    // weight). 0 time constant disables it.
+    // Gust statistics from the force observer (true) or from the wind
+    // estimate's high-pass (false). See update().
+    bool gust_from_dob = false;   // measured harmful (bad covariance shape through the inverse admittance)
+    double gust_hp_hz = 0.2;          // high-pass of the observed force [Hz]
+    double gust_cov_tau = 8.0;        // covariance averaging [s]
+    double gust_admittance_floor = 2.0;   // regularisation of the inverse admittance [N per m/s]
+    double handback_tau = 0.3;
+    double handback_leak = 5.0;
+    double handback_max = 0.3;
+    double yaw_deficit_free = 0.03;              // yaw shortfall tolerated before yielding [N m]
+    double yaw_yield_gain = 4.0;                 // heading yield rate per N m of shortfall [rad/s]
+    double yaw_return_rate = 0.05;               // heading return rate once yaw can be held [rad/s]
+};
+
+struct UnifiedConfig {
+    VehicleModel model = makeT2Model();
+    ActuatorDynamics dyn = ActuatorDynamics::t2(makeT2Model());
+    AllocatorWeights alloc;
+    AirDataConfig air;
+    ConfigSolverConfig config;
+    UnifiedGains gains;
+    double dt = 0.01;
+    // Age of the position/velocity measurement when it reaches the law [s].
+    // The state is predicted forward over it with the measured specific force:
+    // at 16 m/s a 10 ms old position is 16 cm behind, which the loop would
+    // otherwise track faithfully as a steady along-track error.
+    double state_delay = 0.0;
+    bool direct_force = true;   // false: force target = attitude's share only (ablation)
+};
+
+struct UnifiedDiagnostics {
+    Vec3 F_req = Vec3::Zero();      // world [N]
+    Vec3 F_d_hat = Vec3::Zero();    // world [N]
+    Vec3 tau_d_hat = Vec3::Zero();  // body [N m]
+    Vec3 s = Vec3::Zero();
+    Vec3 e_R = Vec3::Zero();
+    Vec3 tau_req = Vec3::Zero();
+    Mat3 R_d = Mat3::Identity();
+    Vec3 omega_ref = Vec3::Zero();
+    Vec3 v_air_b = Vec3::Zero();
+    bool alloc_saturated = false;
+    double mz_demand = 0.0, yaw_margin = 0.0, heading_weight = 0.0, heading_offset = 0.0;
+    Vec3 F_cfg = Vec3::Zero();
+    Vec3 handback = Vec3::Zero();
+    Mat3 gust_sigma = Mat3::Zero();
+};
+
+class UnifiedController {
+public:
+    void configure(const UnifiedConfig &c) {
+        cfg_ = c;
+        alloc_.configure(c.model, c.dyn, c.dt, c.gains.closure_tau);
+        alloc_.setWeights(c.alloc);
+        air_.configure(c.model, c.air);
+        solver_.configure(c.model, c.config);
+        sta_.k1 = c.gains.k1; sta_.k2 = c.gains.k2; sta_.k4 = c.gains.k4; sta_.beta = c.gains.beta;
+        reset();
+    }
+    UnifiedConfig &mutableConfig() { return cfg_; }
+    ConfigSolver &solver() { return solver_; }
+    AirDataEstimator &airData() { return air_; }
+
+    // Clears every state; the actuator model starts at a hover-ish guess
+    // (rotors at hover speed, nacelles up, surfaces centred).
+    void reset() {
+        Act x0 = Act::Zero();
+        const double w_h = std::sqrt(cfg_.model.mass * cfg_.model.gravity / 3.0 / cfg_.model.rotors[0].k);
+        x0.head<3>().setConstant(w_h);
+        reset(x0);
+    }
+    void reset(const Act &x0) {
+        alloc_.reset(x0);
+        air_.reset();
+        solver_.reset(R_);
+        w_sta_.setZero();
+        f_meas_lp_.setZero(); f_mod_lp_.setZero();
+        t_meas_lp_.setZero(); t_mod_lp_.setZero();
+        dob_init_ = false;
+        direct_init_ = false;
+        gust_init_ = false;
+        C_F_.setZero();
+        F_cfg_lp_ = cfg_.model.mass * cfg_.model.gravity * Vec3::UnitZ();
+        cfg_init_ = false;
+        handback_.setZero();
+        R_d_prev_ = R_;
+        omega_ref_f_.setZero();
+        first_ = true;
+        tau_prev_.setZero();
+        mz_lp_ = 0.0;
+        yaw_deficit_ = 0.0;
+        heading_offset_ = 0.0;
+        mz_air_signed_ = 0.0;
+    }
+
+    void setState(const Vec3 &p_W, const Vec3 &v_W, const Mat3 &R_WB, const Vec3 &omega_b) {
+        p_meas_ = p_W; v_meas_ = v_W; R_ = R_WB; omega_ = omega_b;
+    }
+    // Measured specific force (body) and angular acceleration (body).
+    void setImu(const Vec3 &a_spf_b, const Vec3 &omega_dot_b, bool fresh) {
+        a_spf_ = a_spf_b; omega_dot_ = omega_dot_b; imu_fresh_ = fresh;
+    }
+    void setReference(const Vec3 &p, const Vec3 &v, const Vec3 &a, double psi) {
+        p_r_ = p; v_r_ = v; a_r_ = a; psi_r_ = psi;
+    }
+    // < 0: speed-scheduled default; >= 0 overrides (large pins the heading).
+    void setHeadingWeight(double w) { heading_weight_ = w; }
+    // On the ground the accelerometer reads +g because the ground holds the
+    // aircraft up; the force observer would book that reaction as an external
+    // LIFTING force and cancel the very thrust demand needed to take off (the
+    // INDI arm's "ground windup"). While grounded: observers follow the model,
+    // the super-twisting integral stays at zero, the wind estimator is idle.
+    void setGrounded(bool g) { grounded_ = g; }
+    bool grounded() const { return grounded_; }
+    // Replace the estimated wind with a known one (tests: isolates the air
+    // data from the rest of the loop).
+    void setWindOverride(bool on, const Vec3 &w = Vec3::Zero()) { wind_override_ = on; wind_true_ = w; }
+    // Replace the online gust covariance with a known one (tests).
+    void setGustOverride(bool on, const Mat3 &sigma = Mat3::Zero()) {
+        gust_override_ = on; gust_sigma_ = sigma;
+    }
+
+    // One control cycle. Returns the actuator COMMAND.
+    const Act &update() {
+        const double dt = cfg_.dt;
+        const VehicleModel &m = cfg_.model;
+        const UnifiedGains &g = cfg_.gains;
+        const Act &x_act = alloc_.state();
+
+        // ---- Latency compensation ----
+        {
+            const double d = cfg_.state_delay;
+            const Vec3 acc = R_ * a_spf_ - m.gravity * Vec3::UnitZ();
+            p_ = p_meas_ + v_meas_ * d + 0.5 * acc * d * d;
+            v_ = v_meas_ + acc * d;
+        }
+
+        // ---- Air data ----
+        if (imu_fresh_ && !grounded_) { air_.update(a_spf_, v_, R_, omega_, x_act, dt); }
+        const Vec3 wind = wind_override_ ? wind_true_ : Vec3(air_.wind());
+        const Vec3 v_air_W = v_ - wind;
+        const Vec3 v_air_b = R_.transpose() * v_air_W;
+        diag_.v_air_b = v_air_b;
+
+        // ---- Disturbance observers (model residual, synchronised filters) ----
+        const Wrench Wm = totalWrench(m, x_act, v_air_b, omega_);
+        const Vec3 f_meas = m.mass * (R_ * a_spf_);
+        const Vec3 f_mod = R_ * Wm.F;
+        const Vec3 t_meas = m.inertia * omega_dot_ + omega_.cross(m.inertia * omega_);
+        if (!dob_init_ || grounded_) {
+            f_meas_lp_ = f_mod; f_mod_lp_ = f_mod; t_meas_lp_ = Wm.M; t_mod_lp_ = Wm.M;
+            dob_init_ = true;
+        }
+        if (grounded_) { w_sta_.setZero(); }
+        const double af = 1.0 - std::exp(-dt * 2.0 * M_PI * g.force_dob_hz);
+        const double at = 1.0 - std::exp(-dt * 2.0 * M_PI * g.torque_dob_hz);
+        if (imu_fresh_) {
+            f_meas_lp_ += af * (f_meas - f_meas_lp_);
+            t_meas_lp_ += at * (t_meas - t_meas_lp_);
+        } else {
+            f_meas_lp_ += af * (f_mod - f_meas_lp_);
+            t_meas_lp_ += at * (Wm.M - t_meas_lp_);
+        }
+        f_mod_lp_ += af * (f_mod - f_mod_lp_);
+        t_mod_lp_ += at * (Wm.M - t_mod_lp_);
+        Vec3 F_d = f_meas_lp_ - f_mod_lp_;
+        // Gust FORCE statistics, from the observer's unclamped output: the
+        // gust forces the airframe actually felt, independent of the airspeed
+        // estimate. (The wind estimate is now a slow, rate-limited MEAN -- a
+        // wind that could follow gusts could also follow an accelerating
+        // aircraft, which is the air-data trap -- so it cannot supply gust
+        // statistics any more.)
+        if (!grounded_) {
+            if (!gust_init_) { Fd_slow_ = F_d; C_F_.setZero(); gust_init_ = true; }
+            Fd_slow_ += (1.0 - std::exp(-dt * 2.0 * M_PI * g.gust_hp_hz)) * (F_d - Fd_slow_);
+            const Vec3 hp = F_d - Fd_slow_;
+            C_F_ += (1.0 - std::exp(-dt / g.gust_cov_tau)) * (hp * hp.transpose() - C_F_);
+        }
+        const double fmax = g.dob_force_max * m.mass * m.gravity;
+        if (F_d.norm() > fmax) { F_d *= fmax / F_d.norm(); }
+        Vec3 tau_d = t_meas_lp_ - t_mod_lp_;
+        for (int i = 0; i < 3; ++i) {
+            const double lim = g.dob_alpha_max(i) * m.inertia(i, i);
+            tau_d(i) = std::clamp(tau_d(i), -lim, lim);
+        }
+        diag_.F_d_hat = F_d;
+        diag_.tau_d_hat = tau_d;
+
+        // ---- L1: translational super-twisting ----
+        const Vec3 e_p = p_ - p_r_;
+        const Vec3 e_v = v_ - v_r_;
+        const Vec3 s = e_v + g.lambda.cwiseProduct(e_p);
+        diag_.s = s;
+        const Vec3 u_sta = px4_offboard::staReachingStep(s, w_sta_, sta_, g.sta_w_limit,
+                                                         alloc_.saturated(), dt);
+        Vec3 a_cmd = a_r_ - g.lambda.cwiseProduct(e_v) + u_sta;
+        for (int i = 0; i < 3; ++i) { a_cmd(i) = std::clamp(a_cmd(i), -g.accel_max(i), g.accel_max(i)); }
+        const Vec3 F_req = m.mass * (a_cmd + m.gravity * Vec3::UnitZ()) - F_d;
+        diag_.F_req = F_req;
+        // Direct-force target: band-limited to what the fast actuators can do.
+        if (!direct_init_) { F_dir1_ = F_req; F_dir2_ = F_req; direct_init_ = true; }
+        if (g.direct_hz > 0.0) {
+            const double ad = 1.0 - std::exp(-dt * 2.0 * M_PI * g.direct_hz);
+            F_dir1_ += ad * (F_req - F_dir1_);
+            F_dir2_ += ad * (F_dir1_ - F_dir2_);
+        } else {
+            F_dir1_ = F_dir2_ = F_req;
+        }
+
+        // ---- L2: configuration on the low-passed demand ----
+        const double ac = 1.0 - std::exp(-dt * 2.0 * M_PI * g.config_input_hz);
+        // The reference feedforward m (a_r + g e3) is smooth by construction
+        // (jerk-limited generator): it goes to the configuration UNFILTERED,
+        // so a planned pull-up or level-off moves the attitude without the
+        // filter's lag. Only the feedback and the observer -- the noisy part
+        // -- are low-passed.
+        const Vec3 F_ff = m.mass * (a_r_ + m.gravity * Vec3::UnitZ());
+        if (!cfg_init_) { F_fb_lp_ = F_req - F_ff; v_air_lp_ = v_air_W; cfg_init_ = true; }
+        F_fb_lp_ += ac * ((F_req - F_ff) - F_fb_lp_);
+        // HAND-BACK (L3 -> L2). The configuration prices attitudes with the
+        // free-stream aerodynamics; the allocator meets the wrench with the
+        // full model (wakes, trim surface forces) and the actuator limits.
+        // Whatever force the fast channel could NOT deliver at the current
+        // attitude is integrated back into the configuration's demand, so the
+        // attitude takes over the unmet part: the two layers agree at steady
+        // state by construction, not by matching their models. Measured
+        // without it: a steady -0.3..-0.8 N of lift excess in cruise, -2.7 N
+        // while accelerating (the wing outgrowing the attitude), corrected
+        // only by the slow outer integral -- a 68 cm balloon.
+        if (g.handback_tau > 0.0 && !grounded_) {
+            // Body z only: the lift the fast channel cannot shed (or add). The
+            // body-y side force can never be made fast -- rolling into it is
+            // already this layer's job -- and handing it back double-counted
+            // it and over-rolled (hover 1.5 -> 3.6 cm).
+            const Vec3 unmet_W = R_.col(2) * alloc_.residual()(2);
+            handback_ += dt * (unmet_W / g.handback_tau - handback_ / g.handback_leak);
+            const double hmax = g.handback_max * m.mass * m.gravity;
+            if (handback_.norm() > hmax) { handback_ *= hmax / handback_.norm(); }
+        } else {
+            handback_.setZero();
+        }
+        F_cfg_lp_ = F_ff + F_fb_lp_ + handback_;
+        v_air_lp_ += ac * (v_air_W - v_air_lp_);
+        Mat3 sigma = air_.gustCovariance();
+        if (g.gust_from_dob) {
+            // Back to a gust-VELOCITY covariance through the airframe's own
+            // admittance at the current attitude (regularised: in hover the
+            // admittance is small and the inverse would amplify noise), so the
+            // configuration can project it forward through the admittance of
+            // each CANDIDATE attitude.
+            Act u_aero = x_act;
+            for (int i = AIL_L; i <= RUD; ++i) { u_aero(i) = 0.0; }
+            for (int i = W0; i <= W2; ++i) { u_aero(i) = 0.0; }
+            const Mat3 S = solver_.gustAdmittance(R_, v_air_lp_, u_aero);
+            const double l2 = g.gust_admittance_floor * g.gust_admittance_floor;
+            const Mat3 Sinv = (S.transpose() * S + l2 * Mat3::Identity()).inverse() * S.transpose();
+            sigma = Sinv * C_F_ * Sinv.transpose();
+            sigma = 0.5 * (sigma + sigma.transpose());
+        }
+        if (gust_override_) { sigma = gust_sigma_; }
+        diag_.gust_sigma = sigma;
+        // Yaw demand for the differential-tilt margin: the attitude loop's last
+        // yaw moment, low-passed, against the front pair's modelled thrust.
+        const RotorStates rs_now = rotorStates(m, x_act, v_air_b, omega_);
+        {
+            // Steady yaw moment the actuators must cancel: the airframe's own
+            // aerodynamic yaw moment with the surfaces centred and the
+            // nacelles together, plus the measured residual. Not the attitude
+            // loop's demand, whose error terms would feed the margin back.
+            Act u0 = x_act;
+            const double common = 0.5 * (x_act(CHI0) + x_act(CHI1));
+            u0(CHI0) = u0(CHI1) = common;
+            for (int i = AIL_L; i <= RUD; ++i) { u0(i) = 0.0; }
+            u0(W0) = u0(W1) = 0.5 * (x_act(W0) + x_act(W1));
+            const double mz_air = totalWrench(m, u0, v_air_b, Vec3::Zero()).M.z() + tau_d.z();
+            mz_lp_ += ac * (std::abs(mz_air) - mz_lp_);
+            mz_air_signed_ += ac * (mz_air - mz_air_signed_);
+        }
+        solver_.setYawDemand(mz_lp_, rs_now[0].thrust + rs_now[1].thrust, 0.215,
+                             0.5 * m.rho * v_air_lp_.squaredNorm());
+        // Graceful degradation (yaw governor): a heading the yaw actuators
+        // cannot hold YIELDS, like a slipping clutch, in the direction the
+        // aerodynamic moment pushes (toward the wind), at a rate set by the
+        // yaw the allocation could not deliver; when the deficit is gone it
+        // returns slowly. Equilibrium: the heading closest to the commanded
+        // one at which the yaw can be held. (Relaxing the heading WEIGHT
+        // instead was measured to limit-cycle: release, weathervane, recapture
+        // through broadside, saturate again.)
+        yaw_deficit_ += ac * (std::abs(alloc_.residual()(5)) - yaw_deficit_);
+        const double hw = heading_weight_;
+        {
+            // Only a PINNED heading needs the governor: a free one already
+            // weathervanes through the configuration's sideslip term.
+            const double excess = (hw > 0.0) ? yaw_deficit_ - g.yaw_deficit_free : -1.0;
+            if (excess > 0.0) {
+                const double dir = (mz_air_signed_ >= 0.0) ? 1.0 : -1.0;
+                heading_offset_ += g.yaw_yield_gain * excess * dir * dt;
+            } else {
+                const double step = std::min(std::abs(heading_offset_), g.yaw_return_rate * dt);
+                heading_offset_ -= (heading_offset_ > 0.0 ? step : -step);
+            }
+            heading_offset_ = std::clamp(heading_offset_, -M_PI, M_PI);
+        }
+        diag_.heading_offset = heading_offset_;
+        solver_.setReferenceSpeed(v_r_.head<2>().norm());
+        const Mat3 R_d = solver_.solve(F_cfg_lp_, v_air_lp_, sigma, x_act, psi_r_ + heading_offset_, hw,
+                                       dt, &R_);
+        diag_.mz_demand = mz_lp_;
+        diag_.yaw_margin = solver_.yawMargin();
+        diag_.heading_weight = hw;
+        diag_.F_cfg = F_cfg_lp_;
+        diag_.handback = handback_;
+        diag_.R_d = R_d;
+
+        // Reference rate: finite difference of R_d, low-passed.
+        Vec3 omega_ref = Vec3::Zero();
+        if (!first_) {
+            const Mat3 Rdot = (R_d - R_d_prev_) / dt;
+            const Mat3 W = 0.5 * (R_d.transpose() * Rdot - Rdot.transpose() * R_d);
+            omega_ref = Vec3(W(2, 1), W(0, 2), W(1, 0));
+        }
+        first_ = false;
+        R_d_prev_ = R_d;
+        const double ar = 1.0 - std::exp(-dt * 2.0 * M_PI * g.omega_ref_hz);
+        omega_ref_f_ += ar * (omega_ref - omega_ref_f_);
+        diag_.omega_ref = omega_ref_f_;
+
+        // ---- L3: attitude, then one allocation ----
+        const Mat3 eRm = 0.5 * (R_d.transpose() * R_ - R_.transpose() * R_d);
+        const Vec3 e_R(eRm(2, 1), eRm(0, 2), eRm(1, 0));
+        const Vec3 omega_ref_b = R_.transpose() * R_d * omega_ref_f_;
+        const Vec3 e_W = omega_ - omega_ref_b;
+        const Vec3 nu = -g.K_R.cwiseProduct(e_R) - g.K_W.cwiseProduct(e_W);
+        const Vec3 tau_req = m.inertia * nu + omega_.cross(m.inertia * omega_) -
+                             m.inertia * omega_.cross(omega_ref_b) - tau_d;
+        diag_.e_R = e_R;
+        diag_.tau_req = tau_req;
+        tau_prev_ = tau_req;
+
+        Wrench target;
+        // Direct force: the full demand at the CURRENT attitude. The ablation
+        // asks only for what the attitude already points along (classical
+        // cascade: thrust along body z, plus the attitude's own share).
+        if (cfg_.direct_force) {
+            target.F = R_.transpose() * F_dir2_;
+        } else {
+            const Vec3 Fp_d = solver_.diagnostics().F_p;   // propulsion at R_d
+            const Vec3 Fa = R_.transpose() * aeroForceWorld(m, R_, x_act, v_air_W);
+            target.F = Fa + Fp_d;   // nominal configuration only
+            target.F.z() = (R_.transpose() * F_dir2_).z();   // thrust still closes height
+        }
+        target.M = tau_req;
+
+        // Efficiency in the null space: the common tilt is pulled toward the
+        // direction of the propulsive force needed NOW (target minus the
+        // aerodynamics at the current state), so among the actuator
+        // combinations that make the same wrench the allocator settles on the
+        // one that points the thrust where it is wanted. The wrench rows
+        // dominate, so the direct-force response is unchanged.
+        {
+            const Vec3 F_aero_b = Wm.F - propulsionWrench(m, rotorStates(m, x_act, v_air_b, omega_)).F;
+            const Vec3 Fp_now = target.F - F_aero_b;
+            const double gamma = std::clamp(std::atan2(Fp_now.x(), std::max(Fp_now.z(), 0.1)),
+                                            m.tilt_min, m.tilt_max);
+            Act pref = Act::Zero();
+            for (int i = 0; i < 3; ++i) { pref(i) = m.rotors[i].w_min; }
+            pref(CHI0) = pref(CHI1) = gamma;
+            alloc_.setPreferred(pref);
+        }
+        // Tail rotor parked in wing-borne FLIGHT (the elevator takes pitch),
+        // on the dynamic pressure of the PLANNED speed: a vehicle hovering in
+        // a strong wind keeps its hover pitch actuator (parking it on the
+        // airspeed left an 8 m/s headwind hover on a saturated elevator).
+        // ... but NOT while a direct-lift reserve is held: front-rotor lift
+        // alone (x = +0.20 m) pitches the nose up 0.2 N m per newton, and with
+        // the tail parked only the elevator can answer -- it sat pinned at
+        // -44.7 deg through turbulent cruise. All three rotors in hover
+        // proportion (2:1 about the CG) make lift with no pitching moment.
+        AllocatorWeights aw = cfg_.alloc;
+        const double v_plan = v_r_.norm();
+        const double q = 0.5 * m.rho * std::min(v_air_b.squaredNorm(), v_plan * v_plan);
+        const double reserve_hold = std::clamp(solver_.diagnostics().reserve_z / g.tail_reserve_n, 0.0, 1.0);
+        aw.reg(W2) = cfg_.alloc.reg(W2) + 0.05 * std::min(1.0, q / g.tail_off_q) * (1.0 - reserve_hold);
+        alloc_.setWeights(aw);
+        const Act &cmd = alloc_.step(target, v_air_b, omega_);
+        diag_.alloc_saturated = alloc_.saturated();
+        return cmd;
+    }
+
+    const UnifiedDiagnostics &diagnostics() const { return diag_; }
+    const ConfigDiagnostics &configDiagnostics() const { return solver_.diagnostics(); }
+    const WrenchAllocator &allocator() const { return alloc_; }
+    const Vec3 &staState() const { return w_sta_; }
+
+private:
+    UnifiedConfig cfg_;
+    WrenchAllocator alloc_;
+    AirDataEstimator air_;
+    ConfigSolver solver_;
+    px4_offboard::StaGains sta_;
+    Vec3 w_sta_ = Vec3::Zero();
+
+    // State and measurements.
+    Vec3 p_ = Vec3::Zero(), v_ = Vec3::Zero(), omega_ = Vec3::Zero();
+    Vec3 p_meas_ = Vec3::Zero(), v_meas_ = Vec3::Zero();
+    Mat3 R_ = Mat3::Identity();
+    Vec3 a_spf_ = Vec3(0, 0, 9.81), omega_dot_ = Vec3::Zero();
+    bool imu_fresh_ = false;
+    // Reference.
+    Vec3 p_r_ = Vec3::Zero(), v_r_ = Vec3::Zero(), a_r_ = Vec3::Zero();
+    double psi_r_ = 0.0;
+    double heading_weight_ = -1.0;
+    bool gust_override_ = false;
+    bool wind_override_ = false;
+    bool grounded_ = false;
+    Vec3 wind_true_ = Vec3::Zero();
+    Mat3 gust_sigma_ = Mat3::Zero();
+
+    // Filters.
+    Vec3 f_meas_lp_ = Vec3::Zero(), f_mod_lp_ = Vec3::Zero();
+    Vec3 t_meas_lp_ = Vec3::Zero(), t_mod_lp_ = Vec3::Zero();
+    bool dob_init_ = false;
+    bool direct_init_ = false;
+    bool gust_init_ = false;
+    Vec3 Fd_slow_ = Vec3::Zero();
+    Mat3 C_F_ = Mat3::Zero();
+    Vec3 F_dir1_ = Vec3::Zero(), F_dir2_ = Vec3::Zero();
+    Vec3 F_cfg_lp_ = Vec3::Zero(), F_fb_lp_ = Vec3::Zero(), v_air_lp_ = Vec3::Zero();
+    Vec3 handback_ = Vec3::Zero();
+    Vec3 tau_prev_ = Vec3::Zero();
+    double mz_lp_ = 0.0;
+    double yaw_deficit_ = 0.0;
+    double heading_offset_ = 0.0;
+    double mz_air_signed_ = 0.0;
+    bool cfg_init_ = false;
+    Mat3 R_d_prev_ = Mat3::Identity();
+    Vec3 omega_ref_f_ = Vec3::Zero();
+    bool first_ = true;
+
+    UnifiedDiagnostics diag_;
+};
+
+}  // namespace unified
+
+#endif  // PX4_OFFBOARD_UNIFIED_CONTROLLER_H

@@ -1,0 +1,490 @@
+// Offline 6-DOF simulation of the T2 under the unified controller.
+//
+// The plant is vehicle_model.h with PERTURBED parameters (the controller keeps
+// the nominal ones), integrated at 1 kHz with the actuators' own dynamics
+// (rotor spin-up/down lags, 600 deg/s tilt servos, surface servos), the
+// spinning rotors' gyroscopic torque, a mean wind plus first-order
+// Gauss-Markov turbulence (the plugin's law), and the measurement chain the
+// controller sees on the vehicle: odometry with noise and a 10 ms delay, an
+// accelerometer with noise, and PX4's angular acceleration (the gyro
+// differentiated and low-passed at 30 Hz). The controller runs at 100 Hz.
+//
+// Not a substitute for SITL -- the plant shares the controller's equations --
+// but it is where the structure is developed: a run takes a second, and the
+// model error, noise and lag it injects are the ones that decide INDI-type
+// designs (offline rigs with none of those got this project's filter signs
+// wrong three times).
+//
+//   unified_sim <scenario> [key=value ...]
+//     turb=1.0          turbulence sigma (u,v) [m/s]; w gets 0.7x
+//     wind=5,90         mean wind speed [m/s], direction it blows TOWARD [deg]
+//     seed=1            turbulence and noise seed
+//     plant=1           perturbation seed (0 = nominal plant)
+//     reserve=1         gust-adaptive reserve on/off
+//     direct=1          direct-force path on/off
+//     sigma_known=0     give the controller the true gust covariance
+//     csv=path          time series out
+//     heading_w=-1      heading weight (<0: speed-scheduled)
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <random>
+#include <string>
+
+#include "px4_offboard_lowlevel/unified/trajectory.h"
+#include "px4_offboard_lowlevel/unified/unified_controller.h"
+
+using namespace unified;
+
+namespace {
+
+double g_ptau = -1.0, g_pservo = -1.0;   // overrides of the drawn actuator-lag multipliers
+// Single-parameter perturbations of the NOMINAL plant (plant=0), for isolation.
+double g_pmass = 1, g_pin = 1, g_pct = 1, g_pcla = 1, g_pcp = 0, g_pcda = 1, g_pcd0 = 1, g_pelev = 1;
+
+struct Options {
+    std::string scenario = "hover";
+    double turb = 0.0;
+    double wind_speed = 0.0, wind_dir_deg = 0.0;
+    unsigned seed = 1;
+    unsigned plant_seed = 1;
+    bool reserve = true;
+    bool direct = true;
+    bool sigma_known = false;
+    double heading_w = -1.0;
+    double cdax = -1.0;          // body drag x override (plant AND controller), <0 keeps the model's
+    int ail_coupled = 1;
+    double wmz = -1.0;           // allocator yaw weight override
+    double tdob = -1.0, fdob = -1.0, regk = 1.0, noise = 1.0;
+    double nz_gyro = 1, nz_att = 1, nz_vel = 1, nz_pos = 1, nz_acc = 1;
+    int true_wind = 0;
+    double direct_hz = -1.0;
+    double mv_rot = -1, mv_tilt = -1, mv_srf = -1;
+    double dump_t0 = -1, dump_t1 = -1;
+    std::string wv;
+    double rmax = -1, rk = -1, tailres = -1, rmin = -1, hb = -1, wbeta = -1, walpha = -1, yfade = -1, bspeed = -1; int coordp = -1;
+    double sigma_fixed = -1;
+    double qw = -1, qwz = -1, p0w = -1;   // wind estimator process noise and initial std
+    int ebias = -1;
+    double p0b = -1, rz = -1, qb = -1, wrate = -1, tauwxy = -1; int gdob = -1, gstate = -1; double gdev = -1, trate = -1;   // gust intensity the reserve is designed for, applied ALWAYS (non-adaptive baseline)   // allocator wrench weights "Fx,Fy,Fz,Mx,My,Mz"
+    std::string csv;
+};
+
+Options parse(int argc, char **argv) {
+    Options o;
+    if (argc > 1) { o.scenario = argv[1]; }
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        const auto eq = a.find('=');
+        if (eq == std::string::npos) { continue; }
+        const std::string k = a.substr(0, eq), v = a.substr(eq + 1);
+        if (k == "turb") { o.turb = std::stod(v); }
+        else if (k == "wind") {
+            const auto c = v.find(',');
+            o.wind_speed = std::stod(v.substr(0, c));
+            if (c != std::string::npos) { o.wind_dir_deg = std::stod(v.substr(c + 1)); }
+        }
+        else if (k == "seed") { o.seed = std::stoul(v); }
+        else if (k == "plant") { o.plant_seed = std::stoul(v); }
+        else if (k == "reserve") { o.reserve = std::stoi(v) != 0; }
+        else if (k == "direct") { o.direct = std::stoi(v) != 0; }
+        else if (k == "sigma_known") { o.sigma_known = std::stoi(v) != 0; }
+        else if (k == "heading_w") { o.heading_w = std::stod(v); }
+        else if (k == "csv") { o.csv = v; }
+        else if (k == "cdax") { o.cdax = std::stod(v); }
+        else if (k == "ail_coupled") { o.ail_coupled = std::stoi(v); }
+        else if (k == "wmz") { o.wmz = std::stod(v); }
+        else if (k == "tdob") { o.tdob = std::stod(v); }
+        else if (k == "fdob") { o.fdob = std::stod(v); }
+        else if (k == "regk") { o.regk = std::stod(v); }
+        else if (k == "noise") { o.noise = std::stod(v); }
+        else if (k == "nz_gyro") { o.nz_gyro = std::stod(v); }
+        else if (k == "nz_att") { o.nz_att = std::stod(v); }
+        else if (k == "nz_vel") { o.nz_vel = std::stod(v); }
+        else if (k == "nz_pos") { o.nz_pos = std::stod(v); }
+        else if (k == "nz_acc") { o.nz_acc = std::stod(v); }
+        else if (k == "true_wind") { o.true_wind = std::stoi(v); }
+        else if (k == "direct_hz") { o.direct_hz = std::stod(v); }
+        else if (k == "mv_rot") { o.mv_rot = std::stod(v); }
+        else if (k == "mv_tilt") { o.mv_tilt = std::stod(v); }
+        else if (k == "mv_srf") { o.mv_srf = std::stod(v); }
+        else if (k == "wv") { o.wv = v; }
+        else if (k == "rmax") { o.rmax = std::stod(v); }
+        else if (k == "rmin") { o.rmin = std::stod(v); }
+        else if (k == "hb") { o.hb = std::stod(v); }
+        else if (k == "wbeta") { o.wbeta = std::stod(v); }
+        else if (k == "walpha") { o.walpha = std::stod(v); }
+        else if (k == "yfade") { o.yfade = std::stod(v); }
+        else if (k == "bspeed") { o.bspeed = std::stod(v); }
+        else if (k == "coordp") { o.coordp = std::stoi(v); }
+        else if (k == "sigma_fixed") { o.sigma_fixed = std::stod(v); }
+        else if (k == "qw") { o.qw = std::stod(v); }
+        else if (k == "qwz") { o.qwz = std::stod(v); }
+        else if (k == "p0w") { o.p0w = std::stod(v); }
+        else if (k == "ebias") { o.ebias = std::stoi(v); }
+        else if (k == "p0b") { o.p0b = std::stod(v); }
+        else if (k == "rz") { o.rz = std::stod(v); }
+        else if (k == "qb") { o.qb = std::stod(v); }
+        else if (k == "wrate") { o.wrate = std::stod(v); }
+        else if (k == "tauwxy") { o.tauwxy = std::stod(v); }
+        else if (k == "gdob") { o.gdob = std::stoi(v); }
+        else if (k == "gstate") { o.gstate = std::stoi(v); }
+        else if (k == "gdev") { o.gdev = std::stod(v); }
+        else if (k == "trate") { o.trate = std::stod(v); }
+        else if (k == "ptau") { g_ptau = std::stod(v); }
+        else if (k == "pservo") { g_pservo = std::stod(v); }
+        else if (k == "pmass") { g_pmass = std::stod(v); }
+        else if (k == "pin") { g_pin = std::stod(v); }
+        else if (k == "pct") { g_pct = std::stod(v); }
+        else if (k == "pcla") { g_pcla = std::stod(v); }
+        else if (k == "pcp") { g_pcp = std::stod(v); }
+        else if (k == "pcda") { g_pcda = std::stod(v); }
+        else if (k == "pcd0") { g_pcd0 = std::stod(v); }
+        else if (k == "pelev") { g_pelev = std::stod(v); }
+        else if (k == "rk") { o.rk = std::stod(v); }
+        else if (k == "tailres") { o.tailres = std::stod(v); }
+        else if (k == "dump") { const auto c = v.find(','); o.dump_t0 = std::stod(v.substr(0, c)); o.dump_t1 = std::stod(v.substr(c + 1)); }
+    }
+    return o;
+}
+
+// The plant: the nominal model with each uncertain parameter drawn uniformly
+// in a bound (the Monte-Carlo campaign's ranges where they exist).
+VehicleModel perturbedPlant(unsigned seed, ActuatorDynamics *dyn, double cdax) {
+    VehicleModel m = makeT2Model();
+    if (cdax >= 0.0) { m.cdA.x() = cdax; }
+    *dyn = ActuatorDynamics::t2(m);
+    if (seed == 0) {
+        m.mass *= g_pmass;
+        m.inertia *= g_pin;
+        for (auto &r : m.rotors) { r.k *= g_pct; }
+        for (auto &s : m.surfaces) {
+            s.cla *= g_pcla; s.cp.x() += g_pcp; s.cd0 *= g_pcd0;
+            if (s.control == ELEV) { s.control_eff *= g_pelev; }
+        }
+        m.cdA *= g_pcda;
+        if (g_ptau > 0.0) { for (int i = 0; i < 3; ++i) { dyn->tau_up(i) *= g_ptau; dyn->tau_down(i) *= g_ptau; } }
+        if (g_pservo > 0.0) { for (int i = CHI0; i <= RUD; ++i) { dyn->tau_up(i) *= g_pservo; dyn->tau_down(i) *= g_pservo; } }
+        return m;
+    }
+    std::mt19937 g(seed * 7919u + 13u);
+    auto U = [&](double a, double b) { return std::uniform_real_distribution<double>(a, b)(g); };
+    m.mass *= U(0.92, 1.08);
+    const double in = U(0.8, 1.25);
+    m.inertia *= in;
+    const double ct = U(0.85, 1.15);
+    for (auto &r : m.rotors) { r.k *= ct; r.km *= U(0.85, 1.15); r.j0 *= U(0.9, 1.1); }
+    const double cla = U(0.85, 1.15);
+    const double cp_shift = U(-0.015, 0.015);
+    for (auto &s : m.surfaces) {
+        s.cla *= cla;
+        s.cd0 *= U(0.8, 1.3);
+        if (s.control >= 0) { s.control_eff *= U(0.8, 1.2); }
+        s.cp.x() += cp_shift;
+    }
+    m.cdA *= U(0.8, 1.25);
+    // Rotor lag: the thesis's back-EMF analysis bounds the real T2 rotor at
+    // 25-56 ms against the model's 36 ms, i.e. x0.7..x1.55.
+    double tau = U(0.7, 1.55);
+    if (g_ptau > 0.0) { tau = g_ptau; }
+    for (int i = 0; i < 3; ++i) { dyn->tau_up(i) *= tau; dyn->tau_down(i) *= tau; }
+    double servo = U(0.8, 1.6);
+    if (g_pservo > 0.0) { servo = g_pservo; }
+    for (int i = CHI0; i <= RUD; ++i) { dyn->tau_up(i) *= servo; dyn->tau_down(i) *= servo; }
+    return m;
+}
+
+struct Plant {
+    VehicleModel m;
+    ActuatorDynamics dyn;
+    Vec3 p = Vec3::Zero(), v = Vec3::Zero(), omega = Vec3::Zero();
+    Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
+    Act x = Act::Zero();
+    Vec3 a_spf = Vec3(0, 0, 9.81);
+    // Wind.
+    Vec3 wind_mean = Vec3::Zero();
+    Vec3 turb_sigma = Vec3::Zero(), turb_L = Vec3(100, 100, 15), turb = Vec3::Zero();
+    std::mt19937 rng;
+    std::normal_distribution<double> N{0.0, 1.0};
+    Eigen::Vector2d tilt_rate = Eigen::Vector2d::Zero();
+
+    Vec3 wind() const {
+        Vec3 u(1, 0, 0);
+        if (wind_mean.head<2>().norm() > 0.5) { u = Vec3(wind_mean.x(), wind_mean.y(), 0).normalized(); }
+        const Vec3 vv(-u.y(), u.x(), 0.0);
+        return wind_mean + turb.x() * u + turb.y() * vv + turb.z() * Vec3::UnitZ();
+    }
+
+    void step(const Act &cmd, double dt) {
+        const Act x_prev = x;
+        x = dyn.step(x, cmd, dt);
+        tilt_rate = Eigen::Vector2d((x(CHI0) - x_prev(CHI0)) / dt, (x(CHI1) - x_prev(CHI1)) / dt);
+        // Turbulence.
+        const double airspeed = std::max((v - wind()).norm(), 3.0);
+        for (int i = 0; i < 3; ++i) {
+            if (turb_sigma(i) <= 0.0) { continue; }
+            const double a = std::exp(-dt / (turb_L(i) / airspeed));
+            turb(i) = a * turb(i) + turb_sigma(i) * std::sqrt(1 - a * a) * N(rng);
+        }
+        const Mat3 R = q.toRotationMatrix();
+        const Vec3 v_air_b = R.transpose() * (v - wind());
+        const Wrench w = totalWrench(m, x, v_air_b, omega);
+        const Vec3 Mg = gyroscopicTorque(m, x, tilt_rate, omega);
+        a_spf = w.F / m.mass;
+        const Vec3 acc = R * a_spf - m.gravity * Vec3::UnitZ();
+        const Vec3 wdot = m.inertia.inverse() * (w.M + Mg - omega.cross(m.inertia * omega));
+        v += acc * dt;
+        p += v * dt;
+        omega += wdot * dt;
+        const Vec3 th = omega * dt;
+        const double ang = th.norm();
+        if (ang > 1e-12) { q = q * Eigen::Quaterniond(Eigen::AngleAxisd(ang, th / ang)); }
+        q.normalize();
+    }
+};
+
+struct Meas {
+    Vec3 p, v, omega, a_spf, omega_dot;
+    Mat3 R;
+};
+
+struct SegStats {
+    std::string name;
+    int n = 0;
+    double e2 = 0, eh2 = 0, ev2 = 0, emax = 0, vmax = 0, tilt_sum = 0, tilt_max = -1e9, tilt_min = 1e9;
+    double alpha_max = -1e9, power = 0, rx = 0, rz = 0, sat = 0, speed_sum = 0;
+    double tv_surf = 0, tv_tilt = 0, tv_rotor = 0;   // total variation of the actuator STATES
+};
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    const Options o = parse(argc, argv);
+    const double dt_sim = 0.001, dt_ctl = 0.01;
+
+    Plant P;
+    P.m = perturbedPlant(o.plant_seed, &P.dyn, o.cdax);
+    P.rng.seed(o.seed);
+    P.p = Vec3(0, 0, 30);
+    const double wd = o.wind_dir_deg * M_PI / 180.0;
+    P.wind_mean = o.wind_speed * Vec3(std::cos(wd), std::sin(wd), 0);
+    P.turb_sigma = Vec3(o.turb, o.turb, 0.7 * o.turb);
+    const double w_h = std::sqrt(P.m.mass * P.m.gravity / 3.0 / P.m.rotors[0].k);
+    P.x.head<3>().setConstant(w_h);
+
+    UnifiedConfig cfg;
+    cfg.dt = dt_ctl;
+    cfg.state_delay = 0.010;   // the odometry delay below
+    cfg.direct_force = o.direct;
+    cfg.config.reserve_enable = o.reserve;
+    cfg.alloc.coupled_ailerons = o.ail_coupled != 0;
+    if (o.wmz >= 0.0) { cfg.alloc.wrench(5) = o.wmz; }
+    if (o.tdob >= 0.0) { cfg.gains.torque_dob_hz = o.tdob; }
+    if (o.fdob >= 0.0) { cfg.gains.force_dob_hz = o.fdob; }
+    cfg.alloc.reg *= o.regk;
+    if (o.direct_hz >= 0.0) { cfg.gains.direct_hz = o.direct_hz; }
+    if (o.rmax >= 0) { cfg.config.reserve_max = o.rmax; }
+    if (o.rmin >= 0) { cfg.config.reserve_min = o.rmin; }
+    if (o.hb >= 0) { cfg.gains.handback_tau = o.hb; }
+    if (o.wbeta >= 0) { cfg.config.w_beta = o.wbeta; }
+    if (o.walpha >= 0) { cfg.config.w_alpha = o.walpha; }
+    if (o.yfade >= 0) { cfg.config.yaw_margin_fade_q = o.yfade; }
+    if (o.bspeed >= 0) { cfg.config.beta_speed = o.bspeed; }
+    if (o.coordp >= 0) { cfg.config.coordinated_pricing = o.coordp != 0; }
+    if (o.qw >= 0) { cfg.air.q_wind_xy = o.qw; }
+    if (o.qwz >= 0) { cfg.air.q_wind_z = o.qwz; }
+    if (o.p0w >= 0) { cfg.air.p0_xy = o.p0w; }
+    if (o.ebias >= 0) { cfg.air.estimate_bias = o.ebias != 0; }
+    if (o.p0b >= 0) { cfg.air.p0_bias = o.p0b; }
+    if (o.rz >= 0) { cfg.air.r_force_z = o.rz; }
+    if (o.qb >= 0) { cfg.air.q_bias = o.qb; }
+    if (o.wrate >= 0) { cfg.air.wind_rate_max = o.wrate; }
+    if (o.tauwxy >= 0) { cfg.air.tau_wxy = o.tauwxy; }
+    if (o.gdob >= 0) { cfg.gains.gust_from_dob = o.gdob != 0; }
+    if (o.gstate >= 0) { cfg.air.gust_state = o.gstate != 0; }
+    if (o.gdev >= 0) { cfg.air.gust_dev_max = o.gdev; }
+    if (o.trate >= 0) { cfg.air.trend_rate_max = o.trate; }
+    if (o.rk >= 0) { cfg.config.reserve_k = o.rk; }
+    if (o.tailres >= 0) { cfg.gains.tail_reserve_n = o.tailres; }
+    if (!o.wv.empty()) {
+        std::string t = o.wv; for (auto &ch : t) { if (ch == ',') ch = ' '; }
+        std::sscanf(t.c_str(), "%lf %lf %lf %lf %lf %lf", &cfg.alloc.wrench(0), &cfg.alloc.wrench(1), &cfg.alloc.wrench(2),
+                    &cfg.alloc.wrench(3), &cfg.alloc.wrench(4), &cfg.alloc.wrench(5));
+    }
+    if (o.mv_rot >= 0) { cfg.alloc.move.head<3>().setConstant(o.mv_rot); }
+    if (o.mv_tilt >= 0) { cfg.alloc.move(CHI0) = cfg.alloc.move(CHI1) = o.mv_tilt; }
+    if (o.mv_srf >= 0) { cfg.alloc.move.tail<4>().setConstant(o.mv_srf); }
+    if (o.cdax >= 0.0) { cfg.model.cdA.x() = o.cdax; }
+    UnifiedController C;
+    C.configure(cfg);
+    C.setHeadingWeight(o.heading_w);
+
+    const EnvelopeTrajectory traj = EnvelopeTrajectory::scenario(o.scenario, P.p);
+    const double T = traj.duration();
+
+    // Measurement chain.
+    std::mt19937 nrng(o.seed + 101);
+    std::normal_distribution<double> N(0.0, 1.0);
+    auto n3 = [&](double s) { return Vec3(s * N(nrng), s * N(nrng), s * N(nrng)); };
+    std::deque<Meas> delay;
+    Vec3 gyro_prev = Vec3::Zero(), wdot_f = Vec3::Zero(), wdot_f2 = Vec3::Zero();
+    const double a30 = 1.0 - std::exp(-dt_sim * 2 * M_PI * 30.0);
+
+    FILE *csv = o.csv.empty() ? nullptr : std::fopen(o.csv.c_str(), "w");
+    if (csv) {
+        std::fprintf(csv, "t,seg,x,y,z,xr,yr,zr,vx,vy,vz,vxr,vyr,vzr,roll,pitch,yaw,roll_d,pitch_d,yaw_d,"
+                          "w0,w1,w2,chi0,chi1,ail_l,ail_r,elev,rud,airspeed,alpha,beta,"
+                          "wind_x,wind_y,wind_z,west_x,west_y,west_z,rx,rz,fpx,fpy,fpz,gx,gz,sat,mz,ymargin,hw,fcx,fcy,fcz,fdx,fdy,fdz,tdz,hoff,frx,fry,frz,rsx,rsy,rsz,rmx,rmy,rmz,sx,sy,sz,wsx,wsy,wsz,Pxx,Pzz,Sxx,Szz\n");
+    }
+
+    std::map<int, SegStats> stats;
+    std::map<int, int> sat_bits;
+    Act cmd = P.x;
+    Act x_last = P.x;
+    bool failed = false;
+    double fail_t = -1;
+    int k_ctl = 0;
+    for (double t = 0.0; t < T; t += dt_sim) {
+        P.step(cmd, dt_sim);
+        // PX4-style angular acceleration: differentiate the gyro, 2x 30 Hz low-pass.
+        const Vec3 gyro = P.omega + n3(0.003 * o.noise * o.nz_gyro);
+        wdot_f += a30 * ((gyro - gyro_prev) / dt_sim - wdot_f);
+        wdot_f2 += a30 * (wdot_f - wdot_f2);
+        gyro_prev = gyro;
+
+        if (++k_ctl < 10) { continue; }
+        k_ctl = 0;
+        Meas mm;
+        mm.p = P.p + n3(0.01 * o.noise * o.nz_pos);
+        mm.v = P.v + n3(0.02 * o.noise * o.nz_vel);
+        mm.R = P.q.toRotationMatrix() * Eigen::AngleAxisd(0.003 * o.noise * o.nz_att * N(nrng), Vec3::UnitX()).toRotationMatrix();
+        mm.omega = gyro;
+        mm.a_spf = P.a_spf + n3(0.3 * o.noise * o.nz_acc);
+        mm.omega_dot = wdot_f2;
+        delay.push_back(mm);
+        if (delay.size() < 2) { continue; }
+        const Meas d = delay.front();
+        delay.pop_front();
+
+        const RefPoint r = traj.at(t);
+        C.setState(d.p, d.v, d.R, d.omega);
+        C.setImu(d.a_spf, d.omega_dot, true);
+        C.setReference(r.p, r.v, r.a, r.psi);
+        if (o.sigma_fixed >= 0.0) {
+            const Vec3 sf(o.sigma_fixed, o.sigma_fixed, 0.7 * o.sigma_fixed);
+            C.setGustOverride(true, Eigen::Matrix3d(sf.cwiseProduct(sf).asDiagonal()));
+        } else if (o.sigma_known) {
+            const Vec3 s = P.turb_sigma;
+            C.setGustOverride(true, Eigen::Matrix3d(s.cwiseProduct(s).asDiagonal()));
+        }
+        if (o.true_wind) { C.setWindOverride(true, P.wind()); }
+        cmd = C.update();
+        if (t >= o.dump_t0 && t <= o.dump_t1) {
+            const WrenchAllocator &A = C.allocator();
+            const Wrench &tg = A.lastTarget();
+            std::fprintf(stderr, "ALLOC t=%.2f tgt", t);
+            for (int i = 0; i < 6; ++i) { std::fprintf(stderr, " %.5f", tg.vec()(i)); }
+            std::fprintf(stderr, " vair %.5f %.5f %.5f om %.5f %.5f %.5f warm", A.lastAir().x(), A.lastAir().y(), A.lastAir().z(),
+                         A.lastOmega().x(), A.lastOmega().y(), A.lastOmega().z());
+            for (int i = 0; i < kNumAct; ++i) { std::fprintf(stderr, " %.5f", A.lastWarmStart()(i)); }
+            std::fprintf(stderr, " sol");
+            for (int i = 0; i < kNumAct; ++i) { std::fprintf(stderr, " %.5f", A.solution()(i)); }
+            std::fprintf(stderr, " cost %.4f res", A.cost());
+            for (int i = 0; i < 6; ++i) { std::fprintf(stderr, " %.4f", A.residual()(i)); }
+            std::fprintf(stderr, "\n");
+        }
+
+        // Statistics on the TRUE state.
+        const Vec3 e = P.p - r.p;
+        const Mat3 Rt = P.q.toRotationMatrix();
+        const Vec3 eul = ConfigSolver::euler(Rt);
+        const Vec3 v_air_b = Rt.transpose() * (P.v - P.wind());
+        const double alpha = surfaceAlpha(P.m.surfaces[0], v_air_b);
+        const ConfigDiagnostics &cd = C.configDiagnostics();
+        double power = 0.0;
+        const RotorStates rs = rotorStates(P.m, P.x, v_air_b, P.omega);
+        for (const auto &ro : rs) { power += ro.thrust * (ro.v_induced + std::max(0.0, v_air_b.dot(ro.axis))); }
+        SegStats &S = stats[r.segment];
+        if (S.n == 0) { S.name = traj.segments()[r.segment].name; }
+        ++S.n;
+        S.e2 += e.squaredNorm();
+        S.eh2 += e.head<2>().squaredNorm();
+        S.ev2 += e.z() * e.z();
+        S.emax = std::max(S.emax, e.norm());
+        const double tilt = 0.5 * (P.x(CHI0) + P.x(CHI1)) * 180 / M_PI;
+        S.tilt_sum += tilt; S.tilt_max = std::max(S.tilt_max, tilt); S.tilt_min = std::min(S.tilt_min, tilt);
+        if (v_air_b.norm() > 4.0) { S.alpha_max = std::max(S.alpha_max, alpha * 180 / M_PI); }
+        S.power += power;
+        S.rx += cd.reserve_x; S.rz += cd.reserve_z;
+        S.sat += C.diagnostics().alloc_saturated ? 1 : 0;
+        for (int b = 0; b < 12; ++b) { if (C.allocator().saturationMask() & (1 << b)) { ++sat_bits[b]; } }
+        S.speed_sum += v_air_b.norm();
+        S.tv_surf += std::abs(P.x(AIL_L) - x_last(AIL_L)) + std::abs(P.x(ELEV) - x_last(ELEV)) +
+                     std::abs(P.x(RUD) - x_last(RUD));
+        S.tv_tilt += std::abs(P.x(CHI0) - x_last(CHI0)) + std::abs(P.x(CHI1) - x_last(CHI1));
+        S.tv_rotor += (P.x.head<3>() - x_last.head<3>()).cwiseAbs().sum();
+        x_last = P.x;
+        if (csv) {
+            const Vec3 ed = ConfigSolver::euler(C.diagnostics().R_d);
+            const Vec3 we = C.airData().wind();
+            const Vec3 wt = P.wind();
+            std::fprintf(csv, "%.2f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
+                              "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
+                              "%.2f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f\n",
+                         t, r.segment, P.p.x(), P.p.y(), P.p.z(), r.p.x(), r.p.y(), r.p.z(),
+                         P.v.x(), P.v.y(), P.v.z(), r.v.x(), r.v.y(), r.v.z(),
+                         eul(0), eul(1), eul(2), ed(0), ed(1), ed(2),
+                         P.x(0), P.x(1), P.x(2), P.x(3), P.x(4), P.x(5), P.x(6), P.x(7), P.x(8),
+                         v_air_b.norm(), alpha, cd.beta, wt.x(), wt.y(), wt.z(), we.x(), we.y(), we.z(),
+                         cd.reserve_x, cd.reserve_z, cd.F_p.x(), cd.F_p.y(), cd.F_p.z(),
+                         cd.gust_force_std.x(), cd.gust_force_std.z(), C.diagnostics().alloc_saturated ? 1 : 0,
+                         C.diagnostics().mz_demand, C.diagnostics().yaw_margin, C.diagnostics().heading_weight,
+                         C.diagnostics().F_cfg.x(), C.diagnostics().F_cfg.y(), C.diagnostics().F_cfg.z(),
+                         C.diagnostics().F_d_hat.x(), C.diagnostics().F_d_hat.y(), C.diagnostics().F_d_hat.z(),
+                         C.diagnostics().tau_d_hat.z(), C.diagnostics().heading_offset,
+                         C.diagnostics().F_req.x(), C.diagnostics().F_req.y(), C.diagnostics().F_req.z(),
+                         C.allocator().residual()(0), C.allocator().residual()(1), C.allocator().residual()(2),
+                         C.allocator().residual()(3), C.allocator().residual()(4), C.allocator().residual()(5),
+                         C.diagnostics().s.x(), C.diagnostics().s.y(), C.diagnostics().s.z(),
+                         C.staState().x(), C.staState().y(), C.staState().z(),
+                         C.airData().covariance()(0, 0), C.airData().covariance()(2, 2),
+                         C.diagnostics().gust_sigma(0, 0), C.diagnostics().gust_sigma(2, 2));
+        }
+        if (!P.p.allFinite() || e.norm() > 25.0) { failed = true; fail_t = t; break; }
+    }
+    if (csv) { std::fclose(csv); }
+
+    // Report.
+    double e2 = 0; int n = 0; double emax = 0;
+    for (auto &kv : stats) { e2 += kv.second.e2; n += kv.second.n; emax = std::max(emax, kv.second.emax); }
+    std::printf("scenario=%s turb=%.2f wind=%.1f@%.0f plant=%u seed=%u reserve=%d direct=%d sigma_known=%d\n",
+                o.scenario.c_str(), o.turb, o.wind_speed, o.wind_dir_deg, o.plant_seed, o.seed,
+                o.reserve, o.direct, o.sigma_known);
+    std::printf("  %-8s %5s %8s %8s %8s %7s %6s %13s %7s %6s %6s %6s %5s %7s %7s %7s\n", "segment", "V", "rms[cm]", "rmsH",
+                "rmsV", "max", "tilt", "range", "alpha", "P[W]", "Rx", "Rz", "sat%", "TVsrf", "TVtlt", "TVrot");
+    for (auto &kv : stats) {
+        const SegStats &S = kv.second;
+        const double N = std::max(1, S.n);
+        const double Tseg = N * 0.01;
+        std::printf("  %-8s %5.1f %8.1f %8.1f %8.1f %7.1f %6.1f %6.1f..%-6.1f %7.1f %6.0f %6.2f %6.2f %5.1f %7.0f %7.0f %7.0f\n",
+                    S.name.c_str(), S.speed_sum / N, 100 * std::sqrt(S.e2 / N), 100 * std::sqrt(S.eh2 / N),
+                    100 * std::sqrt(S.ev2 / N), 100 * S.emax, S.tilt_sum / N, S.tilt_min, S.tilt_max,
+                    S.alpha_max, S.power / N, S.rx / N, S.rz / N, 100 * S.sat / N,
+                    S.tv_surf / Tseg * 180 / M_PI, S.tv_tilt / Tseg * 180 / M_PI, S.tv_rotor / Tseg);
+    }
+    double tvs = 0, tvt = 0, tvr = 0;
+    for (auto &kv : stats) { tvs += kv.second.tv_surf; tvt += kv.second.tv_tilt; tvr += kv.second.tv_rotor; }
+    const double Ttot = std::max(1, n) * 0.01;
+    std::printf("  TOTAL rms %.1f cm, max %.1f cm, TV surf %.0f deg/s tilt %.0f deg/s rotor %.0f rad/s^2%s\n",
+                100 * std::sqrt(e2 / std::max(1, n)), 100 * emax, tvs / Ttot * 180 / M_PI, tvt / Ttot * 180 / M_PI,
+                tvr / Ttot, failed ? "  ** FAILED **" : "");
+    if (failed) { std::printf("  failed at t=%.1f\n", fail_t); }
+    std::printf("  saturation causes [%% of cycles]:");
+    const char *nm[12] = {"w0", "w1", "w2", "chi0", "chi1", "ailL", "ailR", "elev", "rud", "-", "Fz", "M"};
+    for (auto &kv : sat_bits) { std::printf(" %s %.1f", nm[kv.first], 100.0 * kv.second / std::max(1, n)); }
+    std::printf("\n");
+    return failed ? 2 : 0;
+}
