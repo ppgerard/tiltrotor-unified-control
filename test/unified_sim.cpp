@@ -67,7 +67,7 @@ struct Options {
     double mv_rot = -1, mv_tilt = -1, mv_srf = -1;
     double dump_t0 = -1, dump_t1 = -1;
     std::string wv;
-    double rmax = -1, rk = -1, tailres = -1, rmin = -1, hb = -1, wbeta = -1, walpha = -1, yfade = -1, bspeed = -1; int coordp = -1;
+    double rmax = -1, rk = -1, tailres = -1, rmin = -1, hb = -1, wbeta = -1, walpha = -1, yfade = -1, bspeed = -1; int coordp = -1; int cahead = -1; double cadeg = -1; int benv = -1; double bemax = -1, wbenv = -1, cav0 = -1, cav1 = -1;
     double sigma_fixed = -1;
     double qw = -1, qwz = -1, p0w = -1;   // wind estimator process noise and initial std
     int ebias = -1, ekt = -1; double p0kt = -1;
@@ -133,6 +133,13 @@ Options parse(int argc, char **argv) {
         else if (k == "yfade") { o.yfade = std::stod(v); }
         else if (k == "bspeed") { o.bspeed = std::stod(v); }
         else if (k == "coordp") { o.coordp = std::stoi(v); }
+        else if (k == "cahead") { o.cahead = std::stoi(v); }
+        else if (k == "cadeg") { o.cadeg = std::stod(v); }
+        else if (k == "benv") { o.benv = std::stoi(v); }
+        else if (k == "cav0") { o.cav0 = std::stod(v); }
+        else if (k == "cav1") { o.cav1 = std::stod(v); }
+        else if (k == "bemax") { o.bemax = std::stod(v); }
+        else if (k == "wbenv") { o.wbenv = std::stod(v); }
         else if (k == "sigma_fixed") { o.sigma_fixed = std::stod(v); }
         else if (k == "qw") { o.qw = std::stod(v); }
         else if (k == "qwz") { o.qwz = std::stod(v); }
@@ -321,6 +328,13 @@ int main(int argc, char **argv) {
     if (o.yfade >= 0) { cfg.config.yaw_margin_fade_q = o.yfade; }
     if (o.bspeed >= 0) { cfg.config.beta_speed = o.bspeed; }
     if (o.coordp >= 0) { cfg.config.coordinated_pricing = o.coordp != 0; }
+    if (o.cahead >= 0) { cfg.config.coord_air_ahead = o.cahead != 0; }
+    if (o.cadeg >= 0) { cfg.config.coord_ahead_deg = o.cadeg; }
+    if (o.benv >= 0) { cfg.config.beta_env = o.benv != 0; }
+    if (o.cav0 >= 0) { cfg.config.coord_air_v0 = o.cav0; }
+    if (o.cav1 >= 0) { cfg.config.coord_air_v1 = o.cav1; }
+    if (o.bemax >= 0) { cfg.config.beta_env_max = o.bemax * M_PI / 180.0; }
+    if (o.wbenv >= 0) { cfg.config.w_beta_env = o.wbenv; }
     if (o.qw >= 0) { cfg.air.q_wind_xy = o.qw; }
     if (o.qwz >= 0) { cfg.air.q_wind_z = o.qwz; }
     if (o.p0w >= 0) { cfg.air.p0_xy = o.p0w; }
@@ -460,6 +474,11 @@ int main(int argc, char **argv) {
             for (int i = 0; i < kNumAct; ++i) { std::fprintf(stderr, " %.5f", A.solution()(i)); }
             std::fprintf(stderr, " cost %.4f res", A.cost());
             for (int i = 0; i < 6; ++i) { std::fprintf(stderr, " %.4f", A.residual()(i)); }
+            std::fprintf(stderr, "\n");
+            const ConfigDiagnostics &cd = C.solver().diagnostics();
+            std::fprintf(stderr, "CFG t=%.2f coord %.2f beta %.1f alpha %.1f Fp %.2f %.2f %.2f terms", t, cd.coord,
+                         cd.beta * 57.3, cd.alpha * 57.3, cd.F_p.x(), cd.F_p.y(), cd.F_p.z());
+            for (int i = 0; i < 15; ++i) { std::fprintf(stderr, " %.3f", cd.terms(i)); }
             std::fprintf(stderr, "\n");
         }
 

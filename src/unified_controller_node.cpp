@@ -87,6 +87,8 @@ public:
         max_delay_ = declare_parameter<double>("max_delay", 0.08);
         fixed_delay_ = cfg.state_delay;
         cfg.config.reserve_enable = declare_parameter<bool>("reserve_enable", true);
+        cfg.config.coord_air_ahead = declare_parameter<bool>("coord_air_ahead", cfg.config.coord_air_ahead);
+        cfg.config.beta_env = declare_parameter<bool>("beta_env", cfg.config.beta_env);
         // Air data: pull the horizontal wind toward zero below v_obs, where it is not
         // observable (air_data.h). 0 disables.
         cfg.air.tau_wlow = declare_parameter<double>("air_tau_wlow", 5.0);

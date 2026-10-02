@@ -88,6 +88,30 @@ struct ConfigSolverConfig {
     double yaw_margin_gain = 1.3;   // margin = gain * asin(|Mz| / (T_front * arm)), see setYawDemand
     double yaw_margin_fade_q = 60.0;   // the margin fades out by this dynamic pressure [Pa] (10 m/s)
     bool coordinated_pricing = true;   // price candidate attitudes at zero sideslip in forward flight
+    // The schedule above is on the REFERENCE speed, so coordination fades as a
+    // deceleration ends -- while a headwind still holds the airspeed at 13-16 m/s.
+    // The solve then buys braking from the fuselage broadside (the airbrake loop
+    // coordinated pricing exists to stop): 40-70 deg of sideslip offline, and in
+    // Gazebo (2 Oct, draw 34) 60 deg, the rudder pinned and 11 m of altitude lost.
+    // With this on, coordination also follows the AIRSPEED while the air comes
+    // from within coord_ahead_deg of the reference heading (fading out by twice
+    // that), so a hover in a crosswind is still priced as it is.
+    bool coord_air_ahead = false;
+    double coord_ahead_deg = 30.0;
+    double coord_air_v0 = 10.0;   // the airspeed factor ramps in from here ... (above any hover-in-wind
+    double coord_air_v1 = 13.0;   // ... to full here: 8 m/s (beta_speed) cost the slow scenarios in wind)
+    // Sideslip ENVELOPE (beta_env), the yaw counterpart of the alpha limit. When the
+    // reference asks for more braking than the backward-tilt stop allows, the
+    // feasibility residual (w_feasible 4/N) outweighs side force (w_side 2/N) and
+    // sideslip (w_beta 6/rad), so the solve yawed the braking force out of body x --
+    // and past 60 deg of sideslip the alpha penalty switches off, leaving it free to
+    // brake by rolling the thrust backward (offline: v_back 2.7 -> 15.8, beta 59 deg,
+    // alpha term 0; Gazebo draw 34: roll 57 deg, 11 m lost). With the envelope the
+    // unreachable braking is left as a feasibility violation, i.e. along-track lag.
+    // Gated like coord_air_ahead: airspeed from within ahead of the reference heading.
+    bool beta_env = false;
+    double beta_env_max = 15.0 * M_PI / 180.0;   // [rad]
+    double w_beta_env = 40.0;                    // [1/rad], as w_alpha
     // Envelope.
     double alpha_max = 0.26;      // wing alpha limit, before the gust margin [rad]
     double alpha_gust_k = 2.0;    // margin = k * sigma_w_vertical / V
@@ -108,6 +132,8 @@ struct ConfigDiagnostics {
     double reserve_x = 0.0, reserve_z = 0.0;
     double alpha = 0.0, alpha_limit = 0.0, beta = 0.0;
     double airspeed = 0.0;
+    double coord = 0.0;               // coordination blend in use (0 hover .. 1 forward flight)
+    Eigen::Matrix<double, 15, 1> terms = Eigen::Matrix<double, 15, 1>::Zero();   // residual terms at the solution
     double cost = 0.0;
 };
 
@@ -212,7 +238,18 @@ public:
         const double vb = std::min(V, v_ref_);
         const double b = std::min(1.0, (vb / cfg_.beta_speed) * (vb / cfg_.beta_speed));
         w_beta_ = cfg_.w_beta * b;
-        coord_ = cfg_.coordinated_pricing ? b : 0.0;
+        double bc = b;
+        fwd_air_ = 0.0;
+        const double Vah = std::hypot(v_air_W.x(), v_air_W.y());
+        if ((cfg_.coord_air_ahead || cfg_.beta_env) && Vah > 0.5) {
+            const double off = std::abs(wrap(std::atan2(v_air_W.y(), v_air_W.x()) - psi_ref));
+            const double a0 = cfg_.coord_ahead_deg * M_PI / 180.0;
+            const double ahead = std::clamp((2.0 * a0 - off) / a0, 0.0, 1.0);
+            fwd_air_ = ahead * std::clamp((Vah - cfg_.coord_air_v0) / std::max(cfg_.coord_air_v1 - cfg_.coord_air_v0, 0.1), 0.0, 1.0);
+        }
+        if (cfg_.coord_air_ahead) { bc = std::max(bc, fwd_air_); }
+        diag_.coord = bc;
+        coord_ = cfg_.coordinated_pricing ? bc : 0.0;
         const double lv = std::clamp(V / cfg_.level_speed, 0.0, 1.0);
         w_level_ = cfg_.w_level_hover + (cfg_.w_level - cfg_.w_level_hover) * lv;
         max_tilt_ = cfg_.max_tilt_hover + (cfg_.max_tilt_rad - cfg_.max_tilt_hover) * lv;
@@ -373,7 +410,8 @@ private:
             diag_.alpha = alpha;
             diag_.beta = beta;
         }
-        Eigen::VectorXd r(14);
+        const double ex_beta = cfg_.beta_env ? fwd_air_ * over(std::abs(beta) - cfg_.beta_env_max) : 0.0;
+        Eigen::VectorXd r(15);
         r << cfg_.w_side * Fp.y(),
              cfg_.w_yaw_feasible * ex_yaw,
              cfg_.w_feasible * v_up,
@@ -387,7 +425,9 @@ private:
              w_level_ * z(1),
              cfg_.w_smooth * (z(0) - z_prev_(0)),
              cfg_.w_smooth * (z(1) - z_prev_(1)),
-             cfg_.w_smooth * wrap(z(2) - z_prev_(2));
+             cfg_.w_smooth * wrap(z(2) - z_prev_(2)),
+             cfg_.w_beta_env * ex_beta;
+        if (record) { diag_.terms = r; }
         return r;
     }
 
@@ -401,6 +441,7 @@ private:
     double reserve_x_ = 0.0, reserve_z_ = 0.0, alpha_limit_ = 0.3;
     double decel_ref_ = 0.0;
     double w_heading_ = 1.0, w_beta_ = 0.0, psi_ref_ = 0.0;
+    double fwd_air_ = 0.0;   // forward-flight factor from the airspeed and its direction (beta_env, coord_air_ahead)
     double w_level_ = 3.0, w_alpha_ = 0.0;
     double yaw_margin_ = 4.0 * M_PI / 180.0;
     double max_tilt_ = 0.45;
