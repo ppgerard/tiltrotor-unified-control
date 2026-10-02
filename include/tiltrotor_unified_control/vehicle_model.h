@@ -60,6 +60,12 @@ struct Rotor {
     double ja = 0.25;            // f(J) = 1 - ja*x - (1-ja)*x^2, x = J/j0
     double w_min = 10.0, w_max = 1139.0;
     double inertia = 1.676e-4;   // spin inertia, for the gyroscopic term [kg m^2]
+    // In-plane (H-) force and rolling moment of the gz MulticopterMotorModel:
+    // F = -|w| * drag_coef * v_perp, M = -|w| * roll_coef * v_perp, v_perp the
+    // air velocity perpendicular to the rotor axis. ~1.3 N per rotor at
+    // 800 rad/s and 20 m/s; missing, it was read as wind by the air data.
+    double drag_coef = 8.06428e-5;
+    double roll_coef = 1e-6;
 };
 
 struct VehicleModel {
@@ -96,6 +102,8 @@ struct RotorOut {
     Vec3 pos = Vec3::Zero();     // rotor centre, body
     double thrust = 0.0;         // with the inflow factor [N]
     double v_induced = 0.0;      // at the disc [m/s]
+    double w_abs = 0.0;          // |rotor speed| [rad/s]
+    Vec3 v_perp = Vec3::Zero();  // air velocity perpendicular to the axis, body [m/s]
 };
 using RotorStates = std::array<RotorOut, 3>;
 
@@ -128,7 +136,10 @@ inline RotorStates rotorStates(const VehicleModel &m, const Act &u, const Vec3 &
         o.pos = rotorPosition(r, tilt);
         const double w = std::max(0.0, u(i));
         const double t0 = r.k * w * w;
-        const double v_ax = (v_air_b + omega_b.cross(o.pos)).dot(o.axis);
+        const Vec3 v_loc = v_air_b + omega_b.cross(o.pos);
+        const double v_ax = v_loc.dot(o.axis);
+        o.w_abs = w;
+        o.v_perp = v_loc - v_ax * o.axis;
         const double n = w / (2.0 * M_PI);
         const double J = (n > 1.0) ? v_ax / (n * r.diameter) : 0.0;
         o.thrust = m.inflow ? inflowFactor(r, J) * t0 : t0;
@@ -176,8 +187,12 @@ inline Wrench propulsionWrench(const VehicleModel &m, const RotorStates &rs) {
     Wrench w;
     for (int i = 0; i < 3; ++i) {
         const Vec3 f = rs[i].thrust * rs[i].axis;
-        w.F += f;
-        w.M += rs[i].pos.cross(f) - m.rotors[i].spin * m.rotors[i].km * rs[i].thrust * rs[i].axis;
+        // v_air is the body's velocity relative to the air, so the in-plane
+        // drag opposes it: F = -|w| c v_perp.
+        const Vec3 fh = -rs[i].w_abs * m.rotors[i].drag_coef * rs[i].v_perp;
+        w.F += f + fh;
+        w.M += rs[i].pos.cross(f + fh) - m.rotors[i].spin * m.rotors[i].km * rs[i].thrust * rs[i].axis
+               - rs[i].w_abs * m.rotors[i].roll_coef * rs[i].v_perp;
     }
     return w;
 }

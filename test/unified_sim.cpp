@@ -68,7 +68,7 @@ struct Options {
     double rmax = -1, rk = -1, tailres = -1, rmin = -1, hb = -1, wbeta = -1, walpha = -1, yfade = -1, bspeed = -1; int coordp = -1;
     double sigma_fixed = -1;
     double qw = -1, qwz = -1, p0w = -1;   // wind estimator process noise and initial std
-    int ebias = -1;
+    int ebias = -1, ekt = -1; double p0kt = -1;
     double p0b = -1, rz = -1, qb = -1, wrate = -1, tauwxy = -1; int gdob = -1, gstate = -1; double gdev = -1, trate = -1;   // gust intensity the reserve is designed for, applied ALWAYS (non-adaptive baseline)   // allocator wrench weights "Fx,Fy,Fz,Mx,My,Mz"
     std::string csv;
 };
@@ -125,6 +125,8 @@ Options parse(int argc, char **argv) {
         else if (k == "qwz") { o.qwz = std::stod(v); }
         else if (k == "p0w") { o.p0w = std::stod(v); }
         else if (k == "ebias") { o.ebias = std::stoi(v); }
+        else if (k == "ekt") { o.ekt = std::stoi(v); }
+        else if (k == "p0kt") { o.p0kt = std::stod(v); }
         else if (k == "p0b") { o.p0b = std::stod(v); }
         else if (k == "rz") { o.rz = std::stod(v); }
         else if (k == "qb") { o.qb = std::stod(v); }
@@ -298,6 +300,8 @@ int main(int argc, char **argv) {
     if (o.qwz >= 0) { cfg.air.q_wind_z = o.qwz; }
     if (o.p0w >= 0) { cfg.air.p0_xy = o.p0w; }
     if (o.ebias >= 0) { cfg.air.estimate_bias = o.ebias != 0; }
+    if (o.ekt >= 0) { cfg.air.estimate_thrust_scale = o.ekt != 0; }
+    if (o.p0kt >= 0) { cfg.air.p0_kt = o.p0kt; }
     if (o.p0b >= 0) { cfg.air.p0_bias = o.p0b; }
     if (o.rz >= 0) { cfg.air.r_force_z = o.rz; }
     if (o.qb >= 0) { cfg.air.q_bias = o.qb; }
@@ -337,7 +341,7 @@ int main(int argc, char **argv) {
     if (csv) {
         std::fprintf(csv, "t,seg,x,y,z,xr,yr,zr,vx,vy,vz,vxr,vyr,vzr,roll,pitch,yaw,roll_d,pitch_d,yaw_d,"
                           "w0,w1,w2,chi0,chi1,ail_l,ail_r,elev,rud,airspeed,alpha,beta,"
-                          "wind_x,wind_y,wind_z,west_x,west_y,west_z,rx,rz,fpx,fpy,fpz,gx,gz,sat,mz,ymargin,hw,fcx,fcy,fcz,fdx,fdy,fdz,tdz,hoff,frx,fry,frz,rsx,rsy,rsz,rmx,rmy,rmz,sx,sy,sz,wsx,wsy,wsz,Pxx,Pzz,Sxx,Szz\n");
+                          "wind_x,wind_y,wind_z,west_x,west_y,west_z,rx,rz,fpx,fpy,fpz,gx,gz,sat,mz,ymargin,hw,fcx,fcy,fcz,fdx,fdy,fdz,tdz,hoff,frx,fry,frz,rsx,rsy,rsz,rmx,rmy,rmz,sx,sy,sz,wsx,wsy,wsz,Pxx,Pzz,Sxx,Szz,bx,by,bz,kt\n");
     }
 
     std::map<int, SegStats> stats;
@@ -433,7 +437,7 @@ int main(int argc, char **argv) {
             const Vec3 wt = P.wind();
             std::fprintf(csv, "%.2f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
                               "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
-                              "%.2f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f\n",
+                              "%.2f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.4f\n",
                          t, r.segment, P.p.x(), P.p.y(), P.p.z(), r.p.x(), r.p.y(), r.p.z(),
                          P.v.x(), P.v.y(), P.v.z(), r.v.x(), r.v.y(), r.v.z(),
                          eul(0), eul(1), eul(2), ed(0), ed(1), ed(2),
@@ -451,7 +455,9 @@ int main(int argc, char **argv) {
                          C.diagnostics().s.x(), C.diagnostics().s.y(), C.diagnostics().s.z(),
                          C.staState().x(), C.staState().y(), C.staState().z(),
                          C.airData().covariance()(0, 0), C.airData().covariance()(2, 2),
-                         C.diagnostics().gust_sigma(0, 0), C.diagnostics().gust_sigma(2, 2));
+                         C.diagnostics().gust_sigma(0, 0), C.diagnostics().gust_sigma(2, 2),
+                         C.airData().bias().x(), C.airData().bias().y(), C.airData().bias().z(),
+                         C.airData().thrustScale());
         }
         if (!P.p.allFinite() || e.norm() > 25.0) { failed = true; fail_t = t; break; }
     }
@@ -482,6 +488,9 @@ int main(int argc, char **argv) {
                 100 * std::sqrt(e2 / std::max(1, n)), 100 * emax, tvs / Ttot * 180 / M_PI, tvt / Ttot * 180 / M_PI,
                 tvr / Ttot, failed ? "  ** FAILED **" : "");
     if (failed) { std::printf("  failed at t=%.1f\n", fail_t); }
+    double energy = 0.0;
+    for (auto &kv : stats) { energy += kv.second.power * 0.01; }
+    std::printf("  ENERGY %.0f J, mean power %.1f W\n", energy, energy / Ttot);
     std::printf("  saturation causes [%% of cycles]:");
     const char *nm[12] = {"w0", "w1", "w2", "chi0", "chi1", "ailL", "ailR", "elev", "rud", "-", "Fz", "M"};
     for (auto &kv : sat_bits) { std::printf(" %s %.1f", nm[kv.first], 100.0 * kv.second / std::max(1, n)); }

@@ -19,6 +19,13 @@
 // self-consistent. A body-fixed bias absorbs a constant model error; the wind
 // is world-fixed, so any turn tells the two apart.
 //
+// THRUST SCALE k: h += R * k * sum(T_i * axis_i). A thrust-coefficient or mass
+// error is PROPORTIONAL to the thrust, so it turns with the nacelles; an
+// additive body bias does not. With the bias alone a 13% thrust deficit was
+// absorbed as b_z in hover and then, the moment the nacelles tilted, its new
+// body-x part (0.13 T sin(chi) ~ 0.5 N) was read as a 3 m/s tailwind: at
+// hover the only wind sensitivity is the rotor in-plane drag, ~0.17 N per m/s.
+//
 // Gust statistics: the high-pass of the wind estimate (w - w_slow), LESS the
 // estimator's own covariance, gives the gust covariance Sigma_w. The
 // configuration solver turns it into the direct-force reserve.
@@ -53,6 +60,10 @@ struct AirDataConfig {
                                   // "headwind" in hover (cheaper under the priors), and the estimate then
                                   // followed the ground speed through the acceleration.
     bool estimate_bias = true;
+    bool estimate_thrust_scale = true;
+    double p0_kt = 0.15;          // initial thrust-scale std (ct +-15%, mass +-8%)
+    double q_kt = 0.005;          // thrust-scale random walk [1/sqrt(s)] (battery sag)
+    double kt_max = 0.35;
     // The MEAN wind cannot change faster than this [m/s^2] (0: unbounded). A
     // wind estimate that keeps pace with an accelerating aircraft is exactly
     // the trap: at an estimated airspeed near zero, lift and drag have zero
@@ -78,7 +89,7 @@ struct AirDataConfig {
 
 class AirDataEstimator {
 public:
-    static constexpr int N = 9;   // mean wind (0-2), gust (3-5), force bias (6-8)
+    static constexpr int N = 10;  // mean wind (0-2), gust (3-5), force bias (6-8), thrust scale (9)
     using VecN = Eigen::Matrix<double, N, 1>;
     using MatN = Eigen::Matrix<double, N, N>;
 
@@ -88,14 +99,16 @@ public:
         reset();
     }
     void reset() {
-        wm_.setZero(); wg_.setZero(); b_.setZero();
+        wm_.setZero(); wg_.setZero(); b_.setZero(); kt_ = 0.0;
         trend_.setZero(); trend_init_ = false;
         w_slow_.setZero();
         P_.setZero();
         P_.diagonal() << cfg_.p0_xy * cfg_.p0_xy, cfg_.p0_xy * cfg_.p0_xy, 1.0,
             cfg_.sigma_gust_xy * cfg_.sigma_gust_xy, cfg_.sigma_gust_xy * cfg_.sigma_gust_xy,
             cfg_.sigma_gust_z * cfg_.sigma_gust_z,
-            cfg_.p0_bias * cfg_.p0_bias, cfg_.p0_bias * cfg_.p0_bias, cfg_.p0_bias * cfg_.p0_bias;
+            cfg_.p0_bias * cfg_.p0_bias, cfg_.p0_bias * cfg_.p0_bias, cfg_.p0_bias * cfg_.p0_bias,
+            cfg_.p0_kt * cfg_.p0_kt;
+        if (!cfg_.estimate_thrust_scale) { P_(9, 9) = 0.0; }
         if (!cfg_.gust_state) { P_.block<3, 3>(3, 3).setZero(); P_.block<3, 3>(3, 0).setZero(); P_.block<3, 3>(0, 3).setZero(); }
         if (!cfg_.estimate_bias) { P_.block<3, 3>(6, 6).setZero(); }
         sigma_ = Mat3::Identity() * 0.01;
@@ -130,25 +143,34 @@ public:
         if (cfg_.estimate_bias) {
             for (int i = 6; i < 9; ++i) { P_(i, i) += cfg_.q_bias * cfg_.q_bias * dt; }
         }
+        if (cfg_.estimate_thrust_scale) { P_(9, 9) += cfg_.q_kt * cfg_.q_kt * dt; }
 
         // ---- Update ----
         const Vec3 y = model_.mass * (R * a_spf_b);
+        Vec3 thrust_b = Vec3::Zero();
         auto h = [&](const Vec3 &w) {
             const Vec3 v_air_b = R.transpose() * (v_W - w);
-            return Vec3(R * (totalWrench(model_, u, v_air_b, omega_b).F + b_));
+            const RotorStates rs = rotorStates(model_, u, v_air_b, omega_b);
+            Vec3 ft = Vec3::Zero();
+            for (const auto &r : rs) { ft += r.thrust * r.axis; }
+            thrust_b = ft;
+            Wrench wr = propulsionWrench(model_, rs);
+            wr += aeroWrench(model_, u, v_air_b, omega_b, rs);
+            return Vec3(R * (wr.F + kt_ * ft + b_));
         };
         const Vec3 w = wm_ + wg_;
-        const Vec3 h0 = h(w);
         Mat3 Hw;
         for (int j = 0; j < 3; ++j) {
             Vec3 d = Vec3::Zero();
             d(j) = 0.05;
             Hw.col(j) = (h(w + d) - h(w - d)) / 0.1;
         }
+        const Vec3 h0 = h(w);   // last, so thrust_b is at the estimate
         Eigen::Matrix<double, 3, N> H = Eigen::Matrix<double, 3, N>::Zero();
         H.leftCols<3>() = Hw;
         if (cfg_.gust_state) { H.block<3, 3>(0, 3) = Hw; }
-        if (cfg_.estimate_bias) { H.rightCols<3>() = R; }
+        if (cfg_.estimate_bias) { H.block<3, 3>(0, 6) = R; }
+        if (cfg_.estimate_thrust_scale) { H.col(9) = R * thrust_b; }
         const Vec3 rb(cfg_.r_force_xy, cfg_.r_force_xy, cfg_.r_force_z);
         const Mat3 Rm = R * Eigen::Matrix3d(rb.cwiseProduct(rb).asDiagonal()) * R.transpose();
         const Vec3 nu = y - h0;
@@ -164,7 +186,8 @@ public:
             }
             wm_ += dwm;
             if (cfg_.gust_state) { wg_ += dx.segment<3>(3); }
-            if (cfg_.estimate_bias) { b_ += dx.tail<3>(); }
+            if (cfg_.estimate_bias) { b_ += dx.segment<3>(6); }
+            if (cfg_.estimate_thrust_scale) { kt_ += dx(9); }
             P_ = (MatN::Identity() - K * H) * P_;
             P_ = 0.5 * (P_ + P_.transpose());
         } else {
@@ -183,7 +206,8 @@ public:
             wm_ += dev_c - dev;
         }
         if (b_.norm() > cfg_.bias_max) { b_ *= cfg_.bias_max / b_.norm(); }
-        if (!wm_.allFinite() || !wg_.allFinite() || !b_.allFinite()) { reset(); }
+        kt_ = std::clamp(kt_, -cfg_.kt_max, cfg_.kt_max);
+        if (!wm_.allFinite() || !wg_.allFinite() || !b_.allFinite() || !std::isfinite(kt_)) { reset(); }
 
         // ---- Gust statistics (the wind estimate's high-pass, less its own
         // uncertainty). The controller can take them from its force observer
@@ -215,6 +239,7 @@ public:
     const Vec3 &windMean() const { return wm_; }
     const Vec3 &gust() const { return wg_; }
     const Vec3 &bias() const { return b_; }
+    double thrustScale() const { return kt_; }
     const Mat3 &gustCovariance() const { return sigma_; }
     Mat3 covariance() const { return P_.topLeftCorner<3, 3>(); }
     double nis() const { return nis_; }
@@ -226,6 +251,7 @@ private:
     VehicleModel model_;
     AirDataConfig cfg_;
     Vec3 wm_ = Vec3::Zero(), wg_ = Vec3::Zero(), b_ = Vec3::Zero();
+    double kt_ = 0.0;
     Vec3 trend_ = Vec3::Zero();
     bool trend_init_ = false;
     Vec3 w_slow_ = Vec3::Zero();
