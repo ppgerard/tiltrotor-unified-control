@@ -71,6 +71,14 @@ struct AirDataConfig {
     // unexplained lift -- can pull the estimate back.
     double wind_rate_max = 0.0;   // superseded by the trend constraint below (it starved gust tracking)
     double tau_wxy = 0.0;      // horizontal wind pulled toward zero with this time [s] (0: off)
+    // LOW-AIRSPEED PULL: below v_obs the horizontal wind is barely observable (only the
+    // rotor in-plane drag, ~0.17 N per m/s) and turbulence walks the estimate by metres
+    // per second -- measured offline AND in SITL. Carried into an acceleration, a wrong
+    // estimate is what engages the trap (SITL: 3 m/s off at hover -> 6.3 m/s off at
+    // 11 m/s -> nacelles vertical, nose down, 13 m of sink). Pull the mean toward zero
+    // there, weighted by (1 - V_air/v_obs). A real steady wind keeps V_air above v_obs.
+    double tau_wlow = 5.0;     // [s] (0: off). SITL turbulence: 306 -> 14 cm on the trap case
+    double v_obs = 4.0;        // [m/s]
     // GUST state: zero-mean, first-order Gauss-Markov. It lets the airspeed
     // follow gusts (the models need it) while the rate-limited MEAN cannot
     // follow the aircraft's own acceleration -- a gust that tried to would
@@ -132,6 +140,11 @@ public:
         if (cfg_.gust_state) { for (int i = 0; i < 3; ++i) { ag(i) = std::exp(-dt / tg(i)); F(3 + i, 3 + i) = ag(i); } }
         wm_.z() *= dz;
         if (cfg_.tau_wxy > 0.0) { wm_.head<2>() *= F(0, 0); }
+        if (cfg_.tau_wlow > 0.0 && cfg_.v_obs > 0.0) {
+            const double va = (v_W - (wm_ + wg_)).norm();
+            const double wgt = std::clamp(1.0 - va / cfg_.v_obs, 0.0, 1.0);
+            wm_.head<2>() *= std::exp(-dt * wgt / cfg_.tau_wlow);
+        }
         if (cfg_.gust_state) { wg_ = wg_.cwiseProduct(ag); } else { wg_.setZero(); }
         P_ = F * P_ * F.transpose();
         P_(0, 0) += cfg_.q_wind_xy * cfg_.q_wind_xy * dt;

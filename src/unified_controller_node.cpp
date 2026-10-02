@@ -87,6 +87,10 @@ public:
         max_delay_ = declare_parameter<double>("max_delay", 0.08);
         fixed_delay_ = cfg.state_delay;
         cfg.config.reserve_enable = declare_parameter<bool>("reserve_enable", true);
+        // Air data: pull the horizontal wind toward zero below v_obs, where it is not
+        // observable (air_data.h). 0 disables.
+        cfg.air.tau_wlow = declare_parameter<double>("air_tau_wlow", 5.0);
+        cfg.air.v_obs = declare_parameter<double>("air_v_obs", 4.0);
         cfg.direct_force = declare_parameter<bool>("direct_force", true);
         cfg.alloc.coupled_ailerons = declare_parameter<bool>("coupled_ailerons", true);
         heading_weight_ = declare_parameter<double>("heading_weight", -1.0);

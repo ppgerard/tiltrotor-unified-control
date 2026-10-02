@@ -73,7 +73,9 @@ struct Options {
     int ebias = -1, ekt = -1; double p0kt = -1;
     int sdelay = 1; double cdelay = -1;   // odometry delay [steps]; controller's state_delay [s]
     double tcov = -1, tmean = -1;
-    double vbias = 0.0; int debias = 0;   // injected vertical-velocity bias [m/s] (PX4's, measured +-0.09-0.15); remove it
+    double vbias = 0.0; int debias = 0;
+    double twlow = -1;   // air-data low-airspeed pull time [s]
+   // injected vertical-velocity bias [m/s] (PX4's, measured +-0.09-0.15); remove it
    // gust-statistics averaging / slow-mean times [s]
     int jit = 0, mdelay = 0;   // jit: odometry sampled off the control tick, transport U(4,13) ms (SITL-measured);
                                // mdelay: the controller predicts over each sample's ACTUAL age (the node does)
@@ -139,6 +141,7 @@ Options parse(int argc, char **argv) {
         else if (k == "jit") { o.jit = std::stoi(v); }
         else if (k == "tcov") { o.tcov = std::stod(v); }
         else if (k == "vbias") { o.vbias = std::stod(v); }
+        else if (k == "twlow") { o.twlow = std::stod(v); }
         else if (k == "debias") { o.debias = std::stoi(v); }
         else if (k == "tmean") { o.tmean = std::stod(v); }
         else if (k == "mdelay") { o.mdelay = std::stoi(v); }
@@ -318,6 +321,7 @@ int main(int argc, char **argv) {
     if (o.ebias >= 0) { cfg.air.estimate_bias = o.ebias != 0; }
     if (o.ekt >= 0) { cfg.air.estimate_thrust_scale = o.ekt != 0; }
     if (o.tcov > 0) { cfg.air.tau_cov = o.tcov; }
+    if (o.twlow >= 0) { cfg.air.tau_wlow = o.twlow; }
     if (o.tmean > 0) { cfg.air.tau_mean = o.tmean; }
     if (o.p0kt >= 0) { cfg.air.p0_kt = o.p0kt; }
     if (o.p0b >= 0) { cfg.air.p0_bias = o.p0b; }
