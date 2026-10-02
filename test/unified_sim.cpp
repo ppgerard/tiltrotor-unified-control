@@ -26,6 +26,7 @@
 //     csv=path          time series out
 //     heading_w=-1      heading weight (<0: speed-scheduled)
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -357,6 +358,7 @@ int main(int argc, char **argv) {
     }
 
     std::map<int, SegStats> stats;
+    std::vector<double> ctl_us;
     std::map<int, int> sat_bits;
     Act cmd = P.x;
     Act x_last = P.x;
@@ -417,7 +419,10 @@ int main(int argc, char **argv) {
             C.setGustOverride(true, Eigen::Matrix3d(s.cwiseProduct(s).asDiagonal()));
         }
         if (o.true_wind) { C.setWindOverride(true, P.wind()); }
+        const auto tc0 = std::chrono::steady_clock::now();
         cmd = C.update();
+        const double tc_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc0).count();
+        ctl_us.push_back(tc_us);
         if (t >= o.dump_t0 && t <= o.dump_t1) {
             const WrenchAllocator &A = C.allocator();
             const Wrench &tg = A.lastTarget();
@@ -523,6 +528,11 @@ int main(int argc, char **argv) {
     double energy = 0.0;
     for (auto &kv : stats) { energy += kv.second.power * 0.01; }
     std::printf("  ENERGY %.0f J, mean power %.1f W\n", energy, energy / Ttot);
+    if (!ctl_us.empty()) {
+        std::sort(ctl_us.begin(), ctl_us.end());
+        std::printf("  CONTROLLER %.0f us median, %.0f us p99, %.0f us max per 10 ms cycle\n", ctl_us[ctl_us.size() / 2],
+                    ctl_us[static_cast<size_t>(0.99 * (ctl_us.size() - 1))], ctl_us.back());
+    }
     std::printf("  saturation causes [%% of cycles]:");
     const char *nm[12] = {"w0", "w1", "w2", "chi0", "chi1", "ailL", "ailR", "elev", "rud", "-", "Fz", "M"};
     for (auto &kv : sat_bits) { std::printf(" %s %.1f", nm[kv.first], 100.0 * kv.second / std::max(1, n)); }
