@@ -106,6 +106,9 @@ struct AllocatorWeights {
     // torque noise times 1/q. With it, increments go to the actuators that
     // are effective NOW, which is the WLS incremental allocation of INDI.
     Act move = (Act() << 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0).finished();
+    // Exploration switches (defaults = shipped).
+    bool invert_dynamics = true;   // false: command the solution directly; each actuator follows at its own lag
+    int iterations = 3;            // Gauss-Newton iterations per cycle
 };
 
 class WrenchAllocator {
@@ -167,7 +170,7 @@ public:
             x_des_.head<3>() = x_des_.head<3>().cwiseMax(lo_eff_.head<3>());
         }
         double cost = costAt(x_des_, tgt, v_air_b, omega_b);
-        for (int it = 0; it < 3; ++it) {
+        for (int it = 0; it < weights_.iterations; ++it) {
             const Vec6 w0 = totalWrench(model_, x_des_, v_air_b, omega_b).vec();
             Eigen::Matrix<double, 6, kNumAct> J;
             for (int j = 0; j < kNumAct; ++j) {
@@ -237,7 +240,13 @@ public:
         // actuator, bounded by what each can reach this cycle.
         saturated_ = false;
         sat_mask_ = 0;
-        for (int i = 0; i < kNumAct; ++i) {
+        if (!weights_.invert_dynamics) {
+            // Plain allocation: the solution is the command; each actuator gets
+            // there through its own lag. Saturation from the residual only.
+            cmd_ = x_des_.cwiseMax(dyn_.lo).cwiseMin(dyn_.hi);
+            if (cpl) { cmd_(AIL_R) = -cmd_(AIL_L); }
+        }
+        for (int i = 0; i < kNumAct && weights_.invert_dynamics; ++i) {
             double dx = closure_ * (x_des_(i) - x_(i));
             const double r = dyn_.rate_max(i) * dt_;
             const double up = std::min(alpha_up_(i) * (dyn_.hi(i) - x_(i)), r);
@@ -255,7 +264,7 @@ public:
             const double a = (dx >= 0.0) ? alpha_up_(i) : alpha_down_(i);
             cmd_(i) = std::clamp(x_(i) + dx / a, dyn_.lo(i), dyn_.hi(i));
         }
-        if (cpl) { cmd_(AIL_R) = -cmd_(AIL_L); }
+        if (cpl && weights_.invert_dynamics) { cmd_(AIL_R) = -cmd_(AIL_L); }
         // A wrench the solution cannot reach is saturation too (anti-windup).
         const Vec6 res = tgt - totalWrench(model_, x_des_, v_air_b, omega_b).vec();
         if (std::abs(res(2)) > 1.0) { saturated_ = true; sat_mask_ |= (1 << 10); }

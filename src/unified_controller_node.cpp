@@ -101,6 +101,15 @@ public:
         cfg.alloc.coupled_ailerons = declare_parameter<bool>("coupled_ailerons", true);
         heading_weight_ = declare_parameter<double>("heading_weight", -1.0);
         airborne_height_ = declare_parameter<double>("airborne_height", 0.3);
+        // Structural / gain variants (exploration; the defaults are the shipped law).
+        cfg.gains.K_R *= declare_parameter<double>("att_kr_scale", 1.0);
+        cfg.gains.K_W *= declare_parameter<double>("att_kw_scale", 1.0);
+        cfg.gains.att_law = declare_parameter<int>("att_law", cfg.gains.att_law);
+        cfg.gains.closure_tau = declare_parameter<double>("closure_tau", cfg.gains.closure_tau);
+        cfg.config.iterations = declare_parameter<int>("config_iterations", cfg.config.iterations);
+        cfg.gains.config_input_hz = declare_parameter<double>("config_input_hz", cfg.gains.config_input_hz);
+        cfg.config.joint = declare_parameter<bool>("config_joint", cfg.config.joint);
+        cfg.alloc.invert_dynamics = declare_parameter<bool>("alloc_invert_dynamics", cfg.alloc.invert_dynamics);
         controller_.configure(cfg);
         controller_.setHeadingWeight(heading_weight_);
 

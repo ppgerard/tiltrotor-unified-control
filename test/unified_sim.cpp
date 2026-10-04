@@ -83,6 +83,9 @@ struct Options {
     int jit = 0, mdelay = 0;   // jit: odometry sampled off the control tick, transport U(4,13) ms (SITL-measured);
                                // mdelay: the controller predicts over each sample's ACTUAL age (the node does)
     double p0b = -1, rz = -1, qb = -1, wrate = -1, tauwxy = -1; int gdob = -1, gstate = -1; double gdev = -1, trate = -1;   // gust intensity the reserve is designed for, applied ALWAYS (non-adaptive baseline)   // allocator wrench weights "Fx,Fy,Fz,Mx,My,Mz"
+    int att = -1, trans = -1, andi = -1, aiters = -1, citers = -1;
+    double k1r = -1, k2r = -1, klin = -1, closure = -1, kr = -1, kw = -1, cin = -1;
+    int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
     std::string csv;
 };
 
@@ -177,6 +180,25 @@ Options parse(int argc, char **argv) {
         else if (k == "pelev") { g_pelev = std::stod(v); }
         else if (k == "rk") { o.rk = std::stod(v); }
         else if (k == "tailres") { o.tailres = std::stod(v); }
+        else if (k == "att") { o.att = std::stoi(v); }
+        else if (k == "trans") { o.trans = std::stoi(v); }
+        else if (k == "andi") { o.andi = std::stoi(v); }
+        else if (k == "aiters") { o.aiters = std::stoi(v); }
+        else if (k == "citers") { o.citers = std::stoi(v); }
+        else if (k == "k1r") { o.k1r = std::stod(v); }
+        else if (k == "k2r") { o.k2r = std::stod(v); }
+        else if (k == "klin") { o.klin = std::stod(v); }
+        else if (k == "closure") { o.closure = std::stod(v); }
+        else if (k == "kr") { o.kr = std::stod(v); }
+        else if (k == "kw") { o.kw = std::stod(v); }
+        else if (k == "cin") { o.cin = std::stod(v); }
+        else if (k == "joint") { o.joint = std::stoi(v); }
+        else if (k == "jtb") { o.jtb = std::stoi(v); }
+        else if (k == "preview") { o.preview = std::stod(v); }
+        else if (k == "jiters") { o.jit_iters = std::stoi(v); }
+        else if (k == "jwf") { o.jwf = std::stod(v); }
+        else if (k == "jwm") { o.jwm = std::stod(v); }
+        else if (k == "jmv") { o.jmv = std::stod(v); }
         else if (k == "dump") { const auto c = v.find(','); o.dump_t0 = std::stod(v.substr(0, c)); o.dump_t1 = std::stod(v.substr(c + 1)); }
     }
     return o;
@@ -361,6 +383,24 @@ int main(int argc, char **argv) {
     if (o.mv_tilt >= 0) { cfg.alloc.move(CHI0) = cfg.alloc.move(CHI1) = o.mv_tilt; }
     if (o.mv_srf >= 0) { cfg.alloc.move.tail<4>().setConstant(o.mv_srf); }
     if (o.cdax >= 0.0) { cfg.model.cdA.x() = o.cdax; }
+    if (o.att >= 0) { cfg.gains.att_law = o.att; }
+    if (o.trans >= 0) { cfg.gains.trans_law = o.trans; }
+    if (o.k1r >= 0) { cfg.gains.k1_R *= o.k1r; }
+    if (o.k2r >= 0) { cfg.gains.k2_R *= o.k2r; }
+    if (o.klin >= 0) { cfg.gains.k_lin *= o.klin; }
+    if (o.andi >= 0) { cfg.alloc.invert_dynamics = o.andi != 0; }
+    if (o.aiters >= 0) { cfg.alloc.iterations = o.aiters; }
+    if (o.citers >= 0) { cfg.config.iterations = o.citers; }
+    if (o.closure >= 0) { cfg.gains.closure_tau = o.closure; }
+    if (o.kr >= 0) { cfg.gains.K_R *= o.kr; }
+    if (o.kw >= 0) { cfg.gains.K_W *= o.kw; }
+    if (o.cin >= 0) { cfg.gains.config_input_hz = o.cin; }
+    if (o.joint >= 0) { cfg.config.joint = o.joint != 0; }
+    if (o.jtb >= 0) { cfg.config.joint_moment_bias = o.jtb != 0; }
+    if (o.jit_iters >= 0) { cfg.config.joint_iterations = o.jit_iters; }
+    if (o.jwf >= 0) { cfg.config.w_joint_force = o.jwf; }
+    if (o.jwm >= 0) { cfg.config.w_joint_moment = o.jwm; }
+    if (o.jmv >= 0) { cfg.config.w_joint_move = o.jmv; }
     UnifiedController C;
     C.configure(cfg);
     C.setHeadingWeight(o.heading_w);
@@ -444,6 +484,7 @@ int main(int argc, char **argv) {
         C.setState(d.p, debias_f.update(d.p, d.v, t_samp), d.R, d.omega);
         C.setImu(d.a_spf, d.omega_dot, true);
         C.setReference(r.p, r.v, r.a, r.psi);
+        if (o.preview > 0.0) { C.setReferencePreview(traj.at(std::min(t + o.preview, T)).a); }
         if (o.sigma_fixed >= 0.0) {
             const Vec3 sf(o.sigma_fixed, o.sigma_fixed, 0.7 * o.sigma_fixed);
             C.setGustOverride(true, Eigen::Matrix3d(sf.cwiseProduct(sf).asDiagonal()));

@@ -83,6 +83,18 @@ struct UnifiedGains {
     double yaw_deficit_free = 0.03;              // yaw shortfall tolerated before yielding [N m]
     double yaw_yield_gain = 4.0;                 // heading yield rate per N m of shortfall [rad/s]
     double yaw_return_rate = 0.05;               // heading return rate once yaw can be held [rad/s]
+    // Structural variants (exploration; defaults are the shipped law).
+    // Attitude law on s_R = e_W + (K_R/K_W) e_R, on top of the torque DOB:
+    //   0  PD:        nu = -K_W s_R                       (shipped)
+    //   1  PD + STA:  nu = -K_W s_R + u_STA(s_R)
+    //   2  STA:       nu = -(K_R/K_W) e_W + u_STA(s_R)    (the landing ISTSMC's form)
+    int att_law = 0;
+    Vec3 k1_R = Vec3(3.0, 2.0, 0.4);             // [rad/s^2 / sqrt(rad/s)]
+    Vec3 k2_R = Vec3(0.6, 0.4, 0.08);            // [rad/s^3]
+    Vec3 sta_R_limit = Vec3(4.0, 4.0, 1.5);      // [rad/s^2]
+    // Translational law: 0 super-twisting (shipped); 1 linear, u = -k_lin s.
+    int trans_law = 0;
+    Vec3 k_lin = Vec3(1.5, 1.5, 2.0);
 };
 
 struct UnifiedConfig {
@@ -146,6 +158,7 @@ public:
         air_.reset();
         solver_.reset(R_);
         w_sta_.setZero();
+        w_R_.setZero();
         f_meas_lp_.setZero(); f_mod_lp_.setZero();
         t_meas_lp_.setZero(); t_mod_lp_.setZero();
         dob_init_ = false;
@@ -179,6 +192,10 @@ public:
     void setReference(const Vec3 &p, const Vec3 &v, const Vec3 &a, double psi) {
         p_r_ = p; v_r_ = v; a_r_ = a; psi_r_ = psi;
     }
+    // Exploration: the reference acceleration some time AHEAD, used only in
+    // the configuration's feedforward (so the attitude starts moving before
+    // the demand arrives). Not set: the current reference acceleration.
+    void setReferencePreview(const Vec3 &a_future) { a_prev_ = a_future; preview_ = true; }
     // < 0: speed-scheduled default; >= 0 overrides (large pins the heading).
     void setHeadingWeight(double w) { heading_weight_ = w; }
     // On the ground the accelerometer reads +g because the ground holds the
@@ -267,8 +284,10 @@ public:
         const Vec3 e_v = v_ - v_r_;
         const Vec3 s = e_v + g.lambda.cwiseProduct(e_p);
         diag_.s = s;
-        const Vec3 u_sta = px4_offboard::staReachingStep(s, w_sta_, sta_, g.sta_w_limit,
-                                                         alloc_.saturated(), dt);
+        const Vec3 u_sta = (g.trans_law == 1)
+                               ? Vec3(-g.k_lin.cwiseProduct(s))
+                               : px4_offboard::staReachingStep(s, w_sta_, sta_, g.sta_w_limit,
+                                                               alloc_.saturated(), dt);
         Vec3 a_cmd = a_r_ - g.lambda.cwiseProduct(e_v) + u_sta;
         for (int i = 0; i < 3; ++i) { a_cmd(i) = std::clamp(a_cmd(i), -g.accel_max(i), g.accel_max(i)); }
         const Vec3 F_req = m.mass * (a_cmd + m.gravity * Vec3::UnitZ()) - F_d;
@@ -290,7 +309,7 @@ public:
         // so a planned pull-up or level-off moves the attitude without the
         // filter's lag. Only the feedback and the observer -- the noisy part
         // -- are low-passed.
-        const Vec3 F_ff = m.mass * (a_r_ + m.gravity * Vec3::UnitZ());
+        const Vec3 F_ff = m.mass * ((preview_ ? a_prev_ : a_r_) + m.gravity * Vec3::UnitZ());
         if (!cfg_init_) { F_fb_lp_ = F_req - F_ff; v_air_lp_ = v_air_W; cfg_init_ = true; }
         F_fb_lp_ += ac * ((F_req - F_ff) - F_fb_lp_);
         // HAND-BACK (L3 -> L2). The configuration prices attitudes with the
@@ -383,6 +402,7 @@ public:
             const double vrh = v_r_.head<2>().norm();
             solver_.setReferenceDecel(vrh > 0.5 ? -a_r_.head<2>().dot(v_r_.head<2>()) / vrh : 0.0);
         }
+        solver_.setMomentBias(tau_d);
         const Mat3 R_d = solver_.solve(F_cfg_lp_, v_air_lp_, sigma, x_act, psi_r_ + heading_offset_, hw,
                                        dt, &R_);
         diag_.mz_demand = mz_lp_;
@@ -410,7 +430,18 @@ public:
         const Vec3 e_R(eRm(2, 1), eRm(0, 2), eRm(1, 0));
         const Vec3 omega_ref_b = R_.transpose() * R_d * omega_ref_f_;
         const Vec3 e_W = omega_ - omega_ref_b;
-        const Vec3 nu = -g.K_R.cwiseProduct(e_R) - g.K_W.cwiseProduct(e_W);
+        Vec3 nu = -g.K_R.cwiseProduct(e_R) - g.K_W.cwiseProduct(e_W);
+        if (g.att_law != 0) {
+            const Vec3 lam_R = g.K_R.cwiseQuotient(g.K_W);
+            const Vec3 s_R = e_W + lam_R.cwiseProduct(e_R);
+            if (grounded_) { w_R_.setZero(); }
+            px4_offboard::StaGains gr;
+            gr.k1 = g.k1_R; gr.k2 = g.k2_R;
+            const bool msat = (alloc_.saturationMask() & (1 << 11)) != 0;
+            const Vec3 u_R = px4_offboard::staReachingStep(s_R, w_R_, gr, g.sta_R_limit, msat, dt);
+            nu = (g.att_law == 1) ? Vec3(-g.K_W.cwiseProduct(s_R) + u_R)
+                                  : Vec3(-lam_R.cwiseProduct(e_W) + u_R);
+        }
         const Vec3 tau_req = m.inertia * nu + omega_.cross(m.inertia * omega_) -
                              m.inertia * omega_.cross(omega_ref_b) - tau_d;
         diag_.e_R = e_R;
@@ -445,6 +476,10 @@ public:
             Act pref = Act::Zero();
             for (int i = 0; i < 3; ++i) { pref(i) = m.rotors[i].w_min; }
             pref(CHI0) = pref(CHI1) = gamma;
+            if (cfg_.config.joint) {   // the joint solution's tilts are the null-space target
+                pref(CHI0) = solver_.jointActuators()(CHI0);
+                pref(CHI1) = solver_.jointActuators()(CHI1);
+            }
             alloc_.setPreferred(pref);
         }
         // Tail rotor parked in wing-borne FLIGHT (the elevator takes pitch),
@@ -479,6 +514,7 @@ private:
     ConfigSolver solver_;
     px4_offboard::StaGains sta_;
     Vec3 w_sta_ = Vec3::Zero();
+    Vec3 w_R_ = Vec3::Zero();
 
     // State and measurements.
     Vec3 p_ = Vec3::Zero(), v_ = Vec3::Zero(), omega_ = Vec3::Zero();
@@ -489,6 +525,8 @@ private:
     // Reference.
     Vec3 p_r_ = Vec3::Zero(), v_r_ = Vec3::Zero(), a_r_ = Vec3::Zero();
     double psi_r_ = 0.0;
+    Vec3 a_prev_ = Vec3::Zero();
+    bool preview_ = false;
     double heading_weight_ = -1.0;
     bool gust_override_ = false;
     bool wind_override_ = false;

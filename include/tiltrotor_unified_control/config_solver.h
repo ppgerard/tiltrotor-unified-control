@@ -44,6 +44,7 @@
 
 #include <eigen3/Eigen/Eigen>
 
+#include "px4_offboard_lowlevel/unified/box_ls.h"
 #include "px4_offboard_lowlevel/unified/vehicle_model.h"
 
 namespace unified {
@@ -125,6 +126,19 @@ struct ConfigSolverConfig {
     double rate_max = 2.5;        // roll/pitch reference slew [rad/s]
     double yaw_rate_max = 0.6;    // yaw reference slew [rad/s]: hover yaw authority is small
     int iterations = 2;
+    // JOINT variant (exploration, off): attitude AND a steady actuator state
+    // solved together with the full wrench model (attitude as a virtual
+    // actuator, Mancinelli et al. T-RO 2024), instead of pricing attitudes
+    // against an envelope of what tilt + thrust can make. The force and the
+    // steady moment must both balance; the reserves act on the actuators'
+    // own propulsive force. The actuator part becomes L3's preferred state.
+    bool joint = false;
+    double w_joint_force = 4.0;    // [1/N]
+    double w_joint_moment = 40.0;  // steady moment [1/(N m)]
+    double w_joint_move = 0.3;     // actuator move from last solution (scaled units)
+    double w_joint_surf = 0.05;    // surfaces toward centre (scaled units)
+    int joint_iterations = 3;
+    bool joint_moment_bias = false;   // balance the observed moment residual too
 };
 
 struct ConfigDiagnostics {
@@ -281,6 +295,10 @@ public:
                               (cfg_.yaw_decouple_speed > 0.0 && v_ref_ >= cfg_.yaw_decouple_speed);
         diag_.yaw_decoupled = decouple;
         if (decouple) { z_(2) = solveYaw(v_air_W, dt); }
+        if (cfg_.joint) {
+            solveJoint(F_req_W, v_air_W, u, dt, decouple);
+            return rot(z_);
+        }
         double cost = residual(z_, F_req_W, v_air_W, u_aero).squaredNorm();
         for (int it = 0; it < cfg_.iterations; ++it) {
             const Eigen::VectorXd r0 = residual(z_, F_req_W, v_air_W, u_aero);
@@ -320,6 +338,10 @@ public:
 
     const ConfigDiagnostics &diagnostics() const { return diag_; }
     const Vec3 &euler() const { return z_; }
+    const Act &jointActuators() const { return uj_; }
+    // Joint variant: the measured moment residual (torque observer), so the
+    // steady moment balance is the REAL airframe's, not the model's.
+    void setMomentBias(const Vec3 &tau_d) { tau_bias_ = tau_d; }
 
     // dF_aero/dw (world), w the wind: F depends on v_air = v - w.
     Mat3 gustAdmittance(const Mat3 &R, const Vec3 &v_air_W, const Act &u) const {
@@ -369,6 +391,136 @@ private:
         }
         const double lim = cfg_.yaw_rate_max * dt;
         return wrap(z_prev_(2) + std::clamp(wrap(y - z_prev_(2)), -lim, lim));
+    }
+
+    // ---- Joint variant ----------------------------------------------------
+    static constexpr int kJ = 3 + kNumAct;
+    using VecJ = Eigen::Matrix<double, kJ, 1>;
+    Act jscale() const {
+        Act sc; sc.setConstant(0.1); sc.head<3>().setConstant(100.0); return sc;
+    }
+    Eigen::VectorXd residualJoint(const Vec3 &z, const Act &u, const Vec3 &F_req_W, const Vec3 &v_air_W,
+                                  bool record = false) {
+        const Mat3 R = rot(z);
+        Vec3 v_bc = R.transpose() * v_air_W;
+        if (coord_ > 0.0) {
+            const double vh = std::hypot(v_bc.x(), v_bc.y());
+            const double vy = (1.0 - coord_) * v_bc.y();
+            v_bc.x() = std::copysign(std::sqrt(std::max(0.0, vh * vh - vy * vy)), v_bc.x());
+            v_bc.y() = vy;
+        }
+        const RotorStates rs = rotorStates(model_, u, v_bc, Vec3::Zero());
+        const Wrench Wp = propulsionWrench(model_, rs);
+        const Wrench Wa = aeroWrench(model_, u, v_bc, Vec3::Zero(), rs);
+        const Vec3 F_W = R * (Wp.F + Wa.F);
+        const Vec3 M = Wp.M + Wa.M;
+        Vec3 Fp = Vec3::Zero();
+        for (int i = 0; i < 3; ++i) { Fp += rs[i].thrust * rs[i].axis; }
+        const Vec3 v_b = R.transpose() * v_air_W;
+        const double V = v_air_W.norm();
+        const double back = std::tan(cfg_.tilt_back + yaw_margin_);
+        const double v_up = over(reserve_z_ - Fp.z());
+        const double v_back = over(back * std::max(Fp.z(), 0.0) + reserve_x_ - Fp.x());
+        const double v_max = over(Fp.norm() + std::max(reserve_x_, reserve_z_) - cfg_.thrust_max);
+        double alpha = 0.0, ex_alpha = 0.0;
+        if (w_alpha_ > 0.0 && v_b.x() > 0.5 * V) {
+            alpha = surfaceAlpha(model_.surfaces[wing_], v_b);
+            ex_alpha = over(alpha - alpha_limit_) + over(-alpha_limit_ - alpha);
+        }
+        double beta = 0.0;
+        const double Vh = std::hypot(v_air_W.x(), v_air_W.y());
+        if (Vh > 0.5) { beta = wrap(z(2) - std::atan2(v_air_W.y(), v_air_W.x())); }
+        const Act sc = jscale();
+        Eigen::VectorXd r(3 + 3 + 3 + 1 + 1 + 1 + 1 + 2 + 3 + 3 + kNumAct + 2);
+        int k = 0;
+        for (int i = 0; i < 3; ++i) { r(k++) = cfg_.w_joint_force * (F_W(i) - F_req_W(i)); }
+        for (int i = 0; i < 3; ++i) { r(k++) = cfg_.w_joint_moment * (M(i) + (cfg_.joint_moment_bias ? tau_bias_(i) : 0.0)); }
+        r(k++) = cfg_.w_feasible * v_up;
+        r(k++) = cfg_.w_feasible * v_back;
+        r(k++) = cfg_.w_feasible * v_max;
+        r(k++) = cfg_.w_power * Fp.norm();
+        r(k++) = w_alpha_ * ex_alpha;
+        r(k++) = w_heading_ * wrap(z(2) - psi_ref_);
+        r(k++) = w_beta_ * beta;
+        r(k++) = w_level_ * z(0);
+        r(k++) = w_level_ * z(1);
+        r(k++) = cfg_.w_smooth * (z(0) - z_prev_(0));
+        r(k++) = cfg_.w_smooth * (z(1) - z_prev_(1));
+        r(k++) = cfg_.w_smooth * wrap(z(2) - z_prev_(2));
+        r(k++) = cfg_.w_joint_surf * u(AIL_L) / sc(AIL_L);
+        r(k++) = cfg_.w_joint_surf * u(ELEV) / sc(ELEV);
+        r(k++) = cfg_.w_joint_surf * u(RUD) / sc(RUD);
+        for (int i = 0; i < kNumAct; ++i) { r(k++) = cfg_.w_joint_move * (u(i) - uj_prev_(i)) / sc(i); }
+        r(k++) = 0.05 * (u(CHI0) - u(CHI1)) / sc(CHI0);
+        r(k++) = 0.05 * (u(W0) - u(W1)) / sc(W0);
+        if (record) { diag_.F_p = Fp; diag_.alpha = alpha; diag_.beta = beta; }
+        return r;
+    }
+
+    void solveJoint(const Vec3 &F_req_W, const Vec3 &v_air_W, const Act &u_now, double dt, bool decouple) {
+        if (!uj_init_) { uj_ = u_now; uj_init_ = true; }
+        uj_(AIL_R) = -uj_(AIL_L);
+        uj_prev_ = uj_;
+        const Act sc = jscale();
+        // Actuator bounds (no windmilling, at the current attitude's airflow).
+        Act lo, hi;
+        for (int i = 0; i < 3; ++i) { lo(i) = model_.rotors[i].w_min; hi(i) = model_.rotors[i].w_max; }
+        lo(CHI0) = lo(CHI1) = model_.tilt_min; hi(CHI0) = hi(CHI1) = model_.tilt_max;
+        for (int i = AIL_L; i <= RUD; ++i) { lo(i) = -model_.surf_max; hi(i) = model_.surf_max; }
+        {
+            const Vec3 vb = rot(z_).transpose() * v_air_W;
+            const RotorStates rs = rotorStates(model_, uj_, vb, Vec3::Zero());
+            for (int i = 0; i < 3; ++i) {
+                const double v_ax = vb.dot(rs[i].axis);
+                if (v_ax > 0.0) {
+                    const Rotor &ro = model_.rotors[i];
+                    lo(i) = std::min(std::max(lo(i), 2.0 * M_PI * v_ax / (0.9 * ro.j0 * ro.diameter)), hi(i));
+                }
+            }
+        }
+        uj_ = uj_.cwiseMax(lo).cwiseMin(hi);
+        const double step_max = cfg_.rate_max * dt;
+        double cost = residualJoint(z_, uj_, F_req_W, v_air_W).squaredNorm();
+        for (int it = 0; it < cfg_.joint_iterations; ++it) {
+            const Eigen::VectorXd r0 = residualJoint(z_, uj_, F_req_W, v_air_W);
+            Eigen::Matrix<double, Eigen::Dynamic, kJ> J(r0.size(), kJ);
+            for (int j = 0; j < kJ; ++j) {
+                Vec3 zp = z_; Act up = uj_;
+                double h;
+                if (j < 3) { h = 1e-4; zp(j) += h; }
+                else { h = 1e-3 * sc(j - 3); up(j - 3) += h; if (j - 3 == AIL_L) { up(AIL_R) = -up(AIL_L); } }
+                J.col(j) = (residualJoint(zp, up, F_req_W, v_air_W) - r0) / h * ((j < 3) ? 1.0 : sc(j - 3));
+            }
+            J.col(3 + AIL_R).setZero();
+            VecJ lo_s, hi_s;
+            for (int j = 0; j < 3; ++j) {
+                const double lim = ((j < 2) ? step_max : cfg_.yaw_rate_max * dt) / cfg_.joint_iterations;
+                lo_s(j) = -lim; hi_s(j) = lim;
+            }
+            if (decouple) { J.col(2).setZero(); lo_s(2) = hi_s(2) = 0.0; }
+            for (int i = 0; i < kNumAct; ++i) {
+                lo_s(3 + i) = std::max((lo(i) - uj_(i)) / sc(i), -3.0);
+                hi_s(3 + i) = std::min((hi(i) - uj_(i)) / sc(i), 3.0);
+            }
+            lo_s(3 + AIL_R) = hi_s(3 + AIL_R) = 0.0;
+            Eigen::VectorXd b = -r0;
+            VecJ d = solveBoxLS<kJ>(J, b, lo_s, hi_s, 1e-6);
+            bool accepted = false;
+            for (int ls = 0; ls < 4; ++ls) {
+                Vec3 zn = z_ + d.head<3>();
+                zn(0) = std::clamp(zn(0), -max_tilt_, max_tilt_);
+                zn(1) = std::clamp(zn(1), -max_tilt_, max_tilt_);
+                zn(2) = wrap(zn(2));
+                Act un = uj_ + d.tail<kNumAct>().cwiseProduct(sc);
+                un(AIL_R) = -un(AIL_L);
+                un = un.cwiseMax(lo).cwiseMin(hi);
+                const double cn = residualJoint(zn, un, F_req_W, v_air_W).squaredNorm();
+                if (cn < cost) { z_ = zn; uj_ = un; cost = cn; accepted = true; break; }
+                d *= 0.5;
+            }
+            if (!accepted) { break; }
+        }
+        diag_.cost = residualJoint(z_, uj_, F_req_W, v_air_W, true).squaredNorm();
     }
 
     Eigen::VectorXd residual(const Vec3 &z, const Vec3 &F_req_W, const Vec3 &v_air_W, const Act &u,
@@ -474,6 +626,9 @@ private:
     double max_tilt_ = 0.45;
     double v_ref_ = 0.0;
     double coord_ = 0.0;
+    Act uj_ = Act::Zero(), uj_prev_ = Act::Zero();
+    Vec3 tau_bias_ = Vec3::Zero();
+    bool uj_init_ = false;
 };
 
 }  // namespace unified
