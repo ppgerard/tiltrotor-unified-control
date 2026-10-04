@@ -35,6 +35,7 @@
 #include <random>
 #include <string>
 
+#include "px4_offboard_lowlevel/unified/reference_governor.h"
 #include "px4_offboard_lowlevel/unified/trajectory.h"
 #include "px4_offboard_lowlevel/unified/unified_controller.h"
 #include "px4_offboard_lowlevel/unified/velocity_debias.h"
@@ -85,6 +86,8 @@ struct Options {
     double p0b = -1, rz = -1, qb = -1, wrate = -1, tauwxy = -1; int gdob = -1, gstate = -1; double gdev = -1, trate = -1;   // gust intensity the reserve is designed for, applied ALWAYS (non-adaptive baseline)   // allocator wrench weights "Fx,Fy,Fz,Mx,My,Mz"
     int att = -1, trans = -1, andi = -1, aiters = -1, citers = -1;
     double k1r = -1, k2r = -1, klin = -1, closure = -1, kr = -1, kw = -1, cin = -1;
+    double lam = -1, k1s = -1, k2s = -1, rkx = -1, takeoff = 0.0, rel = -1;
+    int gov = 0; double gdb = -1, gspan = -1, gvmax = -1, gkmin = -1, gkmax = -1;
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
     std::string csv;
 };
@@ -194,6 +197,17 @@ Options parse(int argc, char **argv) {
         else if (k == "cin") { o.cin = std::stod(v); }
         else if (k == "joint") { o.joint = std::stoi(v); }
         else if (k == "jtb") { o.jtb = std::stoi(v); }
+        else if (k == "gov") { o.gov = std::stoi(v); }
+        else if (k == "lam") { o.lam = std::stod(v); }
+        else if (k == "takeoff") { o.takeoff = std::stod(v); }
+        else if (k == "rel") { o.rel = std::stod(v); }
+        else if (k == "k1s") { o.k1s = std::stod(v); }
+        else if (k == "k2s") { o.k2s = std::stod(v); }
+        else if (k == "gdb") { o.gdb = std::stod(v); }
+        else if (k == "gspan") { o.gspan = std::stod(v); }
+        else if (k == "gvmax") { o.gvmax = std::stod(v); }
+        else if (k == "gkmin") { o.gkmin = std::stod(v); }
+        else if (k == "gkmax") { o.gkmax = std::stod(v); }
         else if (k == "preview") { o.preview = std::stod(v); }
         else if (k == "jiters") { o.jit_iters = std::stoi(v); }
         else if (k == "jwf") { o.jwf = std::stod(v); }
@@ -393,6 +407,10 @@ int main(int argc, char **argv) {
     if (o.citers >= 0) { cfg.config.iterations = o.citers; }
     if (o.closure >= 0) { cfg.gains.closure_tau = o.closure; }
     if (o.kr >= 0) { cfg.gains.K_R *= o.kr; }
+    if (o.lam >= 0) { cfg.gains.lambda *= o.lam; }
+    if (o.rel >= 0) { cfg.air.release_hold_s = o.rel; }
+    if (o.k1s >= 0) { cfg.gains.k1 *= o.k1s; }
+    if (o.k2s >= 0) { cfg.gains.k2 *= o.k2s; }
     if (o.kw >= 0) { cfg.gains.K_W *= o.kw; }
     if (o.cin >= 0) { cfg.gains.config_input_hz = o.cin; }
     if (o.joint >= 0) { cfg.config.joint = o.joint != 0; }
@@ -405,8 +423,39 @@ int main(int argc, char **argv) {
     C.configure(cfg);
     C.setHeadingWeight(o.heading_w);
 
-    const EnvelopeTrajectory traj = EnvelopeTrajectory::scenario(o.scenario, P.p);
+    // takeoff > 0: the SITL prefix (climb takeoff m at 1.5 m/s, settle, then the
+    // scenario) -- the long hover in which the wind estimate can settle wrongly.
+    const EnvelopeTrajectory traj = EnvelopeTrajectory::scenario(o.scenario, P.p, o.takeoff);
     const double T = traj.duration();
+    ReferenceGovernor G;
+    {
+        GovernorConfig gc;
+        gc.enable = o.gov != 0;
+        if (o.gdb >= 0) { gc.deadband = o.gdb; }
+        if (o.gspan > 0) { gc.span = o.gspan; }
+        if (o.gvmax >= 0) { gc.v_air_max = o.gvmax; }
+        if (o.gkmin > 0) { gc.kappa_min = o.gkmin; }
+        if (o.gkmax > 0) { gc.kappa_max = o.gkmax; }
+        G.configure(gc);
+    }
+    // The planned PATH (geometry only), for the path error every arm is scored on.
+    std::vector<Vec3> path;
+    for (double s = 0.0; s <= T; s += 0.02) { path.push_back(traj.at(s).p); }
+    double path_e2 = 0.0, path_emax = 0.0, kappa_min_seen = 1.0; int path_n = 0;
+    auto pathError = [&](const Vec3 &q, double tau) {
+        const int c = static_cast<int>(tau / 0.02);
+        const int lo = std::max(0, c - 500), hi = std::min(static_cast<int>(path.size()) - 1, c + 500);
+        double best = 1e18;
+        for (int i = lo; i < hi; ++i) {
+            const Vec3 a = path[i], b = path[i + 1], ab = b - a;
+            const double L2 = ab.squaredNorm();
+            const double x = L2 > 1e-12 ? std::clamp((q - a).dot(ab) / L2, 0.0, 1.0) : 0.0;
+            best = std::min(best, (a + x * ab - q).squaredNorm());
+        }
+        return std::sqrt(best);
+    };
+    const double T_end = o.gov ? 2.5 * T : T;
+    double t_done = T;
 
     // Measurement chain.
     std::mt19937 nrng(o.seed + 101);
@@ -437,7 +486,8 @@ int main(int argc, char **argv) {
     bool failed = false;
     double fail_t = -1;
     int k_ctl = 0;
-    for (double t = 0.0; t < T; t += dt_sim) {
+    for (double t = 0.0; t < T_end; t += dt_sim) {
+        if (o.gov && G.tau() >= T - 1e-9) { t_done = t; break; }
         P.step(cmd, dt_sim);
         // PX4-style angular acceleration: differentiate the gyro, 2x 30 Hz low-pass.
         const Vec3 gyro = P.omega + n3(0.003 * o.noise * o.nz_gyro);
@@ -479,7 +529,8 @@ int main(int argc, char **argv) {
         const Meas d = delay.front();
         delay.pop_front();
 
-        const RefPoint r = traj.at(t);
+        const RefPoint r = G.step(traj, t, dt_ctl, d.p, C.airData().wind());
+        kappa_min_seen = std::min(kappa_min_seen, G.kappa());
         const double t_samp = o.jit ? last_ts : t - 0.01 * o.sdelay;
         C.setState(d.p, debias_f.update(d.p, d.v, t_samp), d.R, d.omega);
         C.setImu(d.a_spf, d.omega_dot, true);
@@ -575,6 +626,10 @@ int main(int argc, char **argv) {
                          C.airData().bias().x(), C.airData().bias().y(), C.airData().bias().z(),
                          C.airData().thrustScale());
         }
+        {
+            const double pe = pathError(P.p, G.tau());
+            path_e2 += pe * pe; path_emax = std::max(path_emax, pe); ++path_n;
+        }
         if (!P.p.allFinite() || e.norm() > 25.0) { failed = true; fail_t = t; break; }
     }
     if (csv) { std::fclose(csv); }
@@ -607,6 +662,9 @@ int main(int argc, char **argv) {
     double energy = 0.0;
     for (auto &kv : stats) { energy += kv.second.power * 0.01; }
     std::printf("  ENERGY %.0f J, mean power %.1f W\n", energy, energy / Ttot);
+    std::printf("  PATH rms %.1f cm, max %.1f cm, delay %.1f s, kappa min %.2f\n",
+                100 * std::sqrt(path_e2 / std::max(1, path_n)), 100 * path_emax, o.gov ? t_done - T : 0.0,
+                kappa_min_seen);
     std::printf("  AIRDATA rejected %d, gate recoveries %d\n", C.airData().rejected(), C.airData().recoveries());
     if (!ctl_us.empty()) {
         std::sort(ctl_us.begin(), ctl_us.end());

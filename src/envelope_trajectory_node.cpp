@@ -19,6 +19,7 @@
 #include <trajectory_msgs/msg/multi_dof_joint_trajectory_point.hpp>
 
 #include "px4_offboard_lowlevel/common/px4_frame_conversions.h"
+#include "px4_offboard_lowlevel/unified/reference_governor.h"
 #include "px4_offboard_lowlevel/unified/trajectory.h"
 
 using namespace std::chrono_literals;
@@ -30,6 +31,18 @@ public:
         scenario_ = declare_parameter<std::string>("scenario", "hover");
         takeoff_alt_ = declare_parameter<double>("takeoff_alt", 25.0);
         climb_rate_ = declare_parameter<double>("climb_rate", 1.5);
+        // Reference governor (reference_governor.h): time-scales the scenario so an
+        // infeasible demand becomes lag along the path. Off by default.
+        {
+            unified::GovernorConfig gc;
+            gc.enable = declare_parameter<bool>("gov_enable", false);
+            gc.deadband = declare_parameter<double>("gov_deadband", gc.deadband);
+            gc.span = declare_parameter<double>("gov_span", gc.span);
+            gc.v_air_max = declare_parameter<double>("gov_v_air_max", gc.v_air_max);
+            gc.kappa_min = declare_parameter<double>("gov_kappa_min", gc.kappa_min);
+            gc.kappa_max = declare_parameter<double>("gov_kappa_max", gc.kappa_max);
+            gov_.configure(gc);
+        }
         const auto qp = rmw_qos_profile_sensor_data;
         const auto qos = rclcpp::QoS(rclcpp::QoSInitialization(qp.history, 5), qp);
         odom_sub_ = create_subscription<px4_msgs::msg::VehicleOdometry>(
@@ -44,6 +57,12 @@ public:
             "/fmu/out/vehicle_status_v1", qos, [this](px4_msgs::msg::VehicleStatus::SharedPtr m) {
                 active_ = m->nav_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD &&
                           m->arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+            });
+        // The controller's wind estimate (indices 44..46 of /unified/diag), for the
+        // governor's airspeed cap.
+        diag_sub_ = create_subscription<std_msgs::msg::Float64MultiArray>(
+            "/unified/diag", 10, [this](std_msgs::msg::Float64MultiArray::SharedPtr m) {
+                if (m->data.size() > 46) { wind_ = Eigen::Vector3d(m->data[44], m->data[45], m->data[46]); }
             });
         pub_ = create_publisher<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>("command/trajectory", 10);
         seg_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>("/unified/reference_info", 10);
@@ -63,8 +82,18 @@ private:
             RCLCPP_INFO(get_logger(), "Started at (%.2f, %.2f, %.2f), heading %.1f deg, %.1f s long.",
                         p_.x(), p_.y(), p_.z(), yaw_ * 180.0 / M_PI, traj_.duration());
         }
-        const double t = (now() - t0_).seconds();
-        const unified::RefPoint r = traj_.at(t);
+        const double t_wall = (now() - t0_).seconds();
+        const double dt = std::clamp(t_wall - t_prev_, 0.0, 0.05);
+        t_prev_ = t_wall;
+        const unified::RefPoint r = gov_.step(traj_, t_wall, dt, p_, wind_);
+        // Scenario clock (= wall clock when the governor is off). Governed, it stops
+        // at the end of the trajectory; past that it runs on with the wall clock so
+        // the completion logic downstream (here and in the recorder) still fires.
+        double t = gov_.tau();
+        if (gov_.config().enable) {
+            if (t >= traj_.duration() && t_end_wall_ < 0.0) { t_end_wall_ = t_wall; }
+            if (t_end_wall_ >= 0.0) { t = traj_.duration() + (t_wall - t_end_wall_); }
+        }
         trajectory_msgs::msg::MultiDOFJointTrajectoryPoint m;
         geometry_msgs::msg::Transform tr;
         tr.translation.x = r.p.x(); tr.translation.y = r.p.y(); tr.translation.z = r.p.z();
@@ -80,7 +109,7 @@ private:
         m.time_from_start = rclcpp::Duration::from_seconds(t);
         pub_->publish(m);
         std_msgs::msg::Float64MultiArray info;
-        info.data = {now().seconds(), t, static_cast<double>(r.segment), r.speed, traj_.duration()};
+        info.data = {now().seconds(), t, static_cast<double>(r.segment), r.speed, traj_.duration(), gov_.kappa()};
         seg_pub_->publish(info);
         if (t > traj_.duration() + 1.0 && !done_reported_) {
             RCLCPP_INFO(get_logger(), "Scenario complete.");
@@ -91,6 +120,10 @@ private:
     std::string scenario_;
     double takeoff_alt_ = 25.0, climb_rate_ = 1.5;
     unified::EnvelopeTrajectory traj_;
+    unified::ReferenceGovernor gov_;
+    Eigen::Vector3d wind_ = Eigen::Vector3d::Zero();
+    double t_prev_ = 0.0, t_end_wall_ = -1.0;
+    rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr diag_sub_;
     Eigen::Vector3d p_ = Eigen::Vector3d::Zero();
     double yaw_ = 0.0;
     bool have_odom_ = false, active_ = false, started_ = false, done_reported_ = false;

@@ -109,6 +109,17 @@ struct AirDataConfig {
     double trend_tau = 5.0;        // [s]
     double trend_rate_max = 0.3;   // [m/s^2]
     double gust_dev_max = 3.0;     // [m/s] per axis (~3 sigma of turbulence)
+    // RELEASE AT DEPARTURE. In hover the wind is barely observable, and the guards above
+    // (low-airspeed pull, trend constraint) hold whatever the estimate settled on -- right
+    // or wrong. Settled wrong (SITL unified_mc4 d34: (+1.5, +3) against a true (-6, +3.5),
+    // pinned by the pull because the ESTIMATED airspeed sat below v_obs), the acceleration
+    // starts 8 m/s off, the trend cannot follow, and the controller flies on a wrong
+    // airspeed (8.5 m lost). When the reference leaves hover the estimator is told
+    // (release()): the wind covariance reopens and both guards stand down for
+    // release_hold_s, so the estimate re-converges while the airspeed -- and with it
+    // the wind's observability -- builds. 0 disables.
+    double release_hold_s = 0.0;   // [s]. Offline (4 Oct, SITL takeoff prefix, 6 m/s + sigma 1): large
+                                   // departures 5 -> 4 of 32 (shipped), not significant; kept off.
     double tau_gust_xy = 2.0, tau_gust_z = 1.0;     // [s]
     double sigma_gust_xy = 1.5, sigma_gust_z = 1.0; // stationary std [m/s]
 };
@@ -142,11 +153,27 @@ public:
         initialised_ = false;
         rejected_ = 0;
         recoveries_ = 0;
+        release_left_ = 0.0;
+        releases_ = 0;
         reject_time_ = 0.0;
     }
 
     // a_spf_b: measured specific force, body FLU [m/s^2]. v_W: ground velocity.
     // u: the modelled actuator state (the allocator's).
+    // The reference is leaving hover: reopen the mean-wind covariance and stand the
+    // guards down for release_hold_s (see AirDataConfig::release_hold_s).
+    void release() {
+        if (cfg_.release_hold_s <= 0.0) { return; }
+        const Vec3 p0(cfg_.p0_xy * cfg_.p0_xy, cfg_.p0_xy * cfg_.p0_xy, 1.0);
+        for (int i = 0; i < 2; ++i) {
+            const double d = std::max(P_(i, i), p0(i));
+            P_.row(i).setZero(); P_.col(i).setZero(); P_(i, i) = d;
+        }
+        release_left_ = cfg_.release_hold_s;
+        ++releases_;
+    }
+    int releases() const { return releases_; }
+
     void update(const Vec3 &a_spf_b, const Vec3 &v_W, const Mat3 &R, const Vec3 &omega_b,
                 const Act &u, double dt, const Vec3 &a_ref_W = Vec3::Zero()) {
         // ---- Predict ----
@@ -160,7 +187,8 @@ public:
         if (cfg_.gust_state) { for (int i = 0; i < 3; ++i) { ag(i) = std::exp(-dt / tg(i)); F(3 + i, 3 + i) = ag(i); } }
         wm_.z() *= dz;
         if (cfg_.tau_wxy > 0.0) { wm_.head<2>() *= F(0, 0); }
-        if (cfg_.tau_wlow > 0.0 && cfg_.v_obs > 0.0) {
+        if (release_left_ > 0.0) { release_left_ = std::max(0.0, release_left_ - dt); }
+        if (cfg_.tau_wlow > 0.0 && cfg_.v_obs > 0.0 && release_left_ <= 0.0) {
             const double va = (v_W - (wm_ + wg_)).norm();
             const double wgt = std::clamp(1.0 - va / cfg_.v_obs, 0.0, 1.0);
             wm_.head<2>() *= std::exp(-dt * wgt / cfg_.tau_wlow);
@@ -257,7 +285,9 @@ public:
         if (wm_.norm() > cfg_.wind_max) { wm_ *= cfg_.wind_max / wm_.norm(); }
         for (int i = 0; i < 3; ++i) { wg_(i) = std::clamp(wg_(i), -3.0 * sg(i), 3.0 * sg(i)); }
         // Trend constraint.
-        if (cfg_.gust_dev_max > 0.0) {
+        if (cfg_.gust_dev_max > 0.0 && release_left_ > 0.0) {
+            trend_init_ = false;   // re-anchored on the re-converged estimate when the hold ends
+        } else if (cfg_.gust_dev_max > 0.0) {
             if (!trend_init_) { trend_ = wm_ + wg_; trend_init_ = true; }
             Vec3 dtr = (1.0 - std::exp(-dt / cfg_.trend_tau)) * ((wm_ + wg_) - trend_);
             if (dtr.norm() > cfg_.trend_rate_max * dt) { dtr *= cfg_.trend_rate_max * dt / dtr.norm(); }
@@ -325,6 +355,8 @@ private:
     double nis_ = 0.0;
     int rejected_ = 0;
     int recoveries_ = 0;
+    double release_left_ = 0.0;
+    int releases_ = 0;
     double reject_time_ = 0.0;
     bool initialised_ = false;
 };

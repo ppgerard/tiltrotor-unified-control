@@ -176,6 +176,7 @@ public:
         yaw_deficit_ = 0.0;
         heading_offset_ = 0.0;
         mz_air_signed_ = 0.0;
+        hover_time_ = 0.0;
     }
 
     // Prediction horizon for the latency compensation [s]: the age of the
@@ -229,6 +230,17 @@ public:
         }
 
         // ---- Air data ----
+        // Departure from hover (reference speed crossing 1.5 m/s after >= 2 s below
+        // 0.5 m/s): the wind estimate is re-opened (AirDataConfig::release_hold_s).
+        {
+            const double vr = v_r_.head<2>().norm();
+            if (vr < 0.5) {
+                hover_time_ += dt;
+            } else if (vr > 1.5) {
+                if (hover_time_ >= 2.0) { air_.release(); }
+                hover_time_ = 0.0;
+            }
+        }
         if (imu_fresh_ && !grounded_) { air_.update(a_spf_, v_, R_, omega_, x_act, dt, a_r_); }
         const Vec3 wind = wind_override_ ? wind_true_ : Vec3(air_.wind());
         const Vec3 v_air_W = v_ - wind;
@@ -550,6 +562,7 @@ private:
     double yaw_deficit_ = 0.0;
     double heading_offset_ = 0.0;
     double mz_air_signed_ = 0.0;
+    double hover_time_ = 0.0;
     bool cfg_init_ = false;
     Mat3 R_d_prev_ = Mat3::Identity();
     Vec3 omega_ref_f_ = Vec3::Zero();
