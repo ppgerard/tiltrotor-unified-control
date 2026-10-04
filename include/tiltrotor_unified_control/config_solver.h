@@ -104,10 +104,13 @@ struct ConfigSolverConfig {
     // Tried instead and dropped (2 Oct): a sideslip envelope term (redundant), keeping
     // coordinated pricing in a headwind (inert), gating alpha on the reference heading
     // (worse: 60-80 deg).
+    // Gazebo A/B (unified_mc3, 4 Oct, 40 paired decelerating draws): failures 5 -> 2
+    // (3 recovered, 0 lost), sideslip at > 10 m/s in the deceleration 17.6 -> 0.4 deg
+    // median (lower on 36/40), strong-wind p90 tracking 384 -> 88 cm.
     bool yaw_decouple = false;          // always
-    double yaw_decouple_decel = 0.0;    // 0: off
+    double yaw_decouple_decel = 0.2;    // 0: off
     double yaw_decouple_hold = 3.0;
-    double yaw_decouple_speed = 0.0;    // 0: off
+    double yaw_decouple_speed = 10.0;   // 0: off
     double ahead_deg = 30.0;            // sideslip counts fully with the air within this of the reference
                                         // heading, not at all beyond twice it (decoupled yaw only)
     // Envelope.
