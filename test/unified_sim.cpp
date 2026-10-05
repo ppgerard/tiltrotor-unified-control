@@ -35,6 +35,7 @@
 #include <random>
 #include <string>
 
+#include "px4_offboard_lowlevel/unified/indi_nca_controller.h"
 #include "px4_offboard_lowlevel/unified/reference_governor.h"
 #include "px4_offboard_lowlevel/unified/trajectory.h"
 #include "px4_offboard_lowlevel/unified/unified_controller.h"
@@ -87,6 +88,8 @@ struct Options {
     int att = -1, trans = -1, andi = -1, aiters = -1, citers = -1;
     double k1r = -1, k2r = -1, klin = -1, closure = -1, kr = -1, kw = -1, cin = -1;
     double lam = -1, k1s = -1, k2s = -1, rkx = -1, takeoff = 0.0, rel = -1;
+    // law=1: the state-of-the-art baseline (indi_nca_controller.h) and its gain scales
+    int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1;
     int gov = 0; double gdb = -1, gspan = -1, gvmax = -1, gkmin = -1, gkmax = -1;
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
     std::string csv;
@@ -200,6 +203,20 @@ Options parse(int argc, char **argv) {
         else if (k == "gov") { o.gov = std::stoi(v); }
         else if (k == "lam") { o.lam = std::stod(v); }
         else if (k == "takeoff") { o.takeoff = std::stod(v); }
+        else if (k == "law") { o.law = std::stoi(v); }
+        else if (k == "bkp") { o.bkp = std::stod(v); }
+        else if (k == "bkv") { o.bkv = std::stod(v); }
+        else if (k == "batt") { o.batt = std::stod(v); }
+        else if (k == "brate") { o.brate = std::stod(v); }
+        else if (k == "bwn") { o.bwn = std::stod(v); }
+        else if (k == "bgam") { o.bgam = std::stod(v); }
+        else if (k == "bwang") { o.bwang = std::stod(v); }
+        else if (k == "bamax") { o.bamax = std::stod(v); }
+        else if (k == "bkpsi") { o.bkpsi = std::stod(v); }
+        else if (k == "bit") { o.bit = std::stod(v); }
+        else if (k == "btilt") { o.btilt = std::stod(v); }
+        else if (k == "btpref") { o.btpref = std::stod(v); }
+        else if (k == "batw") { o.batw = std::stod(v); }
         else if (k == "rel") { o.rel = std::stod(v); }
         else if (k == "k1s") { o.k1s = std::stod(v); }
         else if (k == "k2s") { o.k2s = std::stod(v); }
@@ -422,6 +439,26 @@ int main(int argc, char **argv) {
     UnifiedController C;
     C.configure(cfg);
     C.setHeadingWeight(o.heading_w);
+    IndiNcaController B;
+    {
+        IndiNcaGains bg;
+        if (o.bkp > 0) { bg.kp_pos *= o.bkp; }
+        if (o.bkv > 0) { bg.kv_lin *= o.bkv; }
+        if (o.batt > 0) { bg.k_att *= o.batt; }
+        if (o.brate > 0) { bg.k_rate *= o.brate; }
+        if (o.bwn > 0) { bg.filt_wn = o.bwn; }
+        if (o.bgam > 0) { bg.gamma = o.bgam; }
+        if (o.bwang > 0) { bg.w_ang = o.bwang; }
+        if (o.bamax > 0) { bg.a_max *= o.bamax; }
+        if (o.bkpsi > 0) { bg.k_psi = o.bkpsi; }
+        if (o.bit > 0) { bg.iterations = static_cast<int>(o.bit); }
+        if (o.btilt >= 0) { bg.w_tilt = o.btilt; }
+        if (o.btpref >= 0) { bg.tilt_pref = o.btpref * M_PI / 180.0; }
+        if (o.batw >= 0) { bg.w_att = o.batw; }
+        B.configure(cfg.model, cfg.dyn, cfg.air, bg, cfg.dt);
+        B.setStateDelay(cfg.state_delay);
+    }
+    auto windEst = [&]() { return o.law == 1 ? Vec3(B.airData().wind()) : Vec3(C.airData().wind()); };
 
     // takeoff > 0: the SITL prefix (climb takeoff m at 1.5 m/s, settle, then the
     // scenario) -- the long hover in which the wind estimate can settle wrongly.
@@ -515,7 +552,7 @@ int main(int argc, char **argv) {
         if (o.jit) {
             while (!pend.empty() && pend.front().td <= t + 1e-9) { last_meas = pend.front().m; last_ts = pend.front().ts; pend.pop_front(); }
             if (last_ts < 0.0) { continue; }
-            if (o.mdelay) { C.setStateDelay(t - last_ts); }
+            if (o.mdelay) { C.setStateDelay(t - last_ts); B.setStateDelay(t - last_ts); }
         }
         Meas mm;
         mm.p = P.p + n3(0.01 * o.noise * o.nz_pos);
@@ -529,12 +566,16 @@ int main(int argc, char **argv) {
         const Meas d = delay.front();
         delay.pop_front();
 
-        const RefPoint r = G.step(traj, t, dt_ctl, d.p, C.airData().wind());
+        const RefPoint r = G.step(traj, t, dt_ctl, d.p, windEst());
         kappa_min_seen = std::min(kappa_min_seen, G.kappa());
         const double t_samp = o.jit ? last_ts : t - 0.01 * o.sdelay;
-        C.setState(d.p, debias_f.update(d.p, d.v, t_samp), d.R, d.omega);
+        const Vec3 v_db = debias_f.update(d.p, d.v, t_samp);
+        C.setState(d.p, v_db, d.R, d.omega);
         C.setImu(d.a_spf, d.omega_dot, true);
         C.setReference(r.p, r.v, r.a, r.psi);
+        B.setState(d.p, v_db, d.R, d.omega);
+        B.setImu(d.a_spf, d.omega_dot, true);
+        B.setReference(r.p, r.v, r.a, r.psi);
         if (o.preview > 0.0) { C.setReferencePreview(traj.at(std::min(t + o.preview, T)).a); }
         if (o.sigma_fixed >= 0.0) {
             const Vec3 sf(o.sigma_fixed, o.sigma_fixed, 0.7 * o.sigma_fixed);
@@ -545,7 +586,7 @@ int main(int argc, char **argv) {
         }
         if (o.true_wind) { C.setWindOverride(true, P.wind()); }
         const auto tc0 = std::chrono::steady_clock::now();
-        cmd = C.update();
+        cmd = (o.law == 1) ? B.update() : C.update();
         const double tc_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc0).count();
         ctl_us.push_back(tc_us);
         if (t >= o.dump_t0 && t <= o.dump_t1) {
@@ -600,7 +641,7 @@ int main(int argc, char **argv) {
         x_last = P.x;
         if (csv) {
             const Vec3 ed = ConfigSolver::euler(C.diagnostics().R_d);
-            const Vec3 we = C.airData().wind();
+            const Vec3 we = windEst();
             const Vec3 wt = P.wind();
             std::fprintf(csv, "%.2f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
                               "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"

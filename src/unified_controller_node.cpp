@@ -35,6 +35,7 @@
 #include <trajectory_msgs/msg/multi_dof_joint_trajectory_point.hpp>
 
 #include "px4_offboard_lowlevel/common/px4_frame_conversions.h"
+#include "px4_offboard_lowlevel/unified/indi_nca_controller.h"
 #include "px4_offboard_lowlevel/unified/unified_controller.h"
 #include "px4_offboard_lowlevel/unified/velocity_debias.h"
 
@@ -118,6 +119,25 @@ public:
         cfg.alloc.invert_dynamics = declare_parameter<bool>("alloc_invert_dynamics", cfg.alloc.invert_dynamics);
         controller_.configure(cfg);
         controller_.setHeadingWeight(heading_weight_);
+        // law 1: the state-of-the-art baseline (indi_nca_controller.h, after Mancinelli et al.
+        // T-RO 2024), sharing the model, air data and latency compensation.
+        law_ = declare_parameter<int>("law", 0);
+        {
+            unified::IndiNcaGains bg;
+            bg.kp_pos *= declare_parameter<double>("b_kp", 1.0);
+            bg.kv_lin *= declare_parameter<double>("b_kv", 1.0);
+            bg.k_att *= declare_parameter<double>("b_att", 1.0);
+            bg.k_rate *= declare_parameter<double>("b_rate", 1.0);
+            bg.filt_wn = declare_parameter<double>("b_wn", bg.filt_wn);
+            bg.gamma = declare_parameter<double>("b_gamma", bg.gamma);
+            bg.w_ang = declare_parameter<double>("b_wang", bg.w_ang);
+            bg.a_max *= declare_parameter<double>("b_amax", 1.0);
+            bg.k_psi = declare_parameter<double>("b_kpsi", bg.k_psi);
+            bg.w_tilt = declare_parameter<double>("b_wtilt", bg.w_tilt);
+            bg.w_att = declare_parameter<double>("b_watt", bg.w_att);
+            baseline_.configure(cfg.model, cfg.dyn, cfg.air, bg, cfg.dt);
+        }
+        if (law_ == 1) { RCLCPP_INFO(get_logger(), "Law: state-of-the-art baseline (unified INDI, attitude as virtual actuator)."); }
 
         const rmw_qos_profile_t qp = rmw_qos_profile_sensor_data;
         const auto qos = rclcpp::QoS(rclcpp::QoSInitialization(qp.history, 5), qp);
@@ -178,6 +198,8 @@ private:
             x0.head<3>().setConstant(ec_min_);
             controller_.setState(p_, v_, R_, omega_);
             controller_.reset(x0);
+            baseline_.setState(p_, v_, R_, omega_);
+            baseline_.reset(x0);
             z_engage_ = p_.z();
             airborne_ = false;
             RCLCPP_INFO(get_logger(), "Offboard + armed: unified controller engaged at z = %.2f m.", p_.z());
@@ -225,14 +247,25 @@ private:
             RCLCPP_INFO(get_logger(), "Airborne: observers and integral released.");
         }
         controller_.setGrounded(!airborne_);
+        baseline_.setGrounded(!airborne_);
         if (measured_delay_) {
             const double age = 1e-6 * (static_cast<double>(now().nanoseconds() / 1000) - static_cast<double>(odo_sample_us_));
             const bool ok = std::isfinite(age) && age >= 0.0 && age <= max_delay_;
             controller_.setStateDelay(ok ? age : fixed_delay_);
+            baseline_.setStateDelay(ok ? age : fixed_delay_);
             if (!ok) {
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                                      "Odometry age %.1f ms implausible (no timesync?): fixed %.0f ms delay.", 1e3 * age, 1e3 * fixed_delay_);
             }
+        }
+        if (law_ == 1) {
+            baseline_.setState(p_, v_, R_, omega_);
+            baseline_.setImu(a_spf_, omega_dot_, accel_fresh_);
+            baseline_.setReference(p_r_, v_r_, a_r_, psi_r_);
+            const unified::Act &bcmd = baseline_.update();
+            publishActuators(bcmd);
+            publishBaselineDiagnostics(bcmd);
+            return;
         }
         controller_.setState(p_, v_, R_, omega_);
         controller_.setImu(a_spf_, omega_dot_, accel_fresh_);
@@ -328,7 +361,38 @@ private:
         diag_pub_->publish(m);
     }
 
+    // Same layout as publishDiagnostics; fields the baseline does not have are zero.
+    void publishBaselineDiagnostics(const unified::Act &cmd) {
+        std_msgs::msg::Float64MultiArray m;
+        auto &a = m.data;
+        a.reserve(65);
+        a.push_back(now().seconds());
+        for (int i = 0; i < 3; ++i) { a.push_back(p_(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(v_(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(p_r_(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(v_r_(i)); }
+        a.push_back(psi_r_);
+        for (int i = 0; i < 3; ++i) { a.push_back(0.0); }
+        for (int i = 0; i < unified::kNumAct; ++i) { a.push_back(cmd(i)); }
+        const unified::Act &x = baseline_.actuatorState();
+        for (int i = 0; i < unified::kNumAct; ++i) { a.push_back(x(i)); }
+        for (int i = 0; i < 9; ++i) { a.push_back(0.0); }
+        const Eigen::Vector3d w = baseline_.airData().wind();
+        for (int i = 0; i < 3; ++i) { a.push_back(w(i)); }
+        a.push_back((v_ - w).norm());
+        for (int i = 0; i < 6; ++i) { a.push_back(0.0); }   // alpha, beta, Rx, Rz, sat, (grounded below)
+        a.back() = airborne_ ? 0.0 : 1.0;
+        const Eigen::Vector3d ac = baseline_.attitudeCommand();
+        for (int i = 0; i < 3; ++i) { a.push_back(ac(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(a_r_(i)); }
+        for (int i = 0; i < 4; ++i) { a.push_back(0.0); }
+        a.push_back(1e-6 * static_cast<double>(odo_sample_us_));
+        diag_pub_->publish(m);
+    }
+
     unified::UnifiedController controller_;
+    unified::IndiNcaController baseline_;
+    int law_ = 0;
     std::string odom_topic_, status_topic_, traj_topic_;
     double ec_min_ = 10.0, ec_max_ = 1139.0, surface_travel_deg_ = 45.0, tilt_min_deg_ = -7.0, tilt_max_deg_ = 90.0;
     int idx_ail_l_ = 0, idx_ail_r_ = 1, idx_elev_ = 2, idx_rud_ = 3, idx_tilt0_ = 4, idx_tilt1_ = 5;

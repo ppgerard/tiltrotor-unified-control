@@ -1,0 +1,293 @@
+#ifndef PX4_OFFBOARD_UNIFIED_INDI_NCA_CONTROLLER_H
+#define PX4_OFFBOARD_UNIFIED_INDI_NCA_CONTROLLER_H
+
+// STATE-OF-THE-ART BASELINE: a unified incremental nonlinear controller with the
+// attitude as a virtual actuator, re-implemented after Mancinelli, Remes, de Croon
+// and Smeur, "Unified incremental nonlinear controller for the transition control of
+// a hybrid dual-axis tilting rotor quad-plane", IEEE T-RO 2024 (arXiv 2311.09185),
+// on the T2 model. It shares the vehicle model, the pitot-free air data and the
+// latency compensation with UnifiedController, so a comparison isolates the control
+// law. What follows the paper:
+//
+//   - error controller: proportional feedback, position -> speed -> acceleration,
+//     saturated per axis in the yaw-rotated control frame (paper: velocity gains
+//     1/1/3 s^-1, saturations 3/4/5 m/s^2); attitude -> rate -> angular
+//     acceleration, gains scheduled K_v = 1 - 0.03 V_a;
+//   - INDI: the measured linear and angular accelerations, the actuator state and
+//     the attitude all pass the SAME second-order Butterworth filter (13 rad/s), and
+//     the allocation solves f(x0, u) = f(x0, u0) - y_dot0 + y_dot_des with the full
+//     nonlinear model, so unmodelled forces cancel to first order;
+//   - ONE nonlinear allocation over the physical actuators AND roll/pitch as
+//     virtual actuators, cost ||W_v (f - target)||^2 + gamma ||W_u (u - u_d)||^2,
+//     solved by box-constrained Gauss-Newton (the paper: SQP, warm-started);
+//     u_d = motors at their minimum (weight 3), nacelles toward cruise (weight
+//     1.5 V_a), roll/pitch toward level (weight 100 - 15 V_a, bounded);
+//   - angle-of-attack protection as pitch bounds above 6 m/s (-5..15 deg), roll
+//     bounded at 40 deg, a coordinated-turn yaw-rate law above 4-6 m/s.
+// What differs: one loop rate (100 Hz, the node's) instead of 50/220 Hz, actuators
+// normalised by their ranges for the secondary objective (the paper's scaling is
+// not published), the T2's elevator and rudder added to the variables, and every
+// gain retuned for this airframe (by the same automated search as the unified
+// controller's). ROS-free, header-only.
+
+#include <algorithm>
+#include <cmath>
+
+#include <eigen3/Eigen/Eigen>
+
+#include "px4_offboard_lowlevel/unified/air_data.h"
+#include "px4_offboard_lowlevel/unified/box_ls.h"
+#include "px4_offboard_lowlevel/unified/vehicle_model.h"
+#include "px4_offboard_lowlevel/unified/wrench_allocator.h"
+
+namespace unified {
+
+struct IndiNcaGains {
+    Vec3 kp_pos = Vec3(1.0, 1.0, 1.0);     // position -> speed [1/s]
+    Vec3 kv_lin = Vec3(1.0, 1.0, 3.0);     // speed -> acceleration [1/s] (paper)
+    Vec3 a_max = Vec3(3.0, 4.0, 5.0);      // forward, lateral, vertical [m/s^2] (paper)
+    Vec3 k_att = Vec3(3.0, 3.0, 1.5);      // attitude -> rate [1/s]
+    Vec3 k_rate = Vec3(8.0, 8.0, 4.0);     // rate -> angular acceleration [1/s]
+    double kv_sched = 0.03;                // K_v = 1 - kv_sched * V_a (paper)
+    double filt_wn = 13.0;                 // Butterworth natural frequency [rad/s] (paper)
+    double w_lin = 1.0, w_lin_z = 1.6, w_ang = 3.0;   // W_v ratios (paper: .005/.005/.008/.015)
+    double gamma = 0.02;                   // secondary-objective weight (normalised units)
+    double w_tilt = 1.0;                   // scale on the paper's tilt preference (1.5 V_a)
+    double w_att = 1.0;                    // scale on the paper's level-attitude preference (100 - 15 V_a)
+    double tilt_pref = 90.0 * M_PI / 180.0;   // preferred nacelle angle (cruise)
+    int iterations = 5;
+    double roll_max = 40.0 * M_PI / 180.0;
+    double pitch_max = 0.6;
+    double alpha_min = -5.0 * M_PI / 180.0, alpha_max = 15.0 * M_PI / 180.0, alpha_prot_speed = 6.0;
+    double k_beta = 0.15;                  // sideslip correction [s/m] (paper)
+    double k_psi = 1.5;                    // heading -> yaw rate at low speed [1/s]
+    double coord_lo = 4.0, coord_hi = 6.0; // coordinated-turn gain ramp [m/s] (paper)
+};
+
+class IndiNcaController {
+public:
+    static constexpr int NZ = kNumAct + 2;   // actuators + roll, pitch
+    using VecZ = Eigen::Matrix<double, NZ, 1>;
+
+    void configure(const VehicleModel &m, const ActuatorDynamics &dyn, const AirDataConfig &air,
+                   const IndiNcaGains &g, double dt) {
+        m_ = m; dyn_ = dyn; g_ = g; dt_ = dt;
+        air_.configure(m, air);
+        reset();
+    }
+    IndiNcaGains &gains() { return g_; }
+    AirDataEstimator &airData() { return air_; }
+    void reset() {
+        Act x0 = Act::Zero();
+        x0.head<3>().setConstant(std::sqrt(m_.mass * m_.gravity / 3.0 / m_.rotors[0].k));
+        reset(x0);
+    }
+    void reset(const Act &x0) {
+        x_ = x0;
+        cmd_ = x_;
+        air_.reset();
+        init_ = false;
+        att_cmd_.setZero();
+        state_delay_ = 0.0;
+    }
+    void setStateDelay(double d) { state_delay_ = d; }
+    void setState(const Vec3 &p, const Vec3 &v, const Mat3 &R, const Vec3 &w) { p_m_ = p; v_m_ = v; R_ = R; om_ = w; }
+    void setImu(const Vec3 &a_spf_b, const Vec3 &omega_dot_b, bool fresh) { a_spf_ = a_spf_b; wdot_ = omega_dot_b; fresh_ = fresh; }
+    void setReference(const Vec3 &p, const Vec3 &v, const Vec3 &a, double psi) { pr_ = p; vr_ = v; ar_ = a; psir_ = psi; }
+    void setGrounded(bool gnd) { grounded_ = gnd; }
+    const Act &actuatorState() const { return x_; }
+
+    const Act &update() {
+        const double dt = dt_;
+        // Latency compensation (identical to UnifiedController).
+        const Vec3 acc_W = R_ * a_spf_ - m_.gravity * Vec3::UnitZ();
+        const Vec3 p = p_m_ + v_m_ * state_delay_ + 0.5 * acc_W * state_delay_ * state_delay_;
+        const Vec3 v = v_m_ + acc_W * state_delay_;
+        if (fresh_ && !grounded_) { air_.update(a_spf_, v, R_, om_, x_, dt, ar_); }
+        const Vec3 v_air_W = v - air_.wind();
+        const double Va = v_air_W.norm();
+        const Vec3 eul = euler(R_);
+
+        // ---- Synchronised second-order Butterworth filters (INDI) ----
+        VecZ z_meas;
+        z_meas << x_, eul(0), eul(1);
+        Eigen::Matrix<double, 6, 1> y_meas;
+        y_meas << acc_W, wdot_;
+        if (!init_) {
+            fz1_ = fz2_ = z_meas; fy1_ = fy2_ = y_meas; dfz_.setZero(); dfy_.setZero();
+            sol_ = z_meas; att_cmd_ = Vec3(eul(0), eul(1), eul(2));
+            init_ = true;
+        }
+        filt(fz1_, dfz_, z_meas, dt);
+        filty(fy1_, dfy_, y_meas, dt);
+        const VecZ z0 = fz1_;
+        const Eigen::Matrix<double, 6, 1> ydot0 = fy1_;
+
+        // ---- Error controller ----
+        const double psi = eul(2);
+        const Mat3 Rc = Eigen::AngleAxisd(psi, Vec3::UnitZ()).toRotationMatrix();
+        const double Kv = std::max(0.3, 1.0 - g_.kv_sched * Va);
+        const Vec3 v_cmd = vr_ + g_.kp_pos.cwiseProduct(pr_ - p);
+        Vec3 a_c = Rc.transpose() * (g_.kv_lin.cwiseProduct(v_cmd - v));
+        for (int i = 0; i < 3; ++i) { a_c(i) = std::clamp(a_c(i), -g_.a_max(i), g_.a_max(i)); }
+        const Vec3 a_des = ar_ + Rc * a_c;
+        // Attitude: the allocation's last virtual roll/pitch; yaw rate from heading
+        // tracking at low speed, the coordinated turn at speed.
+        const double kc = std::clamp((Va - g_.coord_lo) / std::max(g_.coord_hi - g_.coord_lo, 0.1), 0.0, 1.0);
+        const Vec3 v_air_b = R_.transpose() * v_air_W;
+        // Desired yaw rate (the paper's psi_dot_d): the reference path's turn rate.
+        const double vrh2 = vr_.head<2>().squaredNorm();
+        const double psi_dot_d = vrh2 > 1.0 ? (vr_.x() * ar_.y() - vr_.y() * ar_.x()) / vrh2 : 0.0;
+        double r_cmd_low = g_.k_psi * wrap(psir_ - psi) + psi_dot_d;
+        // The paper's coordinated turn, r = g tan(phi)/V - K_beta v_y, is written in NED/FRD;
+        // in ENU/FLU a positive roll banks LEFT-wing-up (a right turn, negative yaw rate)
+        // and a positive body-y air velocity is air from the left, so both terms flip.
+        double r_cmd_hi = (Va > 1.0 ? -m_.gravity * std::tan(eul(0)) / Va : 0.0) + g_.k_beta * v_air_b.y() +
+                          0.5 * g_.k_psi * wrap(psir_ - psi) + psi_dot_d;
+        const double r_cmd = (1.0 - kc) * r_cmd_low + kc * r_cmd_hi;
+        Vec3 om_cmd(Kv * g_.k_att(0) * (att_cmd_(0) - eul(0)), Kv * g_.k_att(1) * (att_cmd_(1) - eul(1)), r_cmd);
+        // Euler-rate to body-rate (small-angle is enough for roll/pitch here)
+        const Vec3 nu_ang(Kv * g_.k_rate(0) * (om_cmd(0) - om_(0)), Kv * g_.k_rate(1) * (om_cmd(1) - om_(1)),
+                          Kv * g_.k_rate(2) * (om_cmd(2) - om_(2)));
+        Eigen::Matrix<double, 6, 1> ydes;
+        ydes << a_des, nu_ang;
+
+        // ---- Incremental nonlinear allocation with attitude as virtual actuator ----
+        // On the ground the plant cannot answer (the pad holds it), so the increment would
+        // wind up; until airborne the allocation inverts the model directly (NDI).
+        const Eigen::Matrix<double, 6, 1> target = grounded_ ? ydes : Eigen::Matrix<double, 6, 1>(f(z0, v_air_W, psi) - ydot0 + ydes);
+        // bounds
+        VecZ lo, hi, sc;
+        for (int i = 0; i < 3; ++i) { lo(i) = m_.rotors[i].w_min; hi(i) = m_.rotors[i].w_max; sc(i) = 100.0; }
+        lo(CHI0) = lo(CHI1) = m_.tilt_min; hi(CHI0) = hi(CHI1) = m_.tilt_max;
+        for (int i = AIL_L; i <= RUD; ++i) { lo(i) = -m_.surf_max; hi(i) = m_.surf_max; }
+        for (int i = CHI0; i < kNumAct; ++i) { sc(i) = 0.1; }
+        lo(kNumAct) = -g_.roll_max; hi(kNumAct) = g_.roll_max; sc(kNumAct) = 0.1;
+        lo(kNumAct + 1) = -g_.pitch_max; hi(kNumAct + 1) = g_.pitch_max; sc(kNumAct + 1) = 0.1;
+        if (Va > g_.alpha_prot_speed) {   // AoA protection: alpha = theta_nose_up - gamma = -theta - gamma
+            const double gam = std::asin(std::clamp(v_air_W.z() / std::max(Va, 1e-3), -1.0, 1.0));
+            lo(kNumAct + 1) = std::max(lo(kNumAct + 1), -g_.alpha_max - gam);
+            hi(kNumAct + 1) = std::min(hi(kNumAct + 1), -g_.alpha_min - gam);
+            if (lo(kNumAct + 1) > hi(kNumAct + 1)) { lo(kNumAct + 1) = hi(kNumAct + 1) = 0.5 * (lo(kNumAct + 1) + hi(kNumAct + 1)); }
+        }
+        // preferred values and weights (secondary objective)
+        // The paper's weights (motors 3, tilts 1.5 V_a, roll/pitch 100 - 15 V_a, bounded),
+        // applied to actuators normalised by their ranges (attitude in radians), so the
+        // level-attitude preference dominates at low speed as in the paper: there the
+        // nacelles, not the airframe, make the horizontal force.
+        VecZ ud, wu;
+        for (int i = 0; i < 3; ++i) { ud(i) = m_.rotors[i].w_min; wu(i) = 3.0 / (m_.rotors[i].w_max - m_.rotors[i].w_min); }
+        ud(CHI0) = ud(CHI1) = g_.tilt_pref; wu(CHI0) = wu(CHI1) = g_.w_tilt * 1.5 * Va / (m_.tilt_max - m_.tilt_min);
+        for (int i = AIL_L; i <= RUD; ++i) { ud(i) = 0.0; wu(i) = 1.0 / m_.surf_max; }
+        const double wa = g_.w_att * std::max(100.0 - 15.0 * Va, 10.0);
+        ud(kNumAct) = 0.0; ud(kNumAct + 1) = 0.0; wu(kNumAct) = wu(kNumAct + 1) = wa;
+        Eigen::Matrix<double, 6, 1> wv;
+        wv << g_.w_lin, g_.w_lin, g_.w_lin_z, g_.w_ang, g_.w_ang, g_.w_ang;
+
+        VecZ z = sol_.cwiseMax(lo).cwiseMin(hi);
+        z(AIL_R) = -z(AIL_L);
+        auto cost = [&](const VecZ &zz) {
+            const Eigen::Matrix<double, 6, 1> e = wv.cwiseProduct(f(zz, v_air_W, psi) - target);
+            const VecZ s = std::sqrt(g_.gamma) * wu.cwiseProduct(zz - ud);
+            return e.squaredNorm() + s.squaredNorm();
+        };
+        double c = cost(z);
+        for (int it = 0; it < g_.iterations; ++it) {
+            const Eigen::Matrix<double, 6, 1> f0 = f(z, v_air_W, psi);
+            Eigen::Matrix<double, Eigen::Dynamic, NZ> A(6 + NZ, NZ);
+            Eigen::VectorXd b(6 + NZ);
+            A.setZero();
+            for (int j = 0; j < NZ; ++j) {
+                if (j == AIL_R) { continue; }
+                VecZ zp = z;
+                const double h = 1e-3 * sc(j);
+                zp(j) += h;
+                if (j == AIL_L) { zp(AIL_R) = -zp(AIL_L); }
+                A.block<6, 1>(0, j) = wv.cwiseProduct((f(zp, v_air_W, psi) - f0) / h * sc(j));
+            }
+            b.head<6>() = wv.cwiseProduct(target - f0);
+            for (int j = 0; j < NZ; ++j) {
+                const double w = std::sqrt(g_.gamma) * wu(j);
+                A(6 + j, j) = w * sc(j);
+                b(6 + j) = w * (ud(j) - z(j));
+            }
+            VecZ dlo, dhi;
+            for (int j = 0; j < NZ; ++j) {
+                dlo(j) = std::max((lo(j) - z(j)) / sc(j), -3.0);
+                dhi(j) = std::min((hi(j) - z(j)) / sc(j), 3.0);
+            }
+            dlo(AIL_R) = dhi(AIL_R) = 0.0;
+            A.row(6 + AIL_R).setZero(); b(6 + AIL_R) = 0.0;
+            VecZ d = solveBoxLS<NZ>(A, b, dlo, dhi, 1e-6);
+            d(AIL_R) = -d(AIL_L);
+            bool ok = false;
+            for (int ls = 0; ls < 5; ++ls) {
+                VecZ zn = (z + d.cwiseProduct(sc)).cwiseMax(lo).cwiseMin(hi);
+                zn(AIL_R) = -zn(AIL_L);
+                const double cn = cost(zn);
+                if (cn < c) { z = zn; c = cn; ok = true; break; }
+                d *= 0.5;
+            }
+            if (!ok) { break; }
+        }
+        sol_ = z;
+        att_cmd_ = Vec3(z(kNumAct), z(kNumAct + 1), psi);
+        cmd_ = z.head<kNumAct>();
+        x_ = dyn_.step(x_, cmd_, dt);   // modelled actuator state (no feedback on the vehicle)
+        return cmd_;
+    }
+
+    const Vec3 &attitudeCommand() const { return att_cmd_; }
+
+private:
+    static double wrap(double a) { while (a > M_PI) a -= 2 * M_PI; while (a < -M_PI) a += 2 * M_PI; return a; }
+    static Vec3 euler(const Mat3 &R) {
+        return Vec3(std::atan2(R(2, 1), R(2, 2)), std::asin(std::clamp(-R(2, 0), -1.0, 1.0)), std::atan2(R(1, 0), R(0, 0)));
+    }
+    static Mat3 rot(double r, double p, double y) {
+        return (Eigen::AngleAxisd(y, Vec3::UnitZ()) * Eigen::AngleAxisd(p, Vec3::UnitY()) *
+                Eigen::AngleAxisd(r, Vec3::UnitX())).toRotationMatrix();
+    }
+    // Model accelerations at z = (actuators, roll, pitch): linear (world, with the
+    // force rotated by the virtual attitude) and angular (body, at the current rates).
+    Eigen::Matrix<double, 6, 1> f(const VecZ &z, const Vec3 &v_air_W, double psi) const {
+        const Mat3 Rv = rot(z(kNumAct), z(kNumAct + 1), psi);
+        const Act u = z.head<kNumAct>();
+        const Vec3 vb = Rv.transpose() * v_air_W;
+        const Wrench w = totalWrench(m_, u, vb, om_);
+        Eigen::Matrix<double, 6, 1> out;
+        out.head<3>() = Rv * w.F / m_.mass - m_.gravity * Vec3::UnitZ();
+        out.tail<3>() = m_.inertia.inverse() * (w.M - om_.cross(m_.inertia * om_));
+        return out;
+    }
+    // Critically damped second-order filter (Butterworth-like, natural frequency wn).
+    template <typename V>
+    void filt2(V &y, V &dy, const V &u, double dt) const {
+        const double wn = g_.filt_wn, zeta = 0.7071;
+        const V ddy = wn * wn * (u - y) - 2.0 * zeta * wn * dy;
+        dy += ddy * dt;
+        y += dy * dt;
+    }
+    void filt(VecZ &y, VecZ &dy, const VecZ &u, double dt) { filt2(y, dy, u, dt); }
+    void filty(Eigen::Matrix<double, 6, 1> &y, Eigen::Matrix<double, 6, 1> &dy, const Eigen::Matrix<double, 6, 1> &u,
+               double dt) { filt2(y, dy, u, dt); }
+
+    VehicleModel m_;
+    ActuatorDynamics dyn_;
+    AirDataEstimator air_;
+    IndiNcaGains g_;
+    double dt_ = 0.01, state_delay_ = 0.0;
+    Act x_ = Act::Zero(), cmd_ = Act::Zero();
+    VecZ sol_ = VecZ::Zero(), fz1_ = VecZ::Zero(), fz2_ = VecZ::Zero(), dfz_ = VecZ::Zero();
+    Eigen::Matrix<double, 6, 1> fy1_ = Eigen::Matrix<double, 6, 1>::Zero(), fy2_ = Eigen::Matrix<double, 6, 1>::Zero(),
+                                dfy_ = Eigen::Matrix<double, 6, 1>::Zero();
+    Vec3 p_m_ = Vec3::Zero(), v_m_ = Vec3::Zero(), om_ = Vec3::Zero(), a_spf_ = Vec3(0, 0, 9.81), wdot_ = Vec3::Zero();
+    Mat3 R_ = Mat3::Identity();
+    Vec3 pr_ = Vec3::Zero(), vr_ = Vec3::Zero(), ar_ = Vec3::Zero(), att_cmd_ = Vec3::Zero();
+    double psir_ = 0.0;
+    bool fresh_ = false, grounded_ = false, init_ = false;
+};
+
+}  // namespace unified
+
+#endif  // PX4_OFFBOARD_UNIFIED_INDI_NCA_CONTROLLER_H
