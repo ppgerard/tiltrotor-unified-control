@@ -108,6 +108,12 @@ public:
         cfg.gains.closure_tau = declare_parameter<double>("closure_tau", cfg.gains.closure_tau);
         cfg.config.iterations = declare_parameter<int>("config_iterations", cfg.config.iterations);
         cfg.gains.config_input_hz = declare_parameter<double>("config_input_hz", cfg.gains.config_input_hz);
+        cfg.gains.lambda *= declare_parameter<double>("sta_lambda_scale", 1.0);
+        cfg.gains.k1 *= declare_parameter<double>("sta_k1_scale", 1.0);
+        cfg.gains.k2 *= declare_parameter<double>("sta_k2_scale", 1.0);
+        cfg.gains.force_dob_hz = declare_parameter<double>("force_dob_hz", cfg.gains.force_dob_hz);
+        cfg.gains.torque_dob_hz = declare_parameter<double>("torque_dob_hz", cfg.gains.torque_dob_hz);
+        cfg.config.reserve_k = declare_parameter<double>("reserve_k", cfg.config.reserve_k);
         cfg.config.joint = declare_parameter<bool>("config_joint", cfg.config.joint);
         cfg.alloc.invert_dynamics = declare_parameter<bool>("alloc_invert_dynamics", cfg.alloc.invert_dynamics);
         controller_.configure(cfg);
