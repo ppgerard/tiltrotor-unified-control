@@ -1,0 +1,11 @@
+# Unified (whole-envelope) controller flying the AprilTag landing guidance
+# (t2_sitl.launch.py controller_type:=unified). The heading is pinned to the
+# platform heading the guidance commands (project constraint); the gains are the
+# tuned setting (Gazebo unified_mc4, 4 Oct: closer than shipped on 31/42 draws).
+unified_controller:
+  ros__parameters:
+    heading_weight: 8.0
+    att_kr_scale: 1.5
+    att_kw_scale: 1.25
+    config_iterations: 5
+    config_input_hz: 3.0
