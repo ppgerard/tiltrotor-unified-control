@@ -23,6 +23,7 @@
 #include <memory>
 #include <string>
 
+#include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <px4_msgs/msg/actuator_motors.hpp>
 #include <px4_msgs/msg/actuator_servos.hpp>
@@ -102,6 +103,16 @@ public:
         cfg.alloc.coupled_ailerons = declare_parameter<bool>("coupled_ailerons", true);
         heading_weight_ = declare_parameter<double>("heading_weight", -1.0);
         airborne_height_ = declare_parameter<double>("airborne_height", 0.3);
+        // Touchdown: back to the grounded mode (observers reset to the model, integrals
+        // zeroed) once a descent demand goes unanswered for this long (0: never).
+        // Airborne, the observers read the pad's reaction and friction as a
+        // disturbance and push against them: measured, a hop and a 2 m/s slide
+        // off a 0.6 cm touchdown before the disarm.
+        touchdown_hold_ = declare_parameter<double>("touchdown_hold", 0.2);
+        // After a touchdown: rotors idle, nacelles up, surfaces centred, until the
+        // reference climbs above the body again. Grounded mode alone kept ~40% of the
+        // weight on the rotors, and in a 9 m/s crosswind the unloaded gear skidded 1.5 m.
+        touchdown_idle_ = declare_parameter<bool>("touchdown_idle", true);
         // Structural / gain variants (exploration; the defaults are the shipped law).
         cfg.gains.K_R *= declare_parameter<double>("att_kr_scale", 1.0);
         cfg.gains.K_W *= declare_parameter<double>("att_kw_scale", 1.0);
@@ -157,6 +168,9 @@ public:
         servos_pub_ = create_publisher<px4_msgs::msg::ActuatorServos>("/fmu/in/actuator_servos", 10);
         offboard_pub_ = create_publisher<px4_msgs::msg::OffboardControlMode>("/fmu/in/offboard_control_mode", 10);
         diag_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>("/unified/diag", 10);
+        // The landing guidance aims upwind of the pad with this (commit_wind_lead),
+        // as it does with the multirotor laws' external-force estimate.
+        f_ext_pub_ = create_publisher<geometry_msgs::msg::WrenchStamped>("/landing/f_ext", 10);
 
         offboard_timer_ = create_wall_timer(100ms, [this]() { publishOffboardMode(); });
         control_timer_ = create_wall_timer(10ms, [this]() { step(); });
@@ -202,6 +216,7 @@ private:
             baseline_.reset(x0);
             z_engage_ = p_.z();
             airborne_ = false;
+            landed_ = false;
             RCLCPP_INFO(get_logger(), "Offboard + armed: unified controller engaged at z = %.2f m.", p_.z());
         }
         active_ = active;
@@ -246,6 +261,47 @@ private:
             airborne_ = true;
             RCLCPP_INFO(get_logger(), "Airborne: observers and integral released.");
         }
+        // Touchdown (law 0). Only while the law asks to go down (> 1 m/s^2) on a
+        // descending reference near the engage height, and then either
+        //  - the IMPACT: the body accelerates UP by > 5 m/s^2 against that demand,
+        //    which only the ground can do (measured 29 m/s^2 filtered); or
+        //  - the SETTLE: no motion (< 0.25 m/s) and no acceleration (< 1 m/s^2),
+        //    held touchdown_hold. In flight an unanswered 1 m/s^2 demand puts the
+        //    speed past 0.25 m/s inside 0.25 s, so that conjunction cannot hold there.
+        // The impact matters: its ringing used up the settle window, and within
+        // 0.3 s the force observer, reading the pad's reaction as a disturbance,
+        // had the aircraft tilting and moving.
+        if (airborne_ && law_ == 0 && touchdown_hold_ > 0.0) {
+            const double dt = 0.01;
+            const double az = (R_ * a_spf_).z() - 9.80665;
+            a_z_lp_ += (1.0 - std::exp(-dt * 2.0 * M_PI * 5.0)) * (az - a_z_lp_);
+            const bool down = controller_.diagnostics().a_cmd.z() < -1.0 && v_r_.z() < -0.1 &&
+                              p_.z() - z_engage_ < 0.5;
+            const bool impact = down && a_z_lp_ > 5.0;
+            const bool settled = down && std::abs(a_z_lp_) < 1.0 && v_.norm() < 0.25;
+            touchdown_timer_ = settled ? touchdown_timer_ + dt : 0.0;
+            if (impact || touchdown_timer_ >= touchdown_hold_) {
+                airborne_ = false;
+                landed_ = touchdown_idle_;
+                z_engage_ = p_.z();
+                touchdown_timer_ = 0.0;
+                RCLCPP_INFO(get_logger(), "Touchdown (%s, a_z %.1f m/s^2) at z = %.2f m: grounded (observers and integral reset).",
+                            impact ? "impact" : "settled", a_z_lp_, p_.z());
+            }
+        }
+        if (landed_) {
+            if (p_r_.z() > p_.z() + 0.1) {
+                landed_ = false;
+                RCLCPP_INFO(get_logger(), "Reference above the body: leaving idle.");
+            } else {
+                unified::Act x0 = unified::Act::Zero();
+                x0.head<3>().setConstant(ec_min_);
+                controller_.setState(p_, v_, R_, omega_);
+                controller_.reset(x0);
+                publishActuators(x0);
+                return;
+            }
+        }
         controller_.setGrounded(!airborne_);
         baseline_.setGrounded(!airborne_);
         if (measured_delay_) {
@@ -279,6 +335,13 @@ private:
         }
         publishActuators(cmd);
         publishDiagnostics(cmd);
+        geometry_msgs::msg::WrenchStamped fe;
+        fe.header.stamp = now();
+        const Eigen::Vector3d &F = controller_.diagnostics().F_ext;
+        fe.wrench.force.x = F.x();
+        fe.wrench.force.y = F.y();
+        fe.wrench.force.z = F.z();
+        f_ext_pub_->publish(fe);
     }
 
     void publishActuators(const unified::Act &u) {
@@ -397,6 +460,8 @@ private:
     double ec_min_ = 10.0, ec_max_ = 1139.0, surface_travel_deg_ = 45.0, tilt_min_deg_ = -7.0, tilt_max_deg_ = 90.0;
     int idx_ail_l_ = 0, idx_ail_r_ = 1, idx_elev_ = 2, idx_rud_ = 3, idx_tilt0_ = 4, idx_tilt1_ = 5;
     double heading_weight_ = -1.0, airborne_height_ = 0.3;
+    double touchdown_hold_ = 0.2, touchdown_timer_ = 0.0, a_z_lp_ = 0.0;
+    bool touchdown_idle_ = true, landed_ = false;
 
     Eigen::Vector3d p_ = Eigen::Vector3d::Zero(), v_ = Eigen::Vector3d::Zero(), omega_ = Eigen::Vector3d::Zero();
     Eigen::Matrix3d R_ = Eigen::Matrix3d::Identity();
@@ -420,6 +485,7 @@ private:
     rclcpp::Publisher<px4_msgs::msg::ActuatorServos>::SharedPtr servos_pub_;
     rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr diag_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::WrenchStamped>::SharedPtr f_ext_pub_;
     rclcpp::TimerBase::SharedPtr offboard_timer_, control_timer_;
 };
 

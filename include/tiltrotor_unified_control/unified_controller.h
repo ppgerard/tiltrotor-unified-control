@@ -116,8 +116,12 @@ struct UnifiedConfig {
 struct UnifiedDiagnostics {
     Vec3 F_req = Vec3::Zero();      // world [N]
     Vec3 F_d_hat = Vec3::Zero();    // world [N]
+    // Everything but rotor thrust and gravity (modelled aero + residual), world [N]:
+    // the quantity the multirotor laws publish as their external-force estimate.
+    Vec3 F_ext = Vec3::Zero();
     Vec3 tau_d_hat = Vec3::Zero();  // body [N m]
     Vec3 s = Vec3::Zero();
+    Vec3 a_cmd = Vec3::Zero();      // L1 output, world [m/s^2]
     Vec3 e_R = Vec3::Zero();
     Vec3 tau_req = Vec3::Zero();
     Mat3 R_d = Mat3::Identity();
@@ -289,6 +293,12 @@ public:
             tau_d(i) = std::clamp(tau_d(i), -lim, lim);
         }
         diag_.F_d_hat = F_d;
+        {
+            const RotorStates rs = rotorStates(m, x_act, v_air_b, omega_);
+            Vec3 thrust = Vec3::Zero();
+            for (int i = 0; i < 3; ++i) { thrust += rs[i].thrust * rs[i].axis; }
+            diag_.F_ext = R_ * (Wm.F - thrust) + F_d;
+        }
         diag_.tau_d_hat = tau_d;
 
         // ---- L1: translational super-twisting ----
@@ -302,6 +312,7 @@ public:
                                                                alloc_.saturated(), dt);
         Vec3 a_cmd = a_r_ - g.lambda.cwiseProduct(e_v) + u_sta;
         for (int i = 0; i < 3; ++i) { a_cmd(i) = std::clamp(a_cmd(i), -g.accel_max(i), g.accel_max(i)); }
+        diag_.a_cmd = a_cmd;
         const Vec3 F_req = m.mass * (a_cmd + m.gravity * Vec3::UnitZ()) - F_d;
         diag_.F_req = F_req;
         // Direct-force target: band-limited to what the fast actuators can do.
