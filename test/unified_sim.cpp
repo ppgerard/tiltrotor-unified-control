@@ -90,8 +90,9 @@ struct Options {
     double lam = -1, k1s = -1, k2s = -1, rkx = -1, takeoff = 0.0, rel = -1;
     // law=1: the state-of-the-art baseline (indi_nca_controller.h) and its gain scales
     int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1;
-    int gov = 0; double gdb = -1, gspan = -1, gvmax = -1, gkmin = -1, gkmax = -1;
+    int gov = 0; double gdb = -1, gspan = -1, gvmax = -1, gkmin = -1, gkmax = -1, gfeas = -1, gleak = -1, gcmax = -1;
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
+    int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1;   // calibrated headroom (headroom.h)
     std::string csv;
 };
 
@@ -185,6 +186,13 @@ Options parse(int argc, char **argv) {
         else if (k == "pcd0") { g_pcd0 = std::stod(v); }
         else if (k == "pelev") { g_pelev = std::stod(v); }
         else if (k == "rk") { o.rk = std::stod(v); }
+        else if (k == "hm") { o.hm = std::stoi(v); }
+        else if (k == "heps") { o.heps = std::stod(v); }
+        else if (k == "hgam") { o.hgam = std::stod(v); }
+        else if (k == "htau") { o.htau = std::stod(v); }
+        else if (k == "hkmax") { o.hkmax = std::stod(v); }
+        else if (k == "hkmin") { o.hkmin = std::stod(v); }
+        else if (k == "hcent") { o.hcent = std::stoi(v); }
         else if (k == "tailres") { o.tailres = std::stod(v); }
         else if (k == "att") { o.att = std::stoi(v); }
         else if (k == "trans") { o.trans = std::stoi(v); }
@@ -201,6 +209,9 @@ Options parse(int argc, char **argv) {
         else if (k == "joint") { o.joint = std::stoi(v); }
         else if (k == "jtb") { o.jtb = std::stoi(v); }
         else if (k == "gov") { o.gov = std::stoi(v); }
+        else if (k == "gfeas") { o.gfeas = std::stod(v); }
+        else if (k == "gleak") { o.gleak = std::stod(v); }
+        else if (k == "gcmax") { o.gcmax = std::stod(v); }
         else if (k == "lam") { o.lam = std::stod(v); }
         else if (k == "takeoff") { o.takeoff = std::stod(v); }
         else if (k == "law") { o.law = std::stoi(v); }
@@ -404,6 +415,14 @@ int main(int argc, char **argv) {
     if (o.gdev >= 0) { cfg.air.gust_dev_max = o.gdev; }
     if (o.trate >= 0) { cfg.air.trend_rate_max = o.trate; }
     if (o.rk >= 0) { cfg.config.reserve_k = o.rk; }
+    if (o.hm >= 0) { cfg.headroom.mode = o.hm; }
+    if (o.heps > 0) { cfg.headroom.eps = o.heps; }
+    if (o.hgam >= 0) { cfg.headroom.gamma = o.hgam; }
+    if (o.htau > 0) { cfg.headroom.tau_cov = o.htau; }
+    if (o.hkmax > 0) { cfg.headroom.kappa_max = o.hkmax; }
+    if (o.hkmin >= 0) { cfg.headroom.kappa_min = o.hkmin; }
+    if (o.hcent >= 0) { cfg.headroom.centered = o.hcent != 0; }
+    if (cfg.headroom.mode > 0 && cfg.headroom.mode != 3) { cfg.config.reserve_enable = false; }
     if (o.tailres >= 0) { cfg.gains.tail_reserve_n = o.tailres; }
     if (!o.wv.empty()) {
         std::string t = o.wv; for (auto &ch : t) { if (ch == ',') ch = ' '; }
@@ -473,6 +492,9 @@ int main(int argc, char **argv) {
         if (o.gvmax >= 0) { gc.v_air_max = o.gvmax; }
         if (o.gkmin > 0) { gc.kappa_min = o.gkmin; }
         if (o.gkmax > 0) { gc.kappa_max = o.gkmax; }
+        if (o.gfeas >= 0) { gc.feas_tau = o.gfeas; }
+        if (o.gleak > 0) { gc.feas_leak = o.gleak; }
+        if (o.gcmax > 0) { gc.feas_c_max = o.gcmax; }
         G.configure(gc);
     }
     // The planned PATH (geometry only), for the path error every arm is scored on.
@@ -512,7 +534,7 @@ int main(int argc, char **argv) {
     if (csv) {
         std::fprintf(csv, "t,seg,x,y,z,xr,yr,zr,vx,vy,vz,vxr,vyr,vzr,roll,pitch,yaw,roll_d,pitch_d,yaw_d,"
                           "w0,w1,w2,chi0,chi1,ail_l,ail_r,elev,rud,airspeed,alpha,beta,"
-                          "wind_x,wind_y,wind_z,west_x,west_y,west_z,rx,rz,fpx,fpy,fpz,gx,gz,sat,mz,ymargin,hw,fcx,fcy,fcz,fdx,fdy,fdz,tdz,hoff,frx,fry,frz,rsx,rsy,rsz,rmx,rmy,rmz,sx,sy,sz,wsx,wsy,wsz,Pxx,Pzz,Sxx,Szz,bx,by,bz,kt\n");
+                          "wind_x,wind_y,wind_z,west_x,west_y,west_z,rx,rz,fpx,fpy,fpz,gx,gz,sat,mz,ymargin,hw,fcx,fcy,fcz,fdx,fdy,fdz,tdz,hoff,frx,fry,frz,rsx,rsy,rsz,rmx,rmy,rmz,sx,sy,sz,wsx,wsy,wsz,Pxx,Pzz,Sxx,Szz,bx,by,bz,kt,hmu,hmb,hmm,hku,hkb,hkm,hviol,hok,kap,gc,fix,fiy,fiz,rmsat\n");
     }
 
     std::map<int, SegStats> stats;
@@ -566,6 +588,7 @@ int main(int argc, char **argv) {
         const Meas d = delay.front();
         delay.pop_front();
 
+        G.setInfeasibleAccel((o.law == 1 ? Vec3::Zero() : Vec3(C.diagnostics().F_infeasible_W)) / cfg.model.mass);
         const RefPoint r = G.step(traj, t, dt_ctl, d.p, windEst());
         kappa_min_seen = std::min(kappa_min_seen, G.kappa());
         const double t_samp = o.jit ? last_ts : t - 0.01 * o.sdelay;
@@ -645,7 +668,7 @@ int main(int argc, char **argv) {
             const Vec3 wt = P.wind();
             std::fprintf(csv, "%.2f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
                               "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
-                              "%.2f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.4f\n",
+                              "%.2f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.4f,%.3f,%.3f,%.3f,%.3f,%d\n",
                          t, r.segment, P.p.x(), P.p.y(), P.p.z(), r.p.x(), r.p.y(), r.p.z(),
                          P.v.x(), P.v.y(), P.v.z(), r.v.x(), r.v.y(), r.v.z(),
                          eul(0), eul(1), eul(2), ed(0), ed(1), ed(2),
@@ -665,7 +688,12 @@ int main(int argc, char **argv) {
                          C.airData().covariance()(0, 0), C.airData().covariance()(2, 2),
                          C.diagnostics().gust_sigma(0, 0), C.diagnostics().gust_sigma(2, 2),
                          C.airData().bias().x(), C.airData().bias().y(), C.airData().bias().z(),
-                         C.airData().thrustScale());
+                         C.airData().thrustScale(),
+                         C.diagnostics().hr_margin(0), C.diagnostics().hr_margin(1), C.diagnostics().hr_margin(2),
+                         C.diagnostics().hr_kappa(0), C.diagnostics().hr_kappa(1), C.diagnostics().hr_kappa(2),
+                         C.diagnostics().hr_viol, C.diagnostics().hr_plan_ok ? 1 : 0,
+                         G.kappa(), G.feasibilityCorrection(), C.diagnostics().F_infeasible_W.x(), C.diagnostics().F_infeasible_W.y(),
+                         C.diagnostics().F_infeasible_W.z(), (C.allocator().saturationMask() >> 9) & 7);
         }
         {
             const double pe = pathError(P.p, G.tau());
@@ -707,6 +735,13 @@ int main(int argc, char **argv) {
                 100 * std::sqrt(path_e2 / std::max(1, path_n)), 100 * path_emax, o.gov ? t_done - T : 0.0,
                 kappa_min_seen);
     std::printf("  AIRDATA rejected %d, gate recoveries %d\n", C.airData().rejected(), C.airData().recoveries());
+    {
+        const Headroom &H = C.headroom();
+        const double n = std::max(1L, H.planOkCount());
+        std::printf("  HEADROOM mode %d eps %.4f plan_ok %ld viol up %.4f back %.4f max %.4f kappa %.2f %.2f %.2f\n",
+                    cfg.headroom.mode, cfg.headroom.eps, H.planOkCount(), H.violationCount(0) / n, H.violationCount(1) / n,
+                    H.violationCount(2) / n, H.kappa(0), H.kappa(1), H.kappa(2));
+    }
     if (!ctl_us.empty()) {
         std::sort(ctl_us.begin(), ctl_us.end());
         std::printf("  CONTROLLER %.0f us median, %.0f us p99, %.0f us max per 10 ms cycle\n", ctl_us[ctl_us.size() / 2],

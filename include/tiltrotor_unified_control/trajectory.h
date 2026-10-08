@@ -144,6 +144,27 @@ public:
         } else if (name == "intermediate") {        // holds at 6 and 9 m/s: intermediate tilt
             t.hold(5.0).seg(6.0, 6.0).seg(15.0, 6.0).seg(4.0, 9.0).seg(15.0, 9.0)
              .seg(6.0, 4.0).seg(5.0, 0.0).hold(5.0);
+        // CORRIDOR-FEASIBLE library (suffix _c): decelerations sized at ~80% of what the
+        // configuration can plan through 6-14 m/s with 2 N of headroom (unified_corridor:
+        // 1.2-1.8 m/s^2 there; the quintic ramp peaks at 1.875 dV/T at mid-speed). The
+        // plain names keep the original, steeper decelerations, which cross the corridor.
+        } else if (name == "intermediate_c") {
+            t.hold(5.0).seg(6.0, 6.0).seg(15.0, 6.0).seg(4.0, 9.0).seg(15.0, 9.0)
+             .seg(8.0, 4.0).seg(5.0, 0.0).hold(5.0);
+        } else if (name == "transition_c") {
+            t.hold(5.0).seg(12.0, 16.0, 0, 0, "accel").seg(15.0, 16.0, 0, 0, "cruise")
+             .seg(24.0, 0.0, 0, 0, "decel").hold(8.0);
+        } else if (name == "cruise_turns_c") {
+            t.hold(3.0).seg(12.0, 15.0).seg(6.0, 15.0).seg(4.0, 15.0, 0.25).seg(20.0, 15.0, 0.25)
+             .seg(4.0, 15.0, 0.0).seg(6.0, 15.0, 0.0, 2.0).seg(5.0, 15.0, 0.0, 0.0)
+             .seg(6.0, 15.0, 0.0, -2.0).seg(5.0, 15.0).seg(24.0, 0.0).hold(5.0);
+        } else if (name == "fast_c") {
+            t.hold(3.0).seg(15.0, 20.0).seg(15.0, 20.0).seg(36.0, 0.0).hold(5.0);
+        } else if (name == "vmax_c") {
+            t.hold(3.0).seg(16.0, 22.0).seg(12.0, 22.0).seg(40.0, 0.0).hold(5.0);
+        } else if (name == "transition_soft") {     // the same with a 24 s deceleration (peak 1.25 m/s^2)
+            t.hold(5.0).seg(12.0, 16.0, 0, 0, "accel").seg(15.0, 16.0, 0, 0, "cruise")
+             .seg(24.0, 0.0, 0, 0, "decel").hold(8.0);
         } else if (name == "transition") {          // hover -> 16 m/s -> hover, straight
             t.hold(5.0).seg(12.0, 16.0, 0, 0, "accel").seg(15.0, 16.0, 0, 0, "cruise")
              .seg(14.0, 0.0, 0, 0, "decel").hold(8.0);

@@ -99,6 +99,18 @@ public:
         cfg.air.a_freeze = declare_parameter<double>("air_a_freeze", 0.0);
         // Re-open the wind estimate after this long of continuous gate rejection (0: never).
         cfg.air.reject_recovery_s = declare_parameter<double>("air_reject_recovery", 0.3);
+        // Trend constraint on the wind estimate [m/s per axis] (0: off). Measured (11 Oct,
+        // offline trap set): it holds a wrong hover estimate through the acceleration.
+        cfg.air.gust_dev_max = declare_parameter<double>("air_gust_dev_max", cfg.air.gust_dev_max);
+        // Calibrated headroom (headroom.h); mode 0 keeps the per-axis reserve.
+        cfg.headroom.mode = declare_parameter<int>("headroom_mode", cfg.headroom.mode);
+        cfg.headroom.eps = declare_parameter<double>("headroom_eps", cfg.headroom.eps);
+        cfg.headroom.kappa_min = declare_parameter<double>("headroom_kappa_min", cfg.headroom.kappa_min);
+        cfg.headroom.kappa_max = declare_parameter<double>("headroom_kappa_max", cfg.headroom.kappa_max);
+        cfg.headroom.gamma = declare_parameter<double>("headroom_gamma", cfg.headroom.gamma);
+        cfg.headroom.tau_cov = declare_parameter<double>("headroom_tau", cfg.headroom.tau_cov);
+        cfg.headroom.centered = declare_parameter<bool>("headroom_centered", cfg.headroom.centered);
+        if (cfg.headroom.mode > 0 && cfg.headroom.mode != 3) { cfg.config.reserve_enable = false; }
         cfg.direct_force = declare_parameter<bool>("direct_force", true);
         cfg.alloc.coupled_ailerons = declare_parameter<bool>("coupled_ailerons", true);
         heading_weight_ = declare_parameter<double>("heading_weight", -1.0);
@@ -387,12 +399,13 @@ private:
     //  47 airspeed | 48 alpha | 49 beta | 50 Rx | 51 Rz | 52 sat | 53 grounded | 54-56 R_d euler
     //  57-59 a_r | 60-62 Fp (config) | 63 heading offset
     //  64 odometry timestamp_sample [s, PX4 clock] (for time-aligned groundtruth)
+    //  65-67 headroom margins (up, back, max) [N] | 68-70 their scales kappa | 71 violation bits | 72 plan inside
     void publishDiagnostics(const unified::Act &cmd) {
         const auto &d = controller_.diagnostics();
         const auto &cd = controller_.configDiagnostics();
         std_msgs::msg::Float64MultiArray m;
         auto &a = m.data;
-        a.reserve(65);
+        a.reserve(73);
         a.push_back(now().seconds());
         for (int i = 0; i < 3; ++i) { a.push_back(p_(i)); }
         for (int i = 0; i < 3; ++i) { a.push_back(v_(i)); }
@@ -421,6 +434,10 @@ private:
         for (int i = 0; i < 3; ++i) { a.push_back(cd.F_p(i)); }
         a.push_back(d.heading_offset);
         a.push_back(1e-6 * static_cast<double>(odo_sample_us_));
+        for (int i = 0; i < 3; ++i) { a.push_back(d.hr_margin(i)); }
+        for (int i = 0; i < 3; ++i) { a.push_back(d.hr_kappa(i)); }
+        a.push_back(d.hr_viol);
+        a.push_back(d.hr_plan_ok ? 1.0 : 0.0);
         diag_pub_->publish(m);
     }
 
@@ -428,7 +445,7 @@ private:
     void publishBaselineDiagnostics(const unified::Act &cmd) {
         std_msgs::msg::Float64MultiArray m;
         auto &a = m.data;
-        a.reserve(65);
+        a.reserve(73);
         a.push_back(now().seconds());
         for (int i = 0; i < 3; ++i) { a.push_back(p_(i)); }
         for (int i = 0; i < 3; ++i) { a.push_back(v_(i)); }
@@ -450,6 +467,7 @@ private:
         for (int i = 0; i < 3; ++i) { a.push_back(a_r_(i)); }
         for (int i = 0; i < 4; ++i) { a.push_back(0.0); }
         a.push_back(1e-6 * static_cast<double>(odo_sample_us_));
+        for (int i = 0; i < 8; ++i) { a.push_back(0.0); }
         diag_pub_->publish(m);
     }
 

@@ -1,0 +1,203 @@
+#ifndef PX4_OFFBOARD_UNIFIED_HEADROOM_H
+#define PX4_OFFBOARD_UNIFIED_HEADROOM_H
+
+// CALIBRATED HEADROOM for the fast force channel.
+//
+// The configuration layer (slow: attitude, ~0.3 s) plans a propulsive force
+// F_plan (body x-z: the tiltrotor's tilt and thrust cannot make side force).
+// The fast channel (tilt servos ~30 ms, rotors ~36 ms) is then asked, every
+// cycle, for F_dem = F_plan + delta: gusts, model error, attitude lag. It can
+// deliver F_dem only inside its attainable set
+//
+//     C = { F : n_up . F >= 0,  n_back . F >= 0,  |F| <= T_max }
+//
+// (lift upward, forward of the nacelles' backward stop, under the thrust
+// bound). The configuration keeps F_plan inside C TIGHTENED by a margin m_i
+// on each constraint, and this class sizes the margins so that
+//
+//     P( F_dem violates constraint i | F_plan inside C ) ~= eps_i.
+//
+// Shape: the second moment of delta, measured online (no aerodynamic
+// admittance model in the way), projected on each constraint's unit normal:
+//
+//     m_i = kappa_i * sqrt( n_i' M n_i ),    M = E[delta delta'] (EWMA).
+//
+// Scale: with kappa_i = z_{1-eps} this is the Gaussian chance constraint
+// (mode 1). It is not calibrated on the vehicle -- delta is heavy-tailed and
+// correlated (measured 3-8 % against a designed 0.6 %) -- so in mode 2 kappa_i
+// is CALIBRATED online by adaptive conformal inference (Gibbs & Candes 2021):
+//
+//     kappa_i <- clip( kappa_i + gamma * (err_i - eps_i), kappa_min, kappa_max )
+//
+// on the violation indicator err_i, counted only while the plan is inside C
+// (a plan already outside C is not a headroom failure, and no margin fixes
+// it). Summing the update gives, for any sequence of disturbances,
+//
+//     | (1/T) sum_t err_i(t) - eps_i |  <=  (kappa_max - kappa_min + gamma) / (gamma * T)
+//
+// as long as the clip is not binding (the tightened set stays feasible): the
+// long-run violation rate converges to eps_i whatever the distribution.
+//
+// ROS-free, header-only.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+
+#include <eigen3/Eigen/Eigen>
+
+namespace unified {
+
+struct HeadroomConfig {
+    int mode = 0;               // 0: legacy per-axis reserve (config_solver.h); 1: Gaussian on the measured deviation;
+                                // 2: measured deviation, ACI-calibrated; 3: MODEL-shaped (predicted gust-force
+                                // covariance, setShape), ACI-calibrated
+    double eps = 0.01;          // target violation probability per constraint per control cycle
+    double kappa_min = 0.0;
+    double kappa_max = 6.0;
+    double gamma = 0.05;        // ACI step [kappa per cycle]
+    double tau_cov = 4.0;       // second-moment averaging [s]
+    double margin_max = 10.0;   // [N]
+    double min_var = 0.01;      // floor on the projected variance [N^2]
+    // Centred: m_i = kappa_i sigma_i - n_i . mu with the deviation's mean mu and
+    // centred covariance (exact for the linear constraints: the distance after the
+    // deviation is d + n . delta). Uncentred: m_i = kappa_i sqrt(n' E[dd'] n), which
+    // turns a persistent bias into a SYMMETRIC margin (it protects both sides of a
+    // constraint even when the bias points inward).
+    bool centered = false;   // measured (11 Oct): centred lost 23/53 nominal cells -- the mean is the plan's own, a loop
+};
+
+class Headroom {
+public:
+    static constexpr int kUp = 0, kBack = 1, kMax = 2;
+
+    void configure(const HeadroomConfig &c) {
+        cfg_ = c;
+        reset();
+    }
+    void reset() {
+        M_.setZero(); C_.setZero(); mu_.setZero();
+        init_ = false;
+        const double z = gaussQuantile(1.0 - cfg_.eps);
+        kappa_.fill(std::clamp(z, cfg_.kappa_min, cfg_.kappa_max));
+        n_plan_ok_ = 0;
+        viol_count_.fill(0);
+        viol_.fill(false);
+        plan_ok_ = false;
+    }
+    const HeadroomConfig &config() const { return cfg_; }
+
+    // INWARD unit normals (body x-z coordinates) at backward-stop angle b [rad]
+    // (b < 0: the stop lies behind vertical). F_xz = (Fx, Fz). For the thrust bound
+    // the inward normal points at the origin.
+    static Eigen::Vector2d normal(int i, const Eigen::Vector2d &F, double b) {
+        if (i == kUp) { return Eigen::Vector2d(0.0, 1.0); }
+        if (i == kBack) { return Eigen::Vector2d(std::cos(b), -std::sin(b)); }
+        const double n = F.norm();
+        return (n > 1e-6) ? Eigen::Vector2d(-F / n) : Eigen::Vector2d(0.0, -1.0);
+    }
+    // Signed distance to constraint i (>= 0 inside).
+    static double distance(int i, const Eigen::Vector2d &F, double b, double t_max) {
+        if (i == kUp) { return F.y(); }
+        if (i == kBack) { return std::cos(b) * F.x() - std::sin(b) * F.y(); }
+        return t_max - F.norm();
+    }
+
+    // One cycle: the planned and the demanded propulsive force (body x-z),
+    // the stop angle and thrust bound in force this cycle. Updates the second
+    // moment and (mode 2) the calibration.
+    void update(const Eigen::Vector2d &F_plan, const Eigen::Vector2d &F_dem, double b, double t_max, double dt) {
+        const Eigen::Vector2d d = F_dem - F_plan;
+        if (!d.allFinite()) { return; }
+        const double a = 1.0 - std::exp(-dt / std::max(cfg_.tau_cov, dt));
+        if (!init_) { M_ = d * d.transpose(); mu_ = d; C_.setZero(); init_ = true; }
+        else {
+            M_ += a * (d * d.transpose() - M_);
+            mu_ += a * (d - mu_);
+            C_ += a * ((d - mu_) * (d - mu_).transpose() - C_);
+        }
+        plan_ok_ = true;
+        for (int i = 0; i < 3; ++i) { if (distance(i, F_plan, b, t_max) < 0.0) { plan_ok_ = false; } }
+        viol_.fill(false);
+        if (!plan_ok_) { return; }
+        ++n_plan_ok_;
+        for (int i = 0; i < 3; ++i) {
+            viol_[i] = distance(i, F_dem, b, t_max) < 0.0;
+            if (viol_[i]) { ++viol_count_[i]; }
+            if (cfg_.mode >= 2) {
+                kappa_[i] = std::clamp(kappa_[i] + cfg_.gamma * ((viol_[i] ? 1.0 : 0.0) - cfg_.eps),
+                                       cfg_.kappa_min, cfg_.kappa_max);
+            }
+        }
+    }
+
+    // Margin on constraint i, evaluated along its normal at force F (the
+    // radial constraint's normal depends on where F is).
+    double margin(int i, const Eigen::Vector2d &F, double b) const {
+        if (cfg_.mode == 0) { return 0.0; }
+        const Eigen::Vector2d n = normal(i, F, b);
+        if (cfg_.mode == 3) {
+            const double var = std::max(n.dot(shape_ * n), cfg_.min_var);
+            return std::clamp(kappa_[i] * std::sqrt(var), 0.0, cfg_.margin_max);
+        }
+        if (cfg_.centered) {
+            const double var = std::max(n.dot(C_ * n), cfg_.min_var);
+            return std::clamp(kappa_[i] * std::sqrt(var) - n.dot(mu_), 0.0, cfg_.margin_max);
+        }
+        const double var = std::max(n.dot(M_ * n), cfg_.min_var);
+        return std::clamp(kappa_[i] * std::sqrt(var), 0.0, cfg_.margin_max);
+    }
+
+    // Mode 3: the predicted covariance of the gust force on the propulsion (body x-z).
+    void setShape(const Eigen::Matrix2d &S) { if (S.allFinite()) { shape_ = S; } }
+    double kappa(int i) const { return kappa_[i]; }
+    const Eigen::Matrix2d &secondMoment() const { return M_; }
+    bool planOk() const { return plan_ok_; }
+    bool violated(int i) const { return viol_[i]; }
+    long planOkCount() const { return n_plan_ok_; }
+    long violationCount(int i) const { return viol_count_[i]; }
+
+    // Inverse standard normal CDF (Acklam's rational approximation, |err| < 1.2e-9).
+    static double gaussQuantile(double p) {
+        p = std::clamp(p, 1e-12, 1.0 - 1e-12);
+        static const double a[] = {-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
+                                   1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00};
+        static const double b[] = {-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
+                                   6.680131188771972e+01, -1.328068155288572e+01};
+        static const double c[] = {-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+                                   -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00};
+        static const double d[] = {7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00,
+                                   3.754408661907416e+00};
+        const double pl = 0.02425;
+        if (p < pl) {
+            const double q = std::sqrt(-2 * std::log(p));
+            return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+                   ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
+        }
+        if (p > 1 - pl) {
+            const double q = std::sqrt(-2 * std::log(1 - p));
+            return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+                   ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
+        }
+        const double q = p - 0.5, r = q * q;
+        return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q /
+               (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
+    }
+
+private:
+    HeadroomConfig cfg_;
+    Eigen::Matrix2d M_ = Eigen::Matrix2d::Zero();
+    Eigen::Matrix2d C_ = Eigen::Matrix2d::Zero();
+    Eigen::Vector2d mu_ = Eigen::Vector2d::Zero();
+    Eigen::Matrix2d shape_ = Eigen::Matrix2d::Zero();
+    bool init_ = false;
+    std::array<double, 3> kappa_{{2.33, 2.33, 2.33}};
+    std::array<bool, 3> viol_{{false, false, false}};
+    std::array<long, 3> viol_count_{{0, 0, 0}};
+    long n_plan_ok_ = 0;
+    bool plan_ok_ = false;
+};
+
+}  // namespace unified
+
+#endif  // PX4_OFFBOARD_UNIFIED_HEADROOM_H

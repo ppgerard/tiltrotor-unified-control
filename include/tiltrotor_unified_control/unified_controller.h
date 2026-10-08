@@ -37,6 +37,7 @@
 #include "px4_offboard_lowlevel/control/sta_reaching_law.h"
 #include "px4_offboard_lowlevel/unified/air_data.h"
 #include "px4_offboard_lowlevel/unified/config_solver.h"
+#include "px4_offboard_lowlevel/unified/headroom.h"
 #include "px4_offboard_lowlevel/unified/vehicle_model.h"
 #include "px4_offboard_lowlevel/unified/wrench_allocator.h"
 
@@ -103,6 +104,7 @@ struct UnifiedConfig {
     AllocatorWeights alloc;
     AirDataConfig air;
     ConfigSolverConfig config;
+    HeadroomConfig headroom;
     UnifiedGains gains;
     double dt = 0.01;
     // Age of the position/velocity measurement when it reaches the law [s].
@@ -132,6 +134,12 @@ struct UnifiedDiagnostics {
     Vec3 F_cfg = Vec3::Zero();
     Vec3 handback = Vec3::Zero();
     Mat3 gust_sigma = Mat3::Zero();
+    // Calibrated headroom (headroom.h): margins [N], scales, and this cycle's
+    // violation bits (up, back, max) with the plan inside the envelope.
+    Vec3 F_infeasible_W = Vec3::Zero();   // plan outside the tightened envelope, world [N] (governor input)
+    Vec3 hr_margin = Vec3::Zero(), hr_kappa = Vec3::Zero();
+    int hr_viol = 0;
+    bool hr_plan_ok = false;
 };
 
 class UnifiedController {
@@ -142,6 +150,7 @@ public:
         alloc_.setWeights(c.alloc);
         air_.configure(c.model, c.air);
         solver_.configure(c.model, c.config);
+        headroom_.configure(c.headroom);
         sta_.k1 = c.gains.k1; sta_.k2 = c.gains.k2; sta_.k4 = c.gains.k4; sta_.beta = c.gains.beta;
         reset();
     }
@@ -161,6 +170,7 @@ public:
         alloc_.reset(x0);
         air_.reset();
         solver_.reset(R_);
+        headroom_.reset();
         w_sta_.setZero();
         w_R_.setZero();
         f_meas_lp_.setZero(); f_mod_lp_.setZero();
@@ -426,6 +436,19 @@ public:
             solver_.setReferenceDecel(vrh > 0.5 ? -a_r_.head<2>().dot(v_r_.head<2>()) / vrh : 0.0);
         }
         solver_.setMomentBias(tau_d);
+        if (cfg_.headroom.mode == 3) {
+            const Mat3 &Cb = solver_.diagnostics().gust_force_cov;   // last cycle's, at the last solution
+            Eigen::Matrix2d S2;
+            S2 << Cb(0, 0), Cb(0, 2), Cb(2, 0), Cb(2, 2);
+            headroom_.setShape(S2);
+        }
+        if (cfg_.headroom.mode > 0) {
+            const Vec3 &Fpl = solver_.diagnostics().F_p;
+            const Eigen::Vector2d F2(Fpl.x(), Fpl.z());
+            const double bk = solver_.backAngle();
+            solver_.setMargins(true, headroom_.margin(Headroom::kUp, F2, bk), headroom_.margin(Headroom::kBack, F2, bk),
+                               headroom_.margin(Headroom::kMax, F2, bk));
+        }
         const Mat3 R_d = solver_.solve(F_cfg_lp_, v_air_lp_, sigma, x_act, psi_r_ + heading_offset_, hw,
                                        dt, &R_);
         diag_.mz_demand = mz_lp_;
@@ -434,6 +457,7 @@ public:
         diag_.F_cfg = F_cfg_lp_;
         diag_.handback = handback_;
         diag_.R_d = R_d;
+        diag_.F_infeasible_W = R_d * solver_.diagnostics().F_infeasible;
 
         // Reference rate: finite difference of R_d, low-passed.
         Vec3 omega_ref = Vec3::Zero();
@@ -494,6 +518,23 @@ public:
         {
             const Vec3 F_aero_b = Wm.F - propulsionWrench(m, rotorStates(m, x_act, v_air_b, omega_)).F;
             const Vec3 Fp_now = target.F - F_aero_b;
+            // Headroom statistics: the fast channel's demand against the plan.
+            if (!grounded_) {
+                const Vec3 &Fpl = solver_.diagnostics().F_p;
+                headroom_.update(Eigen::Vector2d(Fpl.x(), Fpl.z()), Eigen::Vector2d(Fp_now.x(), Fp_now.z()),
+                                 solver_.backAngle(), solver_.thrustMax(), dt);
+            }
+            {
+                const Vec3 &Fpl = solver_.diagnostics().F_p;
+                const Eigen::Vector2d F2(Fpl.x(), Fpl.z());
+                const double bk = solver_.backAngle();
+                for (int i = 0; i < 3; ++i) {
+                    diag_.hr_margin(i) = headroom_.margin(i, F2, bk);
+                    diag_.hr_kappa(i) = headroom_.kappa(i);
+                }
+                diag_.hr_plan_ok = headroom_.planOk();
+                diag_.hr_viol = (headroom_.violated(0) ? 1 : 0) | (headroom_.violated(1) ? 2 : 0) | (headroom_.violated(2) ? 4 : 0);
+            }
             const double gamma = std::clamp(std::atan2(Fp_now.x(), std::max(Fp_now.z(), 0.1)),
                                             m.tilt_min, m.tilt_max);
             Act pref = Act::Zero();
@@ -529,12 +570,14 @@ public:
     const ConfigDiagnostics &configDiagnostics() const { return solver_.diagnostics(); }
     const WrenchAllocator &allocator() const { return alloc_; }
     const Vec3 &staState() const { return w_sta_; }
+    const Headroom &headroom() const { return headroom_; }
 
 private:
     UnifiedConfig cfg_;
     WrenchAllocator alloc_;
     AirDataEstimator air_;
     ConfigSolver solver_;
+    Headroom headroom_;
     px4_offboard::StaGains sta_;
     Vec3 w_sta_ = Vec3::Zero();
     Vec3 w_R_ = Vec3::Zero();

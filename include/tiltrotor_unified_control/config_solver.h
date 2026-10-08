@@ -143,7 +143,12 @@ struct ConfigSolverConfig {
 
 struct ConfigDiagnostics {
     Vec3 F_p = Vec3::Zero();          // propulsive force at the solution, body [N]
+    // The part of F_p outside the (tightened) envelope of what tilt and thrust can
+    // make, body [N]: what the plan asks for and the airframe cannot deliver. The
+    // reference governor turns its along-track component into path-rate.
+    Vec3 F_infeasible = Vec3::Zero();
     Vec3 gust_force_std = Vec3::Zero();   // body [N]
+    Mat3 gust_force_cov = Mat3::Zero();   // body [N^2], at the current solution
     double reserve_x = 0.0, reserve_z = 0.0;
     double alpha = 0.0, alpha_limit = 0.0, beta = 0.0;
     double airspeed = 0.0;
@@ -212,6 +217,14 @@ public:
         yaw_margin_ = std::min(m, cfg_.yaw_tilt_margin_max);
     }
     double yawMargin() const { return yaw_margin_; }
+    // Calibrated headroom (headroom.h): per-constraint margins on the true
+    // constraint normals replace the per-axis reserves when `on`.
+    void setMargins(bool on, double m_up, double m_back, double m_max) {
+        use_margins_ = on; m_up_ = m_up; m_back_ = m_back; m_max_ = m_max;
+    }
+    // The backward-stop angle in force this cycle (stop + yaw differential) [rad].
+    double backAngle() const { return cfg_.tilt_back + yaw_margin_; }
+    double thrustMax() const { return cfg_.thrust_max; }
 
     // F_req_W: total force the position loop needs (world, including weight).
     // v_air_W: air velocity of the body (v - wind). Sigma_w: gust covariance
@@ -265,6 +278,7 @@ public:
         const Mat3 S = gustAdmittance(R0, v_air_W, u_aero);
         const Mat3 Cb = R0.transpose() * S * Sigma_w * S.transpose() * R0;
         diag_.gust_force_std = Cb.diagonal().cwiseMax(0.0).cwiseSqrt();
+        diag_.gust_force_cov = Cb;
         reserve_x_ = reserve_z_ = 0.0;
         if (cfg_.reserve_enable) {
             reserve_x_ = std::clamp(cfg_.reserve_k * diag_.gust_force_std.x(), cfg_.reserve_min, cfg_.reserve_max);
@@ -273,6 +287,7 @@ public:
             }
             reserve_z_ = std::clamp(cfg_.reserve_k * diag_.gust_force_std.z(), cfg_.reserve_min, cfg_.reserve_max);
         }
+        if (use_margins_) { reserve_x_ = m_back_; reserve_z_ = m_up_; }
         diag_.reserve_x = reserve_x_;
         diag_.reserve_z = reserve_z_;
         // Vertical gust intensity -> angle-of-attack margin.
@@ -333,6 +348,7 @@ public:
         }
         const Eigen::VectorXd rf = residual(z_, F_req_W, v_air_W, u_aero, true);
         diag_.cost = rf.squaredNorm();
+        diag_.F_infeasible = infeasiblePart(diag_.F_p);
         return rot(z_);
     }
 
@@ -353,6 +369,25 @@ public:
                          aeroForceWorld(model_, R, u, v_air_W - d)) / 0.2;
         }
         return S;
+    }
+
+    // F_p minus its projection on the tightened envelope (body x-z; the side
+    // force is the configuration's own residual and is not counted here).
+    Vec3 infeasiblePart(const Vec3 &Fp) const {
+        const double b = cfg_.tilt_back + yaw_margin_;
+        const double m_up = use_margins_ ? m_up_ : reserve_z_;
+        const double m_back = use_margins_ ? m_back_ : reserve_x_ * std::cos(b);
+        const double m_max = use_margins_ ? m_max_ : std::max(reserve_x_, reserve_z_);
+        const Eigen::Vector2d nb(std::cos(b), -std::sin(b));
+        Eigen::Vector2d f(Fp.x(), Fp.z());
+        for (int pass = 0; pass < 3; ++pass) {   // alternating projections on the three convex pieces
+            const double db = nb.dot(f) - m_back;
+            if (db < 0.0) { f -= db * nb; }
+            if (f.y() < m_up) { f.y() = m_up; }
+            const double r = std::max(cfg_.thrust_max - m_max, 0.0);
+            if (f.norm() > r) { f *= r / f.norm(); }
+        }
+        return Vec3(Fp.x() - f.x(), 0.0, Fp.z() - f.y());
     }
 
 private:
@@ -552,10 +587,18 @@ private:
         // propulsive force must stay R_z above zero upward, R_x forward of the
         // backward-tilt stop (plus the differential kept for yaw), and inside
         // the thrust bound.
-        const double back = std::tan(cfg_.tilt_back + yaw_margin_);
-        const double v_up = over(reserve_z_ - Fp.z());
-        const double v_back = over(back * std::max(Fp.z(), 0.0) + reserve_x_ - Fp.x());
-        const double v_max = over(Fp.norm() + std::max(reserve_x_, reserve_z_) - cfg_.thrust_max);
+        double v_up, v_back, v_max;
+        if (use_margins_) {
+            const double b = cfg_.tilt_back + yaw_margin_;
+            v_up = over(m_up_ - Fp.z());
+            v_back = over(m_back_ - (std::cos(b) * Fp.x() - std::sin(b) * Fp.z()));
+            v_max = over(Fp.norm() + m_max_ - cfg_.thrust_max);
+        } else {
+            const double back = std::tan(cfg_.tilt_back + yaw_margin_);
+            v_up = over(reserve_z_ - Fp.z());
+            v_back = over(back * std::max(Fp.z(), 0.0) + reserve_x_ - Fp.x());
+            v_max = over(Fp.norm() + std::max(reserve_x_, reserve_z_) - cfg_.thrust_max);
+        }
         // Wing angle of attack (only meaningful with airflow).
         // Stall protection is about a wing flying INTO the air: reversed or
         // edgewise flow (a tail wind in hover) cannot be fixed by pitching.
@@ -618,6 +661,8 @@ private:
     int wing_ = 0;
     bool initialised_ = false;
     double reserve_x_ = 0.0, reserve_z_ = 0.0, alpha_limit_ = 0.3;
+    bool use_margins_ = false;
+    double m_up_ = 0.0, m_back_ = 0.0, m_max_ = 0.0;
     double decel_ref_ = 0.0;
     double w_heading_ = 1.0, w_beta_ = 0.0, psi_ref_ = 0.0;
     double decouple_left_ = 0.0;   // remaining decoupled time after a deceleration [s]
