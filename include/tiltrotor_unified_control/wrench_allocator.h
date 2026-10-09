@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 
 #include <eigen3/Eigen/Eigen>
 
@@ -132,7 +133,12 @@ public:
     }
     void setWeights(const AllocatorWeights &w) { weights_ = w; }
     void setPreferred(const Act &pref) { pref_ = pref; }
-    void reset(const Act &x0) { x_ = x0; cmd_ = x0; x_des_ = x0; }
+    void reset(const Act &x0) { x_ = x0; cmd_ = x0; x_des_ = x0; x_seen_ = x0; cmd_hist_.clear(); }
+    // Transport delay between the command and the actuators [s] (DDS link + autopilot output path).
+    // The dynamics inversion plans on the undelayed state (where the actuators WILL be); the
+    // observers must compare the measured acceleration against where they ARE, which is the state
+    // propagated from the command `act_delay` ago. 0 = one state (bit-exact the undelayed model).
+    void setActuatorDelay(double d) { act_delay_ = std::max(d, 0.0); }
 
     // One allocation step toward the total body wrench `target` at body air
     // velocity v_air_b and rate omega_b. Returns the actuator COMMAND; the
@@ -271,10 +277,20 @@ public:
         if (res.segment<3>(3).cwiseAbs().maxCoeff() > 0.15) { saturated_ = true; sat_mask_ |= (1 << 11); }
         residual_ = res;
         x_ = dyn_.step(x_, cmd_, dt_);
+        if (act_delay_ > 0.0) {
+            cmd_hist_.push_back(cmd_);
+            const size_t nd = static_cast<size_t>(std::lround(act_delay_ / dt_)) + 1;
+            while (cmd_hist_.size() > nd) { cmd_hist_.pop_front(); }
+            x_seen_ = dyn_.step(x_seen_, cmd_hist_.front(), dt_);
+        } else {
+            x_seen_ = x_;
+        }
         return cmd_;
     }
 
     const Act &state() const { return x_; }
+    // The actuator state the plant has NOW (state() delayed by the transport delay).
+    const Act &stateSeen() const { return x_seen_; }
     const Act &command() const { return cmd_; }
     const Act &solution() const { return x_des_; }
     const Wrench &modelWrench() const { return model_wrench_; }
@@ -315,6 +331,9 @@ private:
     Act scale_ = Act::Ones();
     Act pref_ = Act::Zero();
     Act x_ = Act::Zero();
+    Act x_seen_ = Act::Zero();
+    std::deque<Act> cmd_hist_;
+    double act_delay_ = 0.0;
     Act cmd_ = Act::Zero();
     Act x_des_ = Act::Zero();
     Act x_prev_ = Act::Zero();

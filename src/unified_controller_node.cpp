@@ -107,6 +107,7 @@ public:
             cfg.dyn = unified::ActuatorDynamics::t2(cfg.model);
         }
         cfg.state_delay = declare_parameter<double>("state_delay", 0.01);
+        cfg.act_delay = 1e-3 * declare_parameter<double>("act_delay_ms", 0.0);   // command -> actuator transport delay
         // Predict over the MEASURED age of each odometry sample (now minus its
         // timestamp_sample; the uXRCE-DDS client time-syncs PX4 stamps to this
         // clock). Measured in SITL: 15-22 ms median, 5-38 ms p5-p95, against

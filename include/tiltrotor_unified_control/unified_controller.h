@@ -112,6 +112,7 @@ struct UnifiedConfig {
     // at 16 m/s a 10 ms old position is 16 cm behind, which the loop would
     // otherwise track faithfully as a steady along-track error.
     double state_delay = 0.0;
+    double act_delay = 0.0;     // command -> actuator transport delay [s], for the observers (0 = none)
     bool direct_force = true;   // false: force target = attitude's share only (ablation)
 };
 
@@ -147,6 +148,7 @@ public:
     void configure(const UnifiedConfig &c) {
         cfg_ = c;
         alloc_.configure(c.model, c.dyn, c.dt, c.gains.closure_tau);
+        alloc_.setActuatorDelay(c.act_delay);
         alloc_.setWeights(c.alloc);
         air_.configure(c.model, c.air);
         solver_.configure(c.model, c.config);
@@ -233,7 +235,7 @@ public:
         const double dt = cfg_.dt;
         const VehicleModel &m = cfg_.model;
         const UnifiedGains &g = cfg_.gains;
-        const Act &x_act = alloc_.state();
+        const Act &x_act = alloc_.stateSeen();   // == state() unless an actuator delay is set
 
         // ---- Latency compensation ----
         {

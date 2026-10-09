@@ -75,6 +75,7 @@ struct Options {
     int ebias = -1, ekt = -1; double p0kt = -1;
     int sdelay = 1; double cdelay = -1;   // odometry delay [steps]; controller's state_delay [s]
     double adelay = 0.0;   // transport delay node -> actuators [ms] (DDS + PX4 output path; Gazebo has some)
+    double cadelay = -1.0; // the CONTROLLER's modelled actuator delay [ms] (observer synchronisation)
     double tcov = -1, tmean = -1;
     double vbias = 0.0; int debias = 0;
     double twlow = -1;   // air-data low-airspeed pull time [s]
@@ -158,6 +159,7 @@ Options parse(int argc, char **argv) {
         else if (k == "ekt") { o.ekt = std::stoi(v); }
         else if (k == "sdelay") { o.sdelay = std::max(1, std::stoi(v)); }
         else if (k == "adelay") { o.adelay = std::stod(v); }
+        else if (k == "cadelay") { o.cadelay = std::stod(v); }
         else if (k == "cdelay") { o.cdelay = std::stod(v); }
         else if (k == "jit") { o.jit = std::stoi(v); }
         else if (k == "tcov") { o.tcov = std::stod(v); }
@@ -448,6 +450,7 @@ int main(int argc, char **argv) {
     if (o.aiters >= 0) { cfg.alloc.iterations = o.aiters; }
     if (o.citers >= 0) { cfg.config.iterations = o.citers; }
     if (o.closure >= 0) { cfg.gains.closure_tau = o.closure; }
+    if (o.cadelay >= 0) { cfg.act_delay = o.cadelay * 1e-3; }
     if (o.kr >= 0) { cfg.gains.K_R *= o.kr; }
     if (o.lam >= 0) { cfg.gains.lambda *= o.lam; }
     if (o.rel >= 0) { cfg.air.release_hold_s = o.rel; }
