@@ -36,6 +36,7 @@
 
 #include <eigen3/Eigen/Eigen>
 
+#include "px4_offboard_lowlevel/control/sta_reaching_law.h"
 #include "px4_offboard_lowlevel/unified/air_data.h"
 #include "px4_offboard_lowlevel/unified/box_ls.h"
 #include "px4_offboard_lowlevel/unified/vehicle_model.h"
@@ -63,6 +64,15 @@ struct IndiNcaGains {
     double k_beta = 0.15;                  // sideslip correction [s/m] (paper)
     double k_psi = 1.5;                    // heading -> yaw rate at low speed [1/s]
     double r_max = 45.0 * M_PI / 180.0;    // yaw-rate command limit [rad/s] (PX4's MPC_YAWRAUTO_MAX); <= 0 off
+    // OUR translational layer (L1) instead of the published speed-level error controller: the same
+    // super-twisting law on s = e_v + Lambda e_p, the same gains and bounds, a_des = a_r - Lambda e_v + u_STA.
+    // The published controller tracks commanded speeds/accelerations with low P gains and no position loop;
+    // with this the baseline and our controller share L0 and L1 and differ only in how the demand is realised
+    // (unified INDI allocation with virtual attitude vs configuration layer + headroom + allocation).
+    bool outer_sta = false;
+    Vec3 sta_lambda = Vec3(1.5, 1.5, 2.0), sta_k1 = Vec3(0.30, 0.30, 0.40), sta_k2 = Vec3(0.12, 0.12, 0.20);
+    Vec3 sta_beta = Vec3(1.05, 1.05, 0.0), sta_w_limit = Vec3(3.0, 3.0, 3.0), sta_accel_max = Vec3(6.0, 6.0, 6.0);
+    bool sta_heading_clamp = false;        // bound a_des - a_r in the heading frame with a_max (as the published loop)
     double act_delay = 0.0;                // transport delay node -> actuators in the actuator model [s]. INDI
                                            // needs the actuator state it differences against to be the one the
                                            // plant has; without RPM/servo feedback it must be modelled, delay included.
@@ -77,6 +87,7 @@ public:
     void configure(const VehicleModel &m, const ActuatorDynamics &dyn, const AirDataConfig &air,
                    const IndiNcaGains &g, double dt) {
         m_ = m; dyn_ = dyn; g_ = g; dt_ = dt;
+        sta_.k1 = g.sta_k1; sta_.k2 = g.sta_k2; sta_.k4 = Vec3::Zero(); sta_.beta = g.sta_beta;
         air_.configure(m, air);
         reset();
     }
@@ -91,6 +102,7 @@ public:
         x_ = x0;
         cmd_ = x_;
         cmd_hist_.clear();
+        w_sta_.setZero();
         air_.reset();
         init_ = false;
         att_cmd_.setZero();
@@ -133,10 +145,25 @@ public:
         const double psi = eul(2);
         const Mat3 Rc = Eigen::AngleAxisd(psi, Vec3::UnitZ()).toRotationMatrix();
         const double Kv = std::max(0.3, 1.0 - g_.kv_sched * Va);
-        const Vec3 v_cmd = vr_ + g_.kp_pos.cwiseProduct(pr_ - p);
-        Vec3 a_c = Rc.transpose() * (g_.kv_lin.cwiseProduct(v_cmd - v));
-        for (int i = 0; i < 3; ++i) { a_c(i) = std::clamp(a_c(i), -g_.a_max(i), g_.a_max(i)); }
-        const Vec3 a_des = ar_ + Rc * a_c;
+        Vec3 a_des;
+        if (g_.outer_sta) {   // our L1, identical law and gains
+            const Vec3 e_p = p - pr_, e_v = v - vr_;
+            const Vec3 s = e_v + g_.sta_lambda.cwiseProduct(e_p);
+            if (grounded_) { w_sta_.setZero(); }
+            const Vec3 u = px4_offboard::staReachingStep(s, w_sta_, sta_, g_.sta_w_limit, false, dt);
+            a_des = ar_ - g_.sta_lambda.cwiseProduct(e_v) + u;
+            if (g_.sta_heading_clamp) {
+                Vec3 a_c = Rc.transpose() * (a_des - ar_);
+                for (int i = 0; i < 3; ++i) { a_c(i) = std::clamp(a_c(i), -g_.a_max(i), g_.a_max(i)); }
+                a_des = ar_ + Rc * a_c;
+            }
+            for (int i = 0; i < 3; ++i) { a_des(i) = std::clamp(a_des(i), -g_.sta_accel_max(i), g_.sta_accel_max(i)); }
+        } else {
+            const Vec3 v_cmd = vr_ + g_.kp_pos.cwiseProduct(pr_ - p);
+            Vec3 a_c = Rc.transpose() * (g_.kv_lin.cwiseProduct(v_cmd - v));
+            for (int i = 0; i < 3; ++i) { a_c(i) = std::clamp(a_c(i), -g_.a_max(i), g_.a_max(i)); }
+            a_des = ar_ + Rc * a_c;
+        }
         // Attitude: the allocation's last virtual roll/pitch; yaw rate from heading
         // tracking at low speed, the coordinated turn at speed.
         const double kc = std::clamp((Va - g_.coord_lo) / std::max(g_.coord_hi - g_.coord_lo, 0.1), 0.0, 1.0);
@@ -290,6 +317,8 @@ private:
     double dt_ = 0.01, state_delay_ = 0.0;
     Act x_ = Act::Zero(), cmd_ = Act::Zero();
     std::deque<Act> cmd_hist_;
+    px4_offboard::StaGains sta_;
+    Vec3 w_sta_ = Vec3::Zero();
     VecZ sol_ = VecZ::Zero(), fz1_ = VecZ::Zero(), fz2_ = VecZ::Zero(), dfz_ = VecZ::Zero();
     Eigen::Matrix<double, 6, 1> fy1_ = Eigen::Matrix<double, 6, 1>::Zero(), fy2_ = Eigen::Matrix<double, 6, 1>::Zero(),
                                 dfy_ = Eigen::Matrix<double, 6, 1>::Zero();

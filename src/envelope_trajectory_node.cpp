@@ -54,7 +54,8 @@ public:
                 have_odom_ = true;
             });
         status_sub_ = create_subscription<px4_msgs::msg::VehicleStatus>(
-            "/fmu/out/vehicle_status_v1", qos, [this](px4_msgs::msg::VehicleStatus::SharedPtr m) {
+            declare_parameter<std::string>("status_topic", "/fmu/out/vehicle_status_v1"), qos,
+            [this](px4_msgs::msg::VehicleStatus::SharedPtr m) {
                 active_ = m->nav_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD &&
                           m->arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
             });

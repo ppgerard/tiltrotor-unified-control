@@ -91,7 +91,7 @@ struct Options {
     double k1r = -1, k2r = -1, klin = -1, closure = -1, kr = -1, kw = -1, cin = -1;
     double lam = -1, k1s = -1, k2s = -1, rkx = -1, takeoff = 0.0, rel = -1;
     // law=1: the state-of-the-art baseline (indi_nca_controller.h) and its gain scales
-    int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1, brmax = -1, bdelay = -1;
+    int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1, brmax = -1, bdelay = -1, bkvs = -1, bslam = -1, bsk1 = -1, bsk2 = -1, bslamz = -1; int bsta = 0, bhclamp = 0;
     int gov = 0; double gdb = -1, gspan = -1, gvmax = -1, gkmin = -1, gkmax = -1, gfeas = -1, gleak = -1, gcmax = -1;
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
     int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1;   // calibrated headroom (headroom.h)
@@ -233,6 +233,13 @@ Options parse(int argc, char **argv) {
         else if (k == "bit") { o.bit = std::stod(v); }
         else if (k == "brmax") { o.brmax = std::stod(v); }
         else if (k == "bdelay") { o.bdelay = std::stod(v); }
+        else if (k == "bsta") { o.bsta = std::stoi(v); }
+        else if (k == "bkvs") { o.bkvs = std::stod(v); }
+        else if (k == "bslam") { o.bslam = std::stod(v); }
+        else if (k == "bslamz") { o.bslamz = std::stod(v); }
+        else if (k == "bsk1") { o.bsk1 = std::stod(v); }
+        else if (k == "bsk2") { o.bsk2 = std::stod(v); }
+        else if (k == "bhclamp") { o.bhclamp = std::stoi(v); }
         else if (k == "btilt") { o.btilt = std::stod(v); }
         else if (k == "btpref") { o.btpref = std::stod(v); }
         else if (k == "batw") { o.batw = std::stod(v); }
@@ -485,6 +492,17 @@ int main(int argc, char **argv) {
         if (o.batw >= 0) { bg.w_att = o.batw; }
         if (o.brmax >= 0) { bg.r_max = o.brmax * M_PI / 180.0; }
         if (o.bdelay >= 0) { bg.act_delay = o.bdelay * 1e-3; }
+        if (o.bkvs >= 0) { bg.kv_sched = o.bkvs; }
+        if (o.bsta) {
+            bg.outer_sta = true;
+            bg.sta_lambda = cfg.gains.lambda; bg.sta_k1 = cfg.gains.k1; bg.sta_k2 = cfg.gains.k2;
+            bg.sta_beta = cfg.gains.beta; bg.sta_w_limit = cfg.gains.sta_w_limit; bg.sta_accel_max = cfg.gains.accel_max;
+            if (o.bslam > 0) { bg.sta_lambda.head<2>() *= o.bslam; }
+            if (o.bslamz > 0) { bg.sta_lambda(2) *= o.bslamz; }
+            if (o.bsk1 > 0) { bg.sta_k1.head<2>() *= o.bsk1; }
+            if (o.bsk2 > 0) { bg.sta_k2.head<2>() *= o.bsk2; }
+            bg.sta_heading_clamp = o.bhclamp != 0;
+        }
         B.configure(cfg.model, cfg.dyn, cfg.air, bg, cfg.dt);
         B.setStateDelay(cfg.state_delay);
     }

@@ -1,0 +1,61 @@
+# The unified (whole-envelope) controller on the REAL T2 (t2_unified_hw.launch.py).
+#
+# Every value marked [BENCH] must be measured on the aircraft before the first flight
+# (tools/paper_unified/FLIGHT_TEST_PLAN.md, section 1). The law itself is the one validated in
+# Gazebo (`final` in tools/unified_mc_run.sh): tuned gains + calibrated headroom + no trend guard.
+unified_controller:
+  ros__parameters:
+    # ---- the control law (as validated in SITL, unified_mc6/mc7) ----
+    att_kr_scale: 1.5
+    att_kw_scale: 1.25
+    config_iterations: 5
+    config_input_hz: 3.0
+    air_gust_dev_max: 0.0          # trend constraint off (harmful, Sec. VII of the paper)
+    headroom_mode: 2               # calibrated headroom (one-sided quantile tracking)
+    headroom_eps: 0.01
+    headroom_kappa_min: 2.33
+
+    # ---- the vehicle, where it differs from the SITL model ----
+    model_mass: 2.387              # [BENCH] flight configuration with battery, weighed (1 Sep: 2.387 kg)
+    model_tilt_min_deg: -5.0       # [BENCH] the smaller of the two measured backward tilt stops
+    # +1 = CCW seen from above. Model: front right CCW, front left CW, tail CCW. PX4's dump of the
+    # real T2 has the TAIL CW. [BENCH] spin each motor and confirm -- a wrong sign inverts the yaw
+    # allocation (log_20).
+    rotor_spin: [1.0, -1.0, -1.0]
+    # Command -> actuator transport delay [ms], for the observers (Sec. VIII). [BENCH] measure the
+    # DDS link (/fmu/in vs /fmu/out actuator_motors) + one PWM frame. Over-modelling by 10 ms costs
+    # ~1 cm offline; under-modelling by 10 ms departed 2 of 12 plants. Keep >= the measured value.
+    act_delay_ms: 10.0
+
+    # ---- actuator outputs (offboard direct actuators) ----
+    # Servo functions on the real T2 (CA_SV_CS_COUNT 3, then the tilts): Servo1 aileron (one channel),
+    # Servo2 elevator, Servo3 rudder, Servo4 tilt of rotor 0 (front right), Servo5 tilt of rotor 1.
+    servo_ail_l: 0
+    servo_ail_r: -1                # single-channel aileron: the right aileron follows mechanically
+    servo_elev: 1
+    servo_rud: 2
+    servo_tilt0: 3
+    servo_tilt1: 4
+    # [BENCH] deflection at command +-1 and the sign that makes the model's convention PX4's.
+    surface_travel_ail_deg: 45.0
+    surface_travel_elev_deg: 45.0
+    surface_travel_rud_deg: 45.0
+    servo_sign_ail: 1.0
+    servo_sign_elev: 1.0
+    servo_sign_rud: 1.0
+    # [BENCH] nacelle angle at command -1 and +1 (inclinometer), per servo. In offboard direct-actuator
+    # mode CA_SV_TL*_MINA is bypassed: only the physical angle at PWM min/max matters.
+    servo_sign_tilt0: 1.0
+    servo_sign_tilt1: 1.0
+    tilt0_min_deg: -5.0
+    tilt0_max_deg: 90.0
+    tilt1_min_deg: -5.0
+    tilt1_max_deg: 90.0
+    # Rotor speed <-> normalised motor command, linear between ec_min and ec_max [rad/s]. Consistent
+    # with the measured 60 % hover throttle (10 + 0.61 * 1129 = 699 rad/s, the model's hover speed).
+    # [BENCH] confirm from a hover log (actuator_motors at hover).
+    ec_min: 10.0
+    ec_max: 1139.0
+
+    # ---- topics (check the names the flashed firmware publishes: ros2 topic list) ----
+    status_topic: /fmu/out/vehicle_status_v1
