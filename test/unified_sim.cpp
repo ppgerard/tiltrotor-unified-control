@@ -74,6 +74,7 @@ struct Options {
     double qw = -1, qwz = -1, p0w = -1;   // wind estimator process noise and initial std
     int ebias = -1, ekt = -1; double p0kt = -1;
     int sdelay = 1; double cdelay = -1;   // odometry delay [steps]; controller's state_delay [s]
+    double adelay = 0.0;   // transport delay node -> actuators [ms] (DDS + PX4 output path; Gazebo has some)
     double tcov = -1, tmean = -1;
     double vbias = 0.0; int debias = 0;
     double twlow = -1;   // air-data low-airspeed pull time [s]
@@ -89,11 +90,12 @@ struct Options {
     double k1r = -1, k2r = -1, klin = -1, closure = -1, kr = -1, kw = -1, cin = -1;
     double lam = -1, k1s = -1, k2s = -1, rkx = -1, takeoff = 0.0, rel = -1;
     // law=1: the state-of-the-art baseline (indi_nca_controller.h) and its gain scales
-    int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1;
+    int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1, brmax = -1, bdelay = -1;
     int gov = 0; double gdb = -1, gspan = -1, gvmax = -1, gkmin = -1, gkmax = -1, gfeas = -1, gleak = -1, gcmax = -1;
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
     int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1;   // calibrated headroom (headroom.h)
     std::string csv;
+    std::string imudump;   // the 100 Hz measurement stream as the controller sees it (noise fitting)
 };
 
 Options parse(int argc, char **argv) {
@@ -117,6 +119,7 @@ Options parse(int argc, char **argv) {
         else if (k == "sigma_known") { o.sigma_known = std::stoi(v) != 0; }
         else if (k == "heading_w") { o.heading_w = std::stod(v); }
         else if (k == "csv") { o.csv = v; }
+        else if (k == "imudump") { o.imudump = v; }
         else if (k == "cdax") { o.cdax = std::stod(v); }
         else if (k == "ail_coupled") { o.ail_coupled = std::stoi(v); }
         else if (k == "wmz") { o.wmz = std::stod(v); }
@@ -154,6 +157,7 @@ Options parse(int argc, char **argv) {
         else if (k == "ebias") { o.ebias = std::stoi(v); }
         else if (k == "ekt") { o.ekt = std::stoi(v); }
         else if (k == "sdelay") { o.sdelay = std::max(1, std::stoi(v)); }
+        else if (k == "adelay") { o.adelay = std::stod(v); }
         else if (k == "cdelay") { o.cdelay = std::stod(v); }
         else if (k == "jit") { o.jit = std::stoi(v); }
         else if (k == "tcov") { o.tcov = std::stod(v); }
@@ -225,6 +229,8 @@ Options parse(int argc, char **argv) {
         else if (k == "bamax") { o.bamax = std::stod(v); }
         else if (k == "bkpsi") { o.bkpsi = std::stod(v); }
         else if (k == "bit") { o.bit = std::stod(v); }
+        else if (k == "brmax") { o.brmax = std::stod(v); }
+        else if (k == "bdelay") { o.bdelay = std::stod(v); }
         else if (k == "btilt") { o.btilt = std::stod(v); }
         else if (k == "btpref") { o.btpref = std::stod(v); }
         else if (k == "batw") { o.batw = std::stod(v); }
@@ -474,6 +480,8 @@ int main(int argc, char **argv) {
         if (o.btilt >= 0) { bg.w_tilt = o.btilt; }
         if (o.btpref >= 0) { bg.tilt_pref = o.btpref * M_PI / 180.0; }
         if (o.batw >= 0) { bg.w_att = o.batw; }
+        if (o.brmax >= 0) { bg.r_max = o.brmax * M_PI / 180.0; }
+        if (o.bdelay >= 0) { bg.act_delay = o.bdelay * 1e-3; }
         B.configure(cfg.model, cfg.dyn, cfg.air, bg, cfg.dt);
         B.setStateDelay(cfg.state_delay);
     }
@@ -531,6 +539,8 @@ int main(int argc, char **argv) {
     const double a30 = 1.0 - std::exp(-dt_sim * 2 * M_PI * 30.0);
 
     FILE *csv = o.csv.empty() ? nullptr : std::fopen(o.csv.c_str(), "w");
+    FILE *imu = o.imudump.empty() ? nullptr : std::fopen(o.imudump.c_str(), "w");
+    if (imu) { std::fprintf(imu, "t,gx,gy,gz,dx,dy,dz,ax,ay,az,vx,vy,vz,px,py,pz\n"); }
     if (csv) {
         std::fprintf(csv, "t,seg,x,y,z,xr,yr,zr,vx,vy,vz,vxr,vyr,vzr,roll,pitch,yaw,roll_d,pitch_d,yaw_d,"
                           "w0,w1,w2,chi0,chi1,ail_l,ail_r,elev,rud,airspeed,alpha,beta,"
@@ -541,13 +551,16 @@ int main(int argc, char **argv) {
     std::vector<double> ctl_us;
     std::map<int, int> sat_bits;
     Act cmd = P.x;
+    std::deque<Act> cmd_hist;   // actuator transport delay (adelay)
     Act x_last = P.x;
     bool failed = false;
     double fail_t = -1;
     int k_ctl = 0;
     for (double t = 0.0; t < T_end; t += dt_sim) {
         if (o.gov && G.tau() >= T - 1e-9) { t_done = t; break; }
-        P.step(cmd, dt_sim);
+        cmd_hist.push_back(cmd);
+        while (cmd_hist.size() > static_cast<size_t>(std::lround(o.adelay * 1e-3 / dt_sim)) + 1) { cmd_hist.pop_front(); }
+        P.step(cmd_hist.front(), dt_sim);
         // PX4-style angular acceleration: differentiate the gyro, 2x 30 Hz low-pass.
         const Vec3 gyro = P.omega + n3(0.003 * o.noise * o.nz_gyro);
         wdot_f += a30 * ((gyro - gyro_prev) / dt_sim - wdot_f);
@@ -587,6 +600,11 @@ int main(int argc, char **argv) {
         if (!o.jit && delay.size() < static_cast<size_t>(o.sdelay) + 1) { continue; }
         const Meas d = delay.front();
         delay.pop_front();
+        if (imu) {
+            std::fprintf(imu, "%.4f,%.6f,%.6f,%.6f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n", t,
+                         d.omega.x(), d.omega.y(), d.omega.z(), d.omega_dot.x(), d.omega_dot.y(), d.omega_dot.z(),
+                         d.a_spf.x(), d.a_spf.y(), d.a_spf.z(), d.v.x(), d.v.y(), d.v.z(), d.p.x(), d.p.y(), d.p.z());
+        }
 
         G.setInfeasibleAccel((o.law == 1 ? Vec3::Zero() : Vec3(C.diagnostics().F_infeasible_W)) / cfg.model.mass);
         const RefPoint r = G.step(traj, t, dt_ctl, d.p, windEst());
@@ -702,6 +720,7 @@ int main(int argc, char **argv) {
         if (!P.p.allFinite() || e.norm() > 25.0) { failed = true; fail_t = t; break; }
     }
     if (csv) { std::fclose(csv); }
+    if (imu) { std::fclose(imu); }
 
     // Report.
     double e2 = 0; int n = 0; double emax = 0;

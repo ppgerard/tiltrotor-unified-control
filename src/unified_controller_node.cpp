@@ -22,6 +22,7 @@
 #include <cmath>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -71,9 +72,40 @@ public:
         idx_rud_ = declare_parameter<int>("servo_rud", 3);
         idx_tilt0_ = declare_parameter<int>("servo_tilt0", 4);
         idx_tilt1_ = declare_parameter<int>("servo_tilt1", 5);
+        // Per-output mapping (hardware): travel of each surface at +-1 [deg], the sign that
+        // turns the model's convention into PX4's, and each tilt servo's angle at -1 / +1.
+        // A single-channel aileron: servo_ail_r -1 and servo_ail_l the channel.
+        travel_ail_ = declare_parameter<double>("surface_travel_ail_deg", surface_travel_deg_);
+        travel_elev_ = declare_parameter<double>("surface_travel_elev_deg", surface_travel_deg_);
+        travel_rud_ = declare_parameter<double>("surface_travel_rud_deg", surface_travel_deg_);
+        sign_ail_ = declare_parameter<double>("servo_sign_ail", 1.0);
+        sign_elev_ = declare_parameter<double>("servo_sign_elev", 1.0);
+        sign_rud_ = declare_parameter<double>("servo_sign_rud", 1.0);
+        sign_tilt0_ = declare_parameter<double>("servo_sign_tilt0", 1.0);
+        sign_tilt1_ = declare_parameter<double>("servo_sign_tilt1", 1.0);
+        tilt0_min_ = declare_parameter<double>("tilt0_min_deg", tilt_min_deg_);
+        tilt0_max_ = declare_parameter<double>("tilt0_max_deg", tilt_max_deg_);
+        tilt1_min_ = declare_parameter<double>("tilt1_min_deg", tilt_min_deg_);
+        tilt1_max_ = declare_parameter<double>("tilt1_max_deg", tilt_max_deg_);
         // Law configuration (defaults are the offline-validated ones).
         unified::UnifiedConfig cfg;
         cfg.dt = 0.01;
+        // HARDWARE model overrides (defaults: the SITL plant v3 model, bit-exact). The real
+        // T2 (PX4 dump, 1 Sep): 2.387 kg measured; tilt stop -5 deg (SITL -7); its PX4
+        // CA_ROTOR2_KM is NEGATIVE (tail spins CW) where the model's tail spins CCW --
+        // confirm every spin on the bench before flying this law (a wrong sign flips the
+        // yaw allocation; it is what spun the aircraft on log_20).
+        cfg.model.mass = declare_parameter<double>("model_mass", cfg.model.mass);
+        {
+            const double tmin = declare_parameter<double>("model_tilt_min_deg", cfg.model.tilt_min * 180.0 / M_PI);
+            cfg.model.tilt_min = tmin * M_PI / 180.0;
+            cfg.config.tilt_back = cfg.model.tilt_min;
+            std::vector<double> spin0;
+            for (const auto &r : cfg.model.rotors) { spin0.push_back(r.spin); }
+            const std::vector<double> spin = declare_parameter<std::vector<double>>("rotor_spin", spin0);
+            for (size_t i = 0; i < 3 && i < spin.size(); ++i) { cfg.model.rotors[i].spin = (spin[i] >= 0.0) ? 1.0 : -1.0; }
+            cfg.dyn = unified::ActuatorDynamics::t2(cfg.model);
+        }
         cfg.state_delay = declare_parameter<double>("state_delay", 0.01);
         // Predict over the MEASURED age of each odometry sample (now minus its
         // timestamp_sample; the uXRCE-DDS client time-syncs PX4 stamps to this
@@ -125,6 +157,7 @@ public:
         // reference climbs above the body again. Grounded mode alone kept ~40% of the
         // weight on the rotors, and in a 9 m/s crosswind the unloaded gear skidded 1.5 m.
         touchdown_idle_ = declare_parameter<bool>("touchdown_idle", true);
+        takeoff_idle_ = declare_parameter<bool>("takeoff_idle", true);
         // Structural / gain variants (exploration; the defaults are the shipped law).
         cfg.gains.K_R *= declare_parameter<double>("att_kr_scale", 1.0);
         cfg.gains.K_W *= declare_parameter<double>("att_kw_scale", 1.0);
@@ -158,6 +191,8 @@ public:
             bg.k_psi = declare_parameter<double>("b_kpsi", bg.k_psi);
             bg.w_tilt = declare_parameter<double>("b_wtilt", bg.w_tilt);
             bg.w_att = declare_parameter<double>("b_watt", bg.w_att);
+            bg.r_max = declare_parameter<double>("b_rmax_deg", bg.r_max * 180.0 / M_PI) * M_PI / 180.0;
+            bg.act_delay = 1e-3 * declare_parameter<double>("b_act_delay_ms", 0.0);
             baseline_.configure(cfg.model, cfg.dyn, cfg.air, bg, cfg.dt);
         }
         if (law_ == 1) { RCLCPP_INFO(get_logger(), "Law: state-of-the-art baseline (unified INDI, attitude as virtual actuator)."); }
@@ -228,7 +263,10 @@ private:
             baseline_.reset(x0);
             z_engage_ = p_.z();
             airborne_ = false;
-            landed_ = false;
+            // Idle on the pad until the reference leaves it (same path as after a touchdown):
+            // at hover thrust with nothing climbing, the aircraft is weightless on the pad and
+            // a steady wind slides it metres before lift-off (measured 1.9-2.5 m in 4 s at 3 m/s).
+            landed_ = takeoff_idle_;
             RCLCPP_INFO(get_logger(), "Offboard + armed: unified controller engaged at z = %.2f m.", p_.z());
         }
         active_ = active;
@@ -310,6 +348,8 @@ private:
                 x0.head<3>().setConstant(ec_min_);
                 controller_.setState(p_, v_, R_, omega_);
                 controller_.reset(x0);
+                baseline_.setState(p_, v_, R_, omega_);
+                baseline_.reset(x0);
                 publishActuators(x0);
                 return;
             }
@@ -373,21 +413,21 @@ private:
 
         px4_msgs::msg::ActuatorServos sm;
         for (int i = 0; i < 8; ++i) { sm.control[i] = nan; }
-        auto surf = [&](double rad) {
-            const double n = rad * 180.0 / M_PI / surface_travel_deg_;
+        auto surf = [&](double rad, double travel, double sign) {
+            const double n = sign * rad * 180.0 / M_PI / travel;
             return static_cast<float>(std::isfinite(n) ? std::clamp(n, -1.0, 1.0) : 0.0);
         };
-        auto tilt = [&](double rad) {
-            const double deg = std::clamp(rad * 180.0 / M_PI, tilt_min_deg_, tilt_max_deg_);
-            const double n = 2.0 * (deg - tilt_min_deg_) / (tilt_max_deg_ - tilt_min_deg_) - 1.0;
+        auto tilt = [&](double rad, double lo, double hi, double sign) {
+            const double deg = std::clamp(rad * 180.0 / M_PI, lo, hi);
+            const double n = sign * (2.0 * (deg - lo) / (hi - lo) - 1.0);
             return static_cast<float>(std::isfinite(n) ? std::clamp(n, -1.0, 1.0) : 0.0);
         };
-        if (idx_ail_l_ >= 0) { sm.control[idx_ail_l_] = surf(u(unified::AIL_L)); }
-        if (idx_ail_r_ >= 0) { sm.control[idx_ail_r_] = surf(u(unified::AIL_R)); }
-        if (idx_elev_ >= 0) { sm.control[idx_elev_] = surf(u(unified::ELEV)); }
-        if (idx_rud_ >= 0) { sm.control[idx_rud_] = surf(u(unified::RUD)); }
-        sm.control[idx_tilt0_] = tilt(u(unified::CHI0));
-        sm.control[idx_tilt1_] = tilt(u(unified::CHI1));
+        if (idx_ail_l_ >= 0) { sm.control[idx_ail_l_] = surf(u(unified::AIL_L), travel_ail_, sign_ail_); }
+        if (idx_ail_r_ >= 0) { sm.control[idx_ail_r_] = surf(u(unified::AIL_R), travel_ail_, sign_ail_); }
+        if (idx_elev_ >= 0) { sm.control[idx_elev_] = surf(u(unified::ELEV), travel_elev_, sign_elev_); }
+        if (idx_rud_ >= 0) { sm.control[idx_rud_] = surf(u(unified::RUD), travel_rud_, sign_rud_); }
+        sm.control[idx_tilt0_] = tilt(u(unified::CHI0), tilt0_min_, tilt0_max_, sign_tilt0_);
+        sm.control[idx_tilt1_] = tilt(u(unified::CHI1), tilt1_min_, tilt1_max_, sign_tilt1_);
         sm.timestamp = mm.timestamp;
         sm.timestamp_sample = mm.timestamp;
         servos_pub_->publish(sm);
@@ -478,8 +518,11 @@ private:
     double ec_min_ = 10.0, ec_max_ = 1139.0, surface_travel_deg_ = 45.0, tilt_min_deg_ = -7.0, tilt_max_deg_ = 90.0;
     int idx_ail_l_ = 0, idx_ail_r_ = 1, idx_elev_ = 2, idx_rud_ = 3, idx_tilt0_ = 4, idx_tilt1_ = 5;
     double heading_weight_ = -1.0, airborne_height_ = 0.3;
+    double travel_ail_ = 45.0, travel_elev_ = 45.0, travel_rud_ = 45.0;
+    double sign_ail_ = 1.0, sign_elev_ = 1.0, sign_rud_ = 1.0, sign_tilt0_ = 1.0, sign_tilt1_ = 1.0;
+    double tilt0_min_ = -7.0, tilt0_max_ = 90.0, tilt1_min_ = -7.0, tilt1_max_ = 90.0;
     double touchdown_hold_ = 0.2, touchdown_timer_ = 0.0, a_z_lp_ = 0.0;
-    bool touchdown_idle_ = true, landed_ = false;
+    bool touchdown_idle_ = true, takeoff_idle_ = true, landed_ = false;
 
     Eigen::Vector3d p_ = Eigen::Vector3d::Zero(), v_ = Eigen::Vector3d::Zero(), omega_ = Eigen::Vector3d::Zero();
     Eigen::Matrix3d R_ = Eigen::Matrix3d::Identity();

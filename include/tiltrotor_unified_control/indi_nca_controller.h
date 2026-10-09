@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 
 #include <eigen3/Eigen/Eigen>
 
@@ -61,6 +62,10 @@ struct IndiNcaGains {
     double alpha_min = -5.0 * M_PI / 180.0, alpha_max = 15.0 * M_PI / 180.0, alpha_prot_speed = 6.0;
     double k_beta = 0.15;                  // sideslip correction [s/m] (paper)
     double k_psi = 1.5;                    // heading -> yaw rate at low speed [1/s]
+    double r_max = 45.0 * M_PI / 180.0;    // yaw-rate command limit [rad/s] (PX4's MPC_YAWRAUTO_MAX); <= 0 off
+    double act_delay = 0.0;                // transport delay node -> actuators in the actuator model [s]. INDI
+                                           // needs the actuator state it differences against to be the one the
+                                           // plant has; without RPM/servo feedback it must be modelled, delay included.
     double coord_lo = 4.0, coord_hi = 6.0; // coordinated-turn gain ramp [m/s] (paper)
 };
 
@@ -85,6 +90,7 @@ public:
     void reset(const Act &x0) {
         x_ = x0;
         cmd_ = x_;
+        cmd_hist_.clear();
         air_.reset();
         init_ = false;
         att_cmd_.setZero();
@@ -144,7 +150,8 @@ public:
         // and a positive body-y air velocity is air from the left, so both terms flip.
         double r_cmd_hi = (Va > 1.0 ? -m_.gravity * std::tan(eul(0)) / Va : 0.0) + g_.k_beta * v_air_b.y() +
                           0.5 * g_.k_psi * wrap(psir_ - psi) + psi_dot_d;
-        const double r_cmd = (1.0 - kc) * r_cmd_low + kc * r_cmd_hi;
+        double r_cmd = (1.0 - kc) * r_cmd_low + kc * r_cmd_hi;
+        if (g_.r_max > 0.0) { r_cmd = std::clamp(r_cmd, -g_.r_max, g_.r_max); }
         Vec3 om_cmd(Kv * g_.k_att(0) * (att_cmd_(0) - eul(0)), Kv * g_.k_att(1) * (att_cmd_(1) - eul(1)), r_cmd);
         // Euler-rate to body-rate (small-angle is enough for roll/pitch here)
         const Vec3 nu_ang(Kv * g_.k_rate(0) * (om_cmd(0) - om_(0)), Kv * g_.k_rate(1) * (om_cmd(1) - om_(1)),
@@ -233,7 +240,11 @@ public:
         sol_ = z;
         att_cmd_ = Vec3(z(kNumAct), z(kNumAct + 1), psi);
         cmd_ = z.head<kNumAct>();
-        x_ = dyn_.step(x_, cmd_, dt);   // modelled actuator state (no feedback on the vehicle)
+        // modelled actuator state (no feedback on the vehicle), from the command the actuators see now
+        cmd_hist_.push_back(cmd_);
+        const size_t nd = static_cast<size_t>(std::lround(std::max(g_.act_delay, 0.0) / dt)) + 1;
+        while (cmd_hist_.size() > nd) { cmd_hist_.pop_front(); }
+        x_ = dyn_.step(x_, cmd_hist_.front(), dt);
         return cmd_;
     }
 
@@ -278,6 +289,7 @@ private:
     IndiNcaGains g_;
     double dt_ = 0.01, state_delay_ = 0.0;
     Act x_ = Act::Zero(), cmd_ = Act::Zero();
+    std::deque<Act> cmd_hist_;
     VecZ sol_ = VecZ::Zero(), fz1_ = VecZ::Zero(), fz2_ = VecZ::Zero(), dfz_ = VecZ::Zero();
     Eigen::Matrix<double, 6, 1> fy1_ = Eigen::Matrix<double, 6, 1>::Zero(), fy2_ = Eigen::Matrix<double, 6, 1>::Zero(),
                                 dfy_ = Eigen::Matrix<double, 6, 1>::Zero();
