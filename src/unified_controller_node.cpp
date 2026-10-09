@@ -194,7 +194,8 @@ public:
             bg.w_att = declare_parameter<double>("b_watt", bg.w_att);
             bg.r_max = declare_parameter<double>("b_rmax_deg", bg.r_max * 180.0 / M_PI) * M_PI / 180.0;
             bg.act_delay = 1e-3 * declare_parameter<double>("b_act_delay_ms", 0.0);
-            bg.kv_sched = declare_parameter<double>("b_kv_sched", bg.kv_sched);   // K_v = 1 - kv_sched * V_a (published 0.03)
+            bg.kv_sched = declare_parameter<double>("b_kv_sched", bg.kv_sched);
+            bg.w_dtilt = declare_parameter<double>("b_wdtilt", bg.w_dtilt);   // differential-tilt regulariser (0 = published)   // K_v = 1 - kv_sched * V_a (published 0.03)
             bg.outer_sta = declare_parameter<bool>("b_outer_sta", false);   // our L1 (same gains) as its outer loop
             bg.sta_lambda = cfg.gains.lambda; bg.sta_k1 = cfg.gains.k1; bg.sta_k2 = cfg.gains.k2;
             bg.sta_beta = cfg.gains.beta; bg.sta_w_limit = cfg.gains.sta_w_limit; bg.sta_accel_max = cfg.gains.accel_max;
@@ -206,9 +207,10 @@ public:
             baseline_.configure(cfg.model, cfg.dyn, cfg.air, bg, cfg.dt);
             if (law_ == 1) {
                 RCLCPP_INFO(get_logger(), "Law: unified INDI baseline (attitude as virtual actuator); outer loop %s "
-                            "(Lambda_xy %.3f, k1_xy %.3f, k2_xy %.3f, Lambda_z %.3f), K_v = 1 - %.4f V_a, act delay %.1f ms.",
+                            "(Lambda_xy %.3f, k1_xy %.3f, k2_xy %.3f, Lambda_z %.3f), K_v = 1 - %.4f V_a, act delay %.1f ms, "
+                            "differential-tilt weight %.3f.",
                             bg.outer_sta ? "OUR L1 (super-twisting)" : "published speed-level", bg.sta_lambda(0), bg.sta_k1(0),
-                            bg.sta_k2(0), bg.sta_lambda(2), bg.kv_sched, 1e3 * bg.act_delay);
+                            bg.sta_k2(0), bg.sta_lambda(2), bg.kv_sched, 1e3 * bg.act_delay, bg.w_dtilt);
             }
         }
 

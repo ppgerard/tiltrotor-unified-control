@@ -57,6 +57,11 @@ struct IndiNcaGains {
     double w_tilt = 1.0;                   // scale on the paper's tilt preference (1.5 V_a)
     double w_att = 1.0;                    // scale on the paper's level-attitude preference (100 - 15 V_a)
     double tilt_pref = 90.0 * M_PI / 180.0;   // preferred nacelle angle (cruise)
+    // Differential-tilt regulariser in the secondary objective (0 = the published per-actuator form). On the
+    // T2 both nacelles tilt about the same axis, and pricing them separately lets the solve split them (one
+    // forward, one up) and hold the split with the surfaces at their stops; our configuration layer has the
+    // same term (config_solver.h). Weight relative to the tilt range, like the other secondary weights.
+    double w_dtilt = 0.0;
     int iterations = 5;
     double roll_max = 40.0 * M_PI / 180.0;
     double pitch_max = 0.6;
@@ -218,18 +223,21 @@ public:
         Eigen::Matrix<double, 6, 1> wv;
         wv << g_.w_lin, g_.w_lin, g_.w_lin_z, g_.w_ang, g_.w_ang, g_.w_ang;
 
+        const double wdt = g_.w_dtilt / (m_.tilt_max - m_.tilt_min);
+        const int extra = g_.w_dtilt > 0.0 ? 1 : 0;
         VecZ z = sol_.cwiseMax(lo).cwiseMin(hi);
         z(AIL_R) = -z(AIL_L);
         auto cost = [&](const VecZ &zz) {
             const Eigen::Matrix<double, 6, 1> e = wv.cwiseProduct(f(zz, v_air_W, psi) - target);
             const VecZ s = std::sqrt(g_.gamma) * wu.cwiseProduct(zz - ud);
-            return e.squaredNorm() + s.squaredNorm();
+            const double dt_res = std::sqrt(g_.gamma) * wdt * (zz(CHI0) - zz(CHI1));
+            return e.squaredNorm() + s.squaredNorm() + dt_res * dt_res;
         };
         double c = cost(z);
         for (int it = 0; it < g_.iterations; ++it) {
             const Eigen::Matrix<double, 6, 1> f0 = f(z, v_air_W, psi);
-            Eigen::Matrix<double, Eigen::Dynamic, NZ> A(6 + NZ, NZ);
-            Eigen::VectorXd b(6 + NZ);
+            Eigen::Matrix<double, Eigen::Dynamic, NZ> A(6 + NZ + extra, NZ);
+            Eigen::VectorXd b(6 + NZ + extra);
             A.setZero();
             for (int j = 0; j < NZ; ++j) {
                 if (j == AIL_R) { continue; }
@@ -244,6 +252,12 @@ public:
                 const double w = std::sqrt(g_.gamma) * wu(j);
                 A(6 + j, j) = w * sc(j);
                 b(6 + j) = w * (ud(j) - z(j));
+            }
+            if (extra) {
+                const double w = std::sqrt(g_.gamma) * wdt;
+                A(6 + NZ, CHI0) = w * sc(CHI0);
+                A(6 + NZ, CHI1) = -w * sc(CHI1);
+                b(6 + NZ) = -w * (z(CHI0) - z(CHI1));
             }
             VecZ dlo, dhi;
             for (int j = 0; j < NZ; ++j) {
