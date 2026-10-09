@@ -53,6 +53,13 @@ struct ConfigSolverConfig {
     // Residual weights (each residual is weight * quantity).
     double w_side = 2.0;          // propulsive side force [1/N]
     double w_feasible = 4.0;      // violation of the tilt/thrust envelope [1/N]
+    // HEADROOM AS A BOUNDED SECONDARY OBJECTIVE. Margins on the envelope (calibrated headroom or the legacy
+    // reserve) may move the attitude at most this far [rad] from the configuration solved WITHOUT them (a
+    // shadow solve each cycle); beyond it the margin is not bought, and the shortfall is the headroom
+    // layer's to report. Without it a 10 N backward-stop margin in hover was bought with 30 deg of nose-up
+    // pitch, whose own deviations kept the margin pinned (mc8 d35). 0 = off (the previous law, bit-exact).
+    double margin_attitude_budget = 0.0;
+    double w_trust = 40.0;        // unused since the budget became a hard box (kept so the parameter still parses)
     double w_power = 0.05;        // |F_p| [1/N]: prefers wing lift when it is free
     double w_alpha = 40.0;        // angle-of-attack excess [1/rad]. 200 (near-hard) was tried after the solver
                                   // pitched into stall braking a turbulent deceleration: it made turbulent
@@ -155,6 +162,8 @@ struct ConfigDiagnostics {
     bool yaw_decoupled = false;       // yaw solved from the heading terms alone this cycle
     Eigen::Matrix<double, 14, 1> terms = Eigen::Matrix<double, 14, 1>::Zero();   // residual terms at the solution
     double cost = 0.0;
+    Vec3 shadow_euler = Vec3::Zero();   // attitude of the margin-free shadow solve (trust-region centre)
+    bool trust_active = false;          // the margined solution sits on the attitude budget
 };
 
 class ConfigSolver {
@@ -314,41 +323,45 @@ public:
             solveJoint(F_req_W, v_air_W, u, dt, decouple);
             return rot(z_);
         }
-        double cost = residual(z_, F_req_W, v_air_W, u_aero).squaredNorm();
-        for (int it = 0; it < cfg_.iterations; ++it) {
-            const Eigen::VectorXd r0 = residual(z_, F_req_W, v_air_W, u_aero);
-            Eigen::Matrix<double, Eigen::Dynamic, 3> J(r0.size(), 3);
-            for (int j = 0; j < 3; ++j) {
-                Vec3 zp = z_, zm = z_;
-                zp(j) += 1e-4;
-                zm(j) -= 1e-4;
-                J.col(j) = (residual(zp, F_req_W, v_air_W, u_aero) - residual(zm, F_req_W, v_air_W, u_aero)) / 2e-4;
+        // Shadow solve: the same problem WITHOUT margins or reserves, warm-started from its own last
+        // solution. Its attitude is the centre of the trust region the margined solve may not leave by more
+        // than the attitude budget (headroom is secondary to the configuration it protects).
+        const bool margins_on = use_margins_ ? (m_up_ > 0.0 || m_back_ > 0.0 || m_max_ > 0.0)
+                                             : (reserve_x_ > 0.0 || reserve_z_ > 0.0);
+        trust_on_ = cfg_.margin_attitude_budget > 0.0 && margins_on;
+        diag_.trust_active = false;
+        if (trust_on_) {
+            if (!shadow_init_) { z0_ = z_prev_; shadow_init_ = true; }
+            if (R_measured) {   // the same re-anchoring as the main solution
+                const Vec3 zm = euler(*R_measured);
+                for (int j = 0; j < 2; ++j) {
+                    const double d = z0_(j) - zm(j);
+                    if (std::abs(d) > cfg_.reseed_rad) { z0_(j) = zm(j) + ((d > 0) ? cfg_.reseed_rad : -cfg_.reseed_rad); }
+                }
             }
-            if (decouple) { J.col(2).setZero(); }   // yaw held: dz(2) = 0 exactly
-            const Mat3 H = J.transpose() * J + 1e-3 * Mat3::Identity();
-            Vec3 dz = -H.ldlt().solve(J.transpose() * r0);
-            if (!dz.allFinite()) { break; }
-            double scale = 1.0;
-            for (int j = 0; j < 3; ++j) {
-                const double lim = ((j < 2) ? step_max : cfg_.yaw_rate_max * dt) / cfg_.iterations;
-                if (std::abs(dz(j)) * scale > lim) { scale = lim / std::abs(dz(j)); }
-            }
-            dz *= scale;
-            bool accepted = false;
-            for (int ls = 0; ls < 4; ++ls) {
-                Vec3 zn = z_ + dz;
-                zn(0) = std::clamp(zn(0), -max_tilt_, max_tilt_);
-                zn(1) = std::clamp(zn(1), -max_tilt_, max_tilt_);
-                zn(2) = wrap(zn(2));
-                const double cn = residual(zn, F_req_W, v_air_W, u_aero).squaredNorm();
-                if (cn < cost) { z_ = zn; cost = cn; accepted = true; break; }
-                dz *= 0.5;
-            }
-            if (!accepted) { break; }
+            z0_(2) = z_(2);
+            res_prev_ = z0_;
+            margins_off_ = true;
+            res_trust_ = false;
+            gaussNewton(z0_, F_req_W, v_air_W, u_aero, step_max, dt, true);   // shadow yaw held at the main yaw
+            margins_off_ = false;
+            res_trust_ = true;
+        } else {
+            shadow_init_ = false;
+            res_trust_ = false;
+        }
+        res_prev_ = z_prev_;
+        gaussNewton(z_, F_req_W, v_air_W, u_aero, step_max, dt, decouple);
+        if (trust_on_) {
+            diag_.shadow_euler = z0_;
+            diag_.trust_active = std::max(std::abs(z_(0) - z0_(0)), std::abs(z_(1) - z0_(1))) >
+                                 cfg_.margin_attitude_budget - 1e-3;
         }
         const Eigen::VectorXd rf = residual(z_, F_req_W, v_air_W, u_aero, true);
         diag_.cost = rf.squaredNorm();
         diag_.F_infeasible = infeasiblePart(diag_.F_p);
+        res_trust_ = false;
+        res_prev_ = z_prev_;
         return rot(z_);
     }
 
@@ -391,6 +404,54 @@ public:
     }
 
 private:
+    // Damped Gauss-Newton with a step scaled (not clipped per axis) to the slew limits and a backtracking line
+    // search on the true cost. The residual reads the flags margins_off_ / res_trust_ and res_prev_.
+    // The trust region is a HARD box: the margined attitude is projected into +-budget (roll, pitch) around
+    // the shadow's. As a soft penalty it lost to the margin it was meant to bound (a 10 N shortfall at
+    // 4 /N outweighs a radian of excess at 40 /rad).
+    void projectTrust(Vec3 &z) const {
+        const double bud = cfg_.margin_attitude_budget;
+        z(0) = std::clamp(z(0), z0_(0) - bud, z0_(0) + bud);
+        z(1) = std::clamp(z(1), z0_(1) - bud, z0_(1) + bud);
+    }
+    void gaussNewton(Vec3 &z, const Vec3 &F_req_W, const Vec3 &v_air_W, const Act &u_aero, double step_max,
+                     double dt, bool decouple) {
+        if (res_trust_) { projectTrust(z); }
+        double cost = residual(z, F_req_W, v_air_W, u_aero).squaredNorm();
+        for (int it = 0; it < cfg_.iterations; ++it) {
+            const Eigen::VectorXd r0 = residual(z, F_req_W, v_air_W, u_aero);
+            Eigen::Matrix<double, Eigen::Dynamic, 3> J(r0.size(), 3);
+            for (int j = 0; j < 3; ++j) {
+                Vec3 zp = z, zm = z;
+                zp(j) += 1e-4;
+                zm(j) -= 1e-4;
+                J.col(j) = (residual(zp, F_req_W, v_air_W, u_aero) - residual(zm, F_req_W, v_air_W, u_aero)) / 2e-4;
+            }
+            if (decouple) { J.col(2).setZero(); }   // yaw held: dz(2) = 0 exactly
+            const Mat3 H = J.transpose() * J + 1e-3 * Mat3::Identity();
+            Vec3 dz = -H.ldlt().solve(J.transpose() * r0);
+            if (!dz.allFinite()) { break; }
+            double scale = 1.0;
+            for (int j = 0; j < 3; ++j) {
+                const double lim = ((j < 2) ? step_max : cfg_.yaw_rate_max * dt) / cfg_.iterations;
+                if (std::abs(dz(j)) * scale > lim) { scale = lim / std::abs(dz(j)); }
+            }
+            dz *= scale;
+            bool accepted = false;
+            for (int ls = 0; ls < 4; ++ls) {
+                Vec3 zn = z + dz;
+                zn(0) = std::clamp(zn(0), -max_tilt_, max_tilt_);
+                zn(1) = std::clamp(zn(1), -max_tilt_, max_tilt_);
+                zn(2) = wrap(zn(2));
+                if (res_trust_) { projectTrust(zn); }
+                const double cn = residual(zn, F_req_W, v_air_W, u_aero).squaredNorm();
+                if (cn < cost) { z = zn; cost = cn; accepted = true; break; }
+                dz *= 0.5;
+            }
+            if (!accepted) { break; }
+        }
+    }
+
     static double wrap(double a) {
         while (a > M_PI) { a -= 2.0 * M_PI; }
         while (a < -M_PI) { a += 2.0 * M_PI; }
@@ -588,7 +649,12 @@ private:
         // backward-tilt stop (plus the differential kept for yaw), and inside
         // the thrust bound.
         double v_up, v_back, v_max;
-        if (use_margins_) {
+        if (margins_off_) {   // shadow: the physical envelope only
+            const double b = cfg_.tilt_back + yaw_margin_;
+            v_up = over(-Fp.z());
+            v_back = over(-(std::cos(b) * Fp.x() - std::sin(b) * Fp.z()));
+            v_max = over(Fp.norm() - cfg_.thrust_max);
+        } else if (use_margins_) {
             const double b = cfg_.tilt_back + yaw_margin_;
             v_up = over(m_up_ - Fp.z());
             v_back = over(m_back_ - (std::cos(b) * Fp.x() - std::sin(b) * Fp.z()));
@@ -646,9 +712,9 @@ private:
              w_beta_ * beta,
              w_level_ * z(0),
              w_level_ * z(1),
-             cfg_.w_smooth * (z(0) - z_prev_(0)),
-             cfg_.w_smooth * (z(1) - z_prev_(1)),
-             cfg_.w_smooth * wrap(z(2) - z_prev_(2));
+             cfg_.w_smooth * (z(0) - res_prev_(0)),
+             cfg_.w_smooth * (z(1) - res_prev_(1)),
+             cfg_.w_smooth * wrap(z(2) - res_prev_(2));
         if (record) { diag_.terms = r; }
         return r;
     }
@@ -663,6 +729,9 @@ private:
     double reserve_x_ = 0.0, reserve_z_ = 0.0, alpha_limit_ = 0.3;
     bool use_margins_ = false;
     double m_up_ = 0.0, m_back_ = 0.0, m_max_ = 0.0;
+    // Trust region (margin_attitude_budget): shadow solution and the residual's switches.
+    Vec3 z0_ = Vec3::Zero(), res_prev_ = Vec3::Zero();
+    bool shadow_init_ = false, trust_on_ = false, margins_off_ = false, res_trust_ = false;
     double decel_ref_ = 0.0;
     double w_heading_ = 1.0, w_beta_ = 0.0, psi_ref_ = 0.0;
     double decouple_left_ = 0.0;   // remaining decoupled time after a deceleration [s]

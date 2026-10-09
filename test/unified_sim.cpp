@@ -48,6 +48,7 @@ namespace {
 double g_ptau = -1.0, g_pservo = -1.0;   // overrides of the drawn actuator-lag multipliers
 // Single-parameter perturbations of the NOMINAL plant (plant=0), for isolation.
 double g_pmass = 1, g_pin = 1, g_pct = 1, g_pcla = 1, g_pcp = 0, g_pcda = 1, g_pcd0 = 1, g_pelev = 1;
+int g_pfault_rotor = -1; double g_pfault = 1.0;   // one rotor's thrust coefficient scaled (distribution shift)
 
 struct Options {
     std::string scenario = "hover";
@@ -84,6 +85,7 @@ struct Options {
     double drel = -1;    // reserve_x release at this reference deceleration [m/s^2] (0: never)
    // injected vertical-velocity bias [m/s] (PX4's, measured +-0.09-0.15); remove it
    // gust-statistics averaging / slow-mean times [s]
+    double lb_t0 = -1, lb_dur = 0, lb_extra = 0;   // lburst=t0,dur,extra_ms: transport-delay burst (host starvation, mc8 d35)
     int jit = 0, mdelay = 0;   // jit: odometry sampled off the control tick, transport U(4,13) ms (SITL-measured);
                                // mdelay: the controller predicts over each sample's ACTUAL age (the node does)
     double p0b = -1, rz = -1, qb = -1, wrate = -1, tauwxy = -1; int gdob = -1, gstate = -1; double gdev = -1, trate = -1;   // gust intensity the reserve is designed for, applied ALWAYS (non-adaptive baseline)   // allocator wrench weights "Fx,Fy,Fz,Mx,My,Mz"
@@ -94,7 +96,7 @@ struct Options {
     int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1, brmax = -1, bdelay = -1, bkvs = -1, bslam = -1, bsk1 = -1, bsk2 = -1, bslamz = -1, bdtilt = -1; int bsta = 0, bhclamp = 0;
     int gov = 0; double gdb = -1, gspan = -1, gvmax = -1, gkmin = -1, gkmax = -1, gfeas = -1, gleak = -1, gcmax = -1;
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
-    int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1;   // calibrated headroom (headroom.h)
+    int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1; int hscore = -1; double tbud = -1, wtrust = -1, hrate = -1;   // calibrated headroom (headroom.h)
     std::string csv;
     std::string imudump;   // the 100 Hz measurement stream as the controller sees it (noise fitting)
 };
@@ -162,6 +164,11 @@ Options parse(int argc, char **argv) {
         else if (k == "cadelay") { o.cadelay = std::stod(v); }
         else if (k == "cdelay") { o.cdelay = std::stod(v); }
         else if (k == "jit") { o.jit = std::stoi(v); }
+        else if (k == "lburst") {
+            const auto c1 = v.find(','), c2 = v.find(',', c1 + 1);
+            o.lb_t0 = std::stod(v.substr(0, c1)); o.lb_dur = std::stod(v.substr(c1 + 1, c2 - c1 - 1));
+            o.lb_extra = 1e-3 * std::stod(v.substr(c2 + 1));
+        }
         else if (k == "tcov") { o.tcov = std::stod(v); }
         else if (k == "vbias") { o.vbias = std::stod(v); }
         else if (k == "twlow") { o.twlow = std::stod(v); }
@@ -184,6 +191,7 @@ Options parse(int argc, char **argv) {
         else if (k == "ptau") { g_ptau = std::stod(v); }
         else if (k == "pservo") { g_pservo = std::stod(v); }
         else if (k == "pmass") { g_pmass = std::stod(v); }
+        else if (k == "pfault") { const auto c = v.find(','); g_pfault_rotor = std::stoi(v.substr(0, c)); g_pfault = std::stod(v.substr(c + 1)); }
         else if (k == "pin") { g_pin = std::stod(v); }
         else if (k == "pct") { g_pct = std::stod(v); }
         else if (k == "pcla") { g_pcla = std::stod(v); }
@@ -193,6 +201,10 @@ Options parse(int argc, char **argv) {
         else if (k == "pelev") { g_pelev = std::stod(v); }
         else if (k == "rk") { o.rk = std::stod(v); }
         else if (k == "hm") { o.hm = std::stoi(v); }
+        else if (k == "hscore") { o.hscore = std::stoi(v); }
+        else if (k == "hrate") { o.hrate = std::stod(v); }
+        else if (k == "tbud") { o.tbud = std::stod(v); }
+        else if (k == "wtrust") { o.wtrust = std::stod(v); }
         else if (k == "heps") { o.heps = std::stod(v); }
         else if (k == "hgam") { o.hgam = std::stod(v); }
         else if (k == "htau") { o.htau = std::stod(v); }
@@ -272,6 +284,7 @@ VehicleModel perturbedPlant(unsigned seed, ActuatorDynamics *dyn, double cdax) {
         m.mass *= g_pmass;
         m.inertia *= g_pin;
         for (auto &r : m.rotors) { r.k *= g_pct; }
+        if (g_pfault_rotor >= 0 && g_pfault_rotor < static_cast<int>(m.rotors.size())) { m.rotors[g_pfault_rotor].k *= g_pfault; }
         for (auto &s : m.surfaces) {
             s.cla *= g_pcla; s.cp.x() += g_pcp; s.cd0 *= g_pcd0;
             if (s.control == ELEV) { s.control_eff *= g_pelev; }
@@ -432,6 +445,10 @@ int main(int argc, char **argv) {
     if (o.trate >= 0) { cfg.air.trend_rate_max = o.trate; }
     if (o.rk >= 0) { cfg.config.reserve_k = o.rk; }
     if (o.hm >= 0) { cfg.headroom.mode = o.hm; }
+    if (o.hscore >= 0) { cfg.headroom.score = o.hscore; }
+    if (o.hrate >= 0) { cfg.headroom.margin_rate_max = o.hrate; }
+    if (o.tbud >= 0) { cfg.config.margin_attitude_budget = o.tbud * M_PI / 180.0; }
+    if (o.wtrust >= 0) { cfg.config.w_trust = o.wtrust; }
     if (o.heps > 0) { cfg.headroom.eps = o.heps; }
     if (o.hgam >= 0) { cfg.headroom.gamma = o.hgam; }
     if (o.htau > 0) { cfg.headroom.tau_cov = o.htau; }
@@ -602,7 +619,8 @@ int main(int argc, char **argv) {
         };
         if (o.jit && ++k_odo >= 10) {   // PX4 publishes at 100 Hz, unsynchronised with the node's timer
             k_odo = 0;
-            last_td = std::max(last_td, t + U(nrng));   // DDS delivers in order
+            const double extra = (o.lb_dur > 0.0 && t >= o.lb_t0 && t < o.lb_t0 + o.lb_dur) ? o.lb_extra : 0.0;
+            last_td = std::max(last_td, t + U(nrng) + extra);   // DDS delivers in order
             pend.push_back({t, last_td, sample()});
         }
         if (++k_ctl < 10) { continue; }
@@ -783,6 +801,12 @@ int main(int argc, char **argv) {
         std::printf("  HEADROOM mode %d eps %.4f plan_ok %ld viol up %.4f back %.4f max %.4f kappa %.2f %.2f %.2f\n",
                     cfg.headroom.mode, cfg.headroom.eps, H.planOkCount(), H.violationCount(0) / n, H.violationCount(1) / n,
                     H.violationCount(2) / n, H.kappa(0), H.kappa(1), H.kappa(2));
+        if (cfg.headroom.score == 1) {
+            const double nc = std::max(1L, H.cycleCount());
+            std::printf("  HEADROOM2 cycles %ld exceed up %.4f back %.4f max %.4f shortfall up %.4f back %.4f max %.4f\n",
+                        H.cycleCount(), H.exceedCount(0) / nc, H.exceedCount(1) / nc, H.exceedCount(2) / nc,
+                        H.shortfallCount(0) / nc, H.shortfallCount(1) / nc, H.shortfallCount(2) / nc);
+        }
     }
     if (!ctl_us.empty()) {
         std::sort(ctl_us.begin(), ctl_us.end());

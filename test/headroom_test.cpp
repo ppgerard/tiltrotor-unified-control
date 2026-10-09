@@ -162,6 +162,90 @@ int main() {
         check(H.margin(Headroom::kUp, Eigen::Vector2d(5.0, 20.0), kBack) <= 3.0 + 1e-12, "margin clamp");
     }
 
+    // 9. Score 1: the margin as a quantile predictor of the projected deviation. Plan far inside the
+    //    envelope (no constraint is ever at risk), heavy-tailed AR(1) deviations: the EXCEEDANCE rate is the
+    //    calibrated quantity and converges to eps with no distributional assumption.
+    {
+        for (const double nu : {3.0, 2.5}) {
+            HeadroomConfig c; c.mode = 2; c.score = 1; c.kappa_min = 0.0;
+            Headroom H; H.configure(c);
+            std::mt19937 g(17);
+            double dz = 0.0;
+            long ex = 0, n = 0;
+            const Eigen::Vector2d F_plan(5.0, 20.0);
+            for (int k = 0; k < 400000; ++k) {
+                dz = 0.95 * dz + std::sqrt(1.0 - 0.95 * 0.95) * 2.0 * studentT(g, nu);
+                H.update(F_plan, F_plan + Eigen::Vector2d(0.0, dz), kBack, kTmax, kDt);
+                if (k > 40000) { ++n; if (H.exceeded(Headroom::kUp)) { ++ex; } }
+            }
+            const double r = static_cast<double>(ex) / n;
+            check(std::abs(r - 0.01) < 0.0015, "score 1: exceedance rate -> eps, t(" + std::to_string(nu).substr(0, 3) + "), rho 0.95",
+                  std::to_string(r));
+            check(H.violationCount(Headroom::kUp) <= H.exceedCount(Headroom::kUp),
+                  "score 1: violations <= exceedances (plan inside, no shortfall)",
+                  std::to_string(H.violationCount(Headroom::kUp)) + " <= " + std::to_string(H.exceedCount(Headroom::kUp)));
+        }
+    }
+
+    // 10. The mc8 d35 mechanism. The plan is STUCK 0.5 N inside the backward stop (the configuration cannot
+    //     afford the margin), deviations ~N(0, 0.5 N) along the stop's normal. Score 0 counts the constraint
+    //     violations this plan causes whatever kappa is, so kappa ratchets to its clip; score 1 calibrates the
+    //     deviation quantile, stays near z_0.99, and reports the cycles as SHORTFALL instead.
+    {
+        auto run = [](int score, double *kmax, double *viol, double *shortfall, double *kmean = nullptr) {
+            HeadroomConfig c; c.mode = 2; c.score = score; c.kappa_min = Headroom::gaussQuantile(0.99);
+            Headroom H; H.configure(c);
+            std::mt19937 g(5);
+            std::normal_distribution<double> N(0.0, 0.5);
+            const Eigen::Vector2d nb(std::cos(kBack), -std::sin(kBack));
+            // plan: 0.5 N from the stop along its normal, 20 N up
+            Eigen::Vector2d F_plan(0.0, 20.0);
+            F_plan += (0.5 - Headroom::distance(Headroom::kBack, F_plan, kBack, kTmax)) * nb;
+            *kmax = 0.0;
+            double ks = 0.0; long kn = 0;
+            for (int k = 0; k < 60000; ++k) {
+                H.update(F_plan, F_plan + N(g) * nb, kBack, kTmax, kDt);
+                *kmax = std::max(*kmax, H.kappa(Headroom::kBack));
+                if (k > 30000) { ks += H.kappa(Headroom::kBack); ++kn; }
+            }
+            if (kmean) { *kmean = ks / std::max(1L, kn); }
+            *viol = static_cast<double>(H.violationCount(Headroom::kBack)) / std::max(1L, H.planOkCount());
+            *shortfall = static_cast<double>(H.shortfallCount(Headroom::kBack)) / std::max(1L, H.cycleCount());
+        };
+        double k0, v0, s0, k1, v1, s1, km1;
+        run(0, &k0, &v0, &s0);
+        run(1, &k1, &v1, &s1, &km1);
+        check(k0 >= 6.0 - 1e-9, "score 0: plan short of its margin -> kappa ratchets to its clip", std::to_string(k0));
+        check(km1 < 3.0 && k1 < 6.0 - 1e-9, "score 1: the same plan leaves kappa calibrated (mean, never clipped)",
+              "mean " + std::to_string(km1) + ", max " + std::to_string(k1));
+        check(s1 > 0.9, "score 1: those cycles are reported as shortfall", std::to_string(s1));
+        check(v1 > 0.1, "score 1: and the violations are real (the plan, not the margin, is at fault)", std::to_string(v1));
+    }
+
+    // 11. The accounting Proposition 2 uses: with the plan inside C, a violation of constraint i implies an
+    //     exceedance of its predicted margin or a shortfall of the plan (checked cycle by cycle).
+    {
+        HeadroomConfig c; c.mode = 2; c.score = 1;
+        Headroom H; H.configure(c);
+        std::mt19937 g(9);
+        std::uniform_real_distribution<double> U(0.0, 3.0);
+        long bad = 0, viol = 0;
+        Eigen::Vector2d F_plan(2.0, 20.0);
+        for (int k = 0; k < 200000; ++k) {
+            const double m = H.margin(Headroom::kUp, F_plan, kBack);
+            F_plan = Eigen::Vector2d(2.0, std::max(m * U(g) / 1.5, 0.05));   // plan sometimes short, sometimes long
+            H.update(F_plan, F_plan + Eigen::Vector2d(0.3 * studentT(g, 3.0), 1.0 * studentT(g, 3.0)), kBack, kTmax, kDt);
+            for (int i = 0; i < 3; ++i) {
+                if (H.violated(i)) {
+                    ++viol;
+                    if (!H.exceeded(i) && !H.shortfall(i)) { ++bad; }
+                }
+            }
+        }
+        check(viol > 100 && bad == 0, "violation => exceedance or shortfall, every cycle",
+              std::to_string(viol) + " violations, " + std::to_string(bad) + " unexplained");
+    }
+
     std::printf("\n%s (%d failure%s)\n", g_failures ? "FAILED" : "ALL PASSED", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

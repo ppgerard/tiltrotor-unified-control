@@ -143,6 +143,13 @@ public:
         cfg.headroom.gamma = declare_parameter<double>("headroom_gamma", cfg.headroom.gamma);
         cfg.headroom.tau_cov = declare_parameter<double>("headroom_tau", cfg.headroom.tau_cov);
         cfg.headroom.centered = declare_parameter<bool>("headroom_centered", cfg.headroom.centered);
+        cfg.headroom.score = declare_parameter<int>("headroom_score", cfg.headroom.score);   // 1: deviation quantile
+        cfg.headroom.shortfall_tol = declare_parameter<double>("headroom_shortfall_tol", cfg.headroom.shortfall_tol);
+        cfg.headroom.margin_rate_max = declare_parameter<double>("headroom_rate_max", cfg.headroom.margin_rate_max);
+        // Headroom as a bounded secondary objective: attitude budget around the margin-free solve [deg]; 0 = off.
+        cfg.config.margin_attitude_budget =
+            declare_parameter<double>("margin_attitude_budget_deg", 0.0) * M_PI / 180.0;
+        cfg.config.w_trust = declare_parameter<double>("margin_trust_weight", cfg.config.w_trust);
         if (cfg.headroom.mode > 0 && cfg.headroom.mode != 3) { cfg.config.reserve_enable = false; }
         cfg.direct_force = declare_parameter<bool>("direct_force", true);
         cfg.alloc.coupled_ailerons = declare_parameter<bool>("coupled_ailerons", true);

@@ -65,6 +65,26 @@ struct HeadroomConfig {
     // turns a persistent bias into a SYMMETRIC margin (it protects both sides of a
     // constraint even when the bias points inward).
     bool centered = false;   // measured (11 Oct): centred lost 23/53 nominal cells -- the mean is the plan's own, a loop
+    // What kappa is calibrated ON (mode 2).
+    //  0: the CONSTRAINT violation, counted while the plan is inside C (the original form). Its guarantee is on
+    //     the violation rate, but the indicator depends on where the plan sits: a plan stuck short of its
+    //     margin keeps violating whatever kappa is, and kappa ratchets to its clip (mc8 d35).
+    //  1: the margin as a QUANTILE PREDICTOR of the projected deviation: exceed_i = (-n_i . delta > kappa_i
+    //     sigma_i), sigma_i from the second moment BEFORE this cycle's deviation is seen. Independent of the
+    //     plan, so it cannot be driven by a plan that does not achieve its margin; a constraint violation then
+    //     needs an exceedance OR a cycle whose plan fell short of its margin (counted: shortfall).
+    int score = 0;
+    // The configuration prices margins softly, so it may sit a little short of one: a plan within tol of its
+    // margin (tol = max(shortfall_tol, 10 % of it)) still counts as achieving it, and the calibrated threshold
+    // is the margin minus the same tol, so that, cycle by cycle, VIOLATION => EXCEEDANCE OR SHORTFALL
+    // (Proposition 2). A margin clipped at margin_max is not the calibrated one and counts as a shortfall.
+    double shortfall_tol = 0.1;   // [N]
+    // Margin GROWTH limited to the configuration layer's bandwidth [N/s] (0 = off): the margin is an input of
+    // the slow layer, which cannot act on content faster than its ~0.3 s attitude response; a latency transient
+    // inflates the measured moment within a second (mc8 d35: 2.6 -> 10 N in 0.6 s). Decreases are immediate.
+    // Proposition 1 holds for ANY margin sequence, so this changes efficiency, not the guarantee; a margin
+    // held below its calibrated value by the limit counts as a shortfall (it is not the calibrated one).
+    double margin_rate_max = 0.0;
 };
 
 class Headroom {
@@ -84,6 +104,10 @@ public:
         viol_count_.fill(0);
         viol_.fill(false);
         plan_ok_ = false;
+        exceed_.fill(false); short_.fill(false);
+        exceed_count_.fill(0); short_count_.fill(0);
+        n_cycles_ = 0;
+        m_slew_.fill(0.0);
     }
     const HeadroomConfig &config() const { return cfg_; }
 
@@ -109,6 +133,7 @@ public:
     void update(const Eigen::Vector2d &F_plan, const Eigen::Vector2d &F_dem, double b, double t_max, double dt) {
         const Eigen::Vector2d d = F_dem - F_plan;
         if (!d.allFinite()) { return; }
+        if (cfg_.score == 1) { updateDeviationScore(F_plan, F_dem, d, b, t_max, dt); return; }
         const double a = 1.0 - std::exp(-dt / std::max(cfg_.tau_cov, dt));
         if (!init_) { M_ = d * d.transpose(); mu_ = d; C_.setZero(); init_ = true; }
         else {
@@ -131,6 +156,63 @@ public:
         }
     }
 
+    // Score 1: the predictor is made from the moment BEFORE this cycle (predict, then observe), the
+    // calibration runs every cycle, and violations and shortfalls are counted for reporting.
+    void updateDeviationScore(const Eigen::Vector2d &F_plan, const Eigen::Vector2d &F_dem, const Eigen::Vector2d &d,
+                              double b, double t_max, double dt) {
+        std::array<double, 3> pred{{0.0, 0.0, 0.0}};
+        std::array<double, 3> applied{{0.0, 0.0, 0.0}};
+        for (int i = 0; i < 3; ++i) {
+            const Eigen::Vector2d n = normal(i, F_plan, b);
+            const double var = std::max(init_ ? n.dot(M_ * n) : cfg_.min_var, cfg_.min_var);
+            pred[i] = kappa_[i] * std::sqrt(var);
+            applied[i] = (cfg_.margin_rate_max > 0.0) ? m_slew_[i] : std::clamp(pred[i], 0.0, cfg_.margin_max);
+        }
+        const double a = 1.0 - std::exp(-dt / std::max(cfg_.tau_cov, dt));
+        if (!init_) { M_ = d * d.transpose(); mu_ = d; C_.setZero(); init_ = true; }
+        else {
+            M_ += a * (d * d.transpose() - M_);
+            mu_ += a * (d - mu_);
+            C_ += a * ((d - mu_) * (d - mu_).transpose() - C_);
+        }
+        ++n_cycles_;
+        plan_ok_ = true;
+        for (int i = 0; i < 3; ++i) { if (distance(i, F_plan, b, t_max) < 0.0) { plan_ok_ = false; } }
+        if (plan_ok_) { ++n_plan_ok_; }
+        for (int i = 0; i < 3; ++i) {
+            const Eigen::Vector2d n = normal(i, F_plan, b);
+            const double tol = std::max(cfg_.shortfall_tol, 0.1 * pred[i]);
+            // Score: the deviation toward the constraint. Linear for lift and the stop; for the circular
+            // thrust bound the exact radial excess (its tangent would miss violations made by curvature).
+            const double score = (i == kMax) ? (F_plan + d).norm() - F_plan.norm() : -n.dot(d);
+            exceed_[i] = score > pred[i] - tol;
+            if (exceed_[i]) { ++exceed_count_[i]; }
+            const double dist = distance(i, F_plan, b, t_max);
+            short_[i] = applied[i] < std::min(pred[i], cfg_.margin_max) - tol || pred[i] > cfg_.margin_max ||
+                        dist < applied[i] - tol;
+            if (short_[i]) { ++short_count_[i]; }
+            viol_[i] = plan_ok_ && distance(i, F_dem, b, t_max) < 0.0;
+            if (viol_[i]) { ++viol_count_[i]; }
+            if (cfg_.mode >= 2) {
+                kappa_[i] = std::clamp(kappa_[i] + cfg_.gamma * ((exceed_[i] ? 1.0 : 0.0) - cfg_.eps),
+                                       cfg_.kappa_min, cfg_.kappa_max);
+            }
+        }
+        if (cfg_.margin_rate_max > 0.0) {
+            for (int i = 0; i < 3; ++i) {
+                const Eigen::Vector2d n = normal(i, F_plan, b);
+                const double target = std::clamp(kappa_[i] * std::sqrt(std::max(n.dot(M_ * n), cfg_.min_var)),
+                                                 0.0, cfg_.margin_max);
+                m_slew_[i] = std::min(target, m_slew_[i] + cfg_.margin_rate_max * dt);
+            }
+        }
+    }
+    bool exceeded(int i) const { return exceed_[i]; }
+    bool shortfall(int i) const { return short_[i]; }
+    long cycleCount() const { return n_cycles_; }
+    long exceedCount(int i) const { return exceed_count_[i]; }
+    long shortfallCount(int i) const { return short_count_[i]; }
+
     // Margin on constraint i, evaluated along its normal at force F (the
     // radial constraint's normal depends on where F is).
     double margin(int i, const Eigen::Vector2d &F, double b) const {
@@ -144,6 +226,7 @@ public:
             const double var = std::max(n.dot(C_ * n), cfg_.min_var);
             return std::clamp(kappa_[i] * std::sqrt(var) - n.dot(mu_), 0.0, cfg_.margin_max);
         }
+        if (cfg_.margin_rate_max > 0.0 && cfg_.score == 1) { return m_slew_[i]; }
         const double var = std::max(n.dot(M_ * n), cfg_.min_var);
         return std::clamp(kappa_[i] * std::sqrt(var), 0.0, cfg_.margin_max);
     }
@@ -196,6 +279,10 @@ private:
     std::array<long, 3> viol_count_{{0, 0, 0}};
     long n_plan_ok_ = 0;
     bool plan_ok_ = false;
+    std::array<bool, 3> exceed_{{false, false, false}}, short_{{false, false, false}};
+    std::array<long, 3> exceed_count_{{0, 0, 0}}, short_count_{{0, 0, 0}};
+    long n_cycles_ = 0;
+    std::array<double, 3> m_slew_{{0.0, 0.0, 0.0}};
 };
 
 }  // namespace unified

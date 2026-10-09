@@ -535,7 +535,16 @@ public:
                     diag_.hr_kappa(i) = headroom_.kappa(i);
                 }
                 diag_.hr_plan_ok = headroom_.planOk();
-                diag_.hr_viol = (headroom_.violated(0) ? 1 : 0) | (headroom_.violated(1) ? 2 : 0) | (headroom_.violated(2) ? 4 : 0);
+                // Bits 0-2: constraint violations; 3-5: deviation exceeded its predicted margin (score 1);
+                // 6-8: plan short of its margin; 9: the margined configuration sits on its attitude budget.
+                int bits = 0;
+                for (int i = 0; i < 3; ++i) {
+                    bits |= (headroom_.violated(i) ? 1 : 0) << i;
+                    bits |= (headroom_.exceeded(i) ? 1 : 0) << (3 + i);
+                    bits |= (headroom_.shortfall(i) ? 1 : 0) << (6 + i);
+                }
+                bits |= (solver_.diagnostics().trust_active ? 1 : 0) << 9;
+                diag_.hr_viol = bits;
             }
             const double gamma = std::clamp(std::atan2(Fp_now.x(), std::max(Fp_now.z(), 0.1)),
                                             m.tilt_min, m.tilt_max);
