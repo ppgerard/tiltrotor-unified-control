@@ -39,6 +39,7 @@
 #include "px4_offboard_lowlevel/control/sta_reaching_law.h"
 #include "px4_offboard_lowlevel/unified/air_data.h"
 #include "px4_offboard_lowlevel/unified/box_ls.h"
+#include "px4_offboard_lowlevel/unified/headroom.h"
 #include "px4_offboard_lowlevel/unified/vehicle_model.h"
 #include "px4_offboard_lowlevel/unified/wrench_allocator.h"
 
@@ -82,6 +83,18 @@ struct IndiNcaGains {
                                            // needs the actuator state it differences against to be the one the
                                            // plant has; without RPM/servo feedback it must be modelled, delay included.
     double coord_lo = 4.0, coord_hi = 6.0; // coordinated-turn gain ramp [m/s] (paper)
+    // OUR CALIBRATED HEADROOM, given to the baseline (hr.mode 0: off, the published form, bit-exact). The same
+    // class and settings as the unified controller's: the second moment of the deviation of the propulsive
+    // force (rotor thrust, body x-z) from its slow part -- the solution's own propulsive force low-passed at
+    // hr_plan_hz, the configuration layer's input bandwidth -- projected on each limit of what tilt and thrust
+    // can make, scaled by the online-calibrated quantile. The margins enter the allocation's SECONDARY
+    // objective as a soft envelope on the solution's propulsive force (weight hr_weight per thrust_max), so
+    // among the solutions meeting the demand the one with headroom is preferred -- through the virtual
+    // attitude, as the configuration layer does -- while the primary objective keeps the full range.
+    HeadroomConfig hr;
+    double hr_weight = 30.0;
+    double hr_plan_hz = 3.0;
+    double hr_thrust_max = 50.0;           // propulsive force bound [N] (as the configuration layer)
 };
 
 class IndiNcaController {
@@ -108,6 +121,9 @@ public:
         cmd_ = x_;
         cmd_hist_.clear();
         w_sta_.setZero();
+        hr_.configure(g_.hr);
+        hr_init_ = false;
+        hr_m_.setZero();
         air_.reset();
         init_ = false;
         att_cmd_.setZero();
@@ -119,6 +135,8 @@ public:
     void setReference(const Vec3 &p, const Vec3 &v, const Vec3 &a, double psi) { pr_ = p; vr_ = v; ar_ = a; psir_ = psi; }
     void setGrounded(bool gnd) { grounded_ = gnd; }
     const Act &actuatorState() const { return x_; }
+    const Headroom &headroom() const { return hr_; }
+    const Eigen::Vector3d &margins() const { return hr_m_; }
 
     const Act &update() {
         const double dt = dt_;
@@ -225,20 +243,38 @@ public:
 
         const double wdt = g_.w_dtilt / (m_.tilt_max - m_.tilt_min);
         const int extra = g_.w_dtilt > 0.0 ? 1 : 0;
+        const bool hr_on = g_.hr.mode > 0;
+        const int hrx = hr_on ? 3 : 0;
+        const double hb = m_.tilt_min;   // the backward stop
+        if (hr_on) {
+            for (int i = 0; i < 3; ++i) { hr_m_(i) = hr_init_ ? hr_.margin(i, fp_plan_, hb) : 0.0; }
+        }
+        const double whr = std::sqrt(g_.gamma) * g_.hr_weight / g_.hr_thrust_max;
+        // Soft envelope on the propulsive force of a candidate solution (secondary objective).
+        auto hrRes = [&](const VecZ &zz) {
+            const Eigen::Vector2d F = propulsive(zz, v_air_W, psi);
+            Eigen::Vector3d r;
+            r << whr * over(hr_m_(0) - Headroom::distance(Headroom::kUp, F, hb, g_.hr_thrust_max)),
+                 whr * over(hr_m_(1) - Headroom::distance(Headroom::kBack, F, hb, g_.hr_thrust_max)),
+                 whr * over(hr_m_(2) - Headroom::distance(Headroom::kMax, F, hb, g_.hr_thrust_max));
+            return r;
+        };
         VecZ z = sol_.cwiseMax(lo).cwiseMin(hi);
         z(AIL_R) = -z(AIL_L);
         auto cost = [&](const VecZ &zz) {
             const Eigen::Matrix<double, 6, 1> e = wv.cwiseProduct(f(zz, v_air_W, psi) - target);
             const VecZ s = std::sqrt(g_.gamma) * wu.cwiseProduct(zz - ud);
             const double dt_res = std::sqrt(g_.gamma) * wdt * (zz(CHI0) - zz(CHI1));
-            return e.squaredNorm() + s.squaredNorm() + dt_res * dt_res;
+            const double hr_c = hr_on ? hrRes(zz).squaredNorm() : 0.0;
+            return e.squaredNorm() + s.squaredNorm() + dt_res * dt_res + hr_c;
         };
         double c = cost(z);
         for (int it = 0; it < g_.iterations; ++it) {
             const Eigen::Matrix<double, 6, 1> f0 = f(z, v_air_W, psi);
-            Eigen::Matrix<double, Eigen::Dynamic, NZ> A(6 + NZ + extra, NZ);
-            Eigen::VectorXd b(6 + NZ + extra);
+            Eigen::Matrix<double, Eigen::Dynamic, NZ> A(6 + NZ + extra + hrx, NZ);
+            Eigen::VectorXd b(6 + NZ + extra + hrx);
             A.setZero();
+            const Eigen::Vector3d h0 = hr_on ? hrRes(z) : Eigen::Vector3d::Zero();
             for (int j = 0; j < NZ; ++j) {
                 if (j == AIL_R) { continue; }
                 VecZ zp = z;
@@ -246,7 +282,9 @@ public:
                 zp(j) += h;
                 if (j == AIL_L) { zp(AIL_R) = -zp(AIL_L); }
                 A.block<6, 1>(0, j) = wv.cwiseProduct((f(zp, v_air_W, psi) - f0) / h * sc(j));
+                if (hr_on) { A.block<3, 1>(6 + NZ + extra, j) = (hrRes(zp) - h0) / h * sc(j); }
             }
+            if (hr_on) { b.tail<3>() = -h0; }
             b.head<6>() = wv.cwiseProduct(target - f0);
             for (int j = 0; j < NZ; ++j) {
                 const double w = std::sqrt(g_.gamma) * wu(j);
@@ -279,6 +317,12 @@ public:
             if (!ok) { break; }
         }
         sol_ = z;
+        if (hr_on && !grounded_) {   // the headroom statistics: the solution's propulsive force against its slow part
+            const Eigen::Vector2d Fs = propulsive(z, v_air_W, psi);
+            if (!hr_init_) { fp_plan_ = Fs; hr_init_ = true; }
+            fp_plan_ += (1.0 - std::exp(-dt * 2.0 * M_PI * g_.hr_plan_hz)) * (Fs - fp_plan_);
+            hr_.update(fp_plan_, Fs, hb, g_.hr_thrust_max, dt);
+        }
         att_cmd_ = Vec3(z(kNumAct), z(kNumAct + 1), psi);
         cmd_ = z.head<kNumAct>();
         // modelled actuator state (no feedback on the vehicle), from the command the actuators see now
@@ -293,6 +337,15 @@ public:
 
 private:
     static double wrap(double a) { while (a > M_PI) a -= 2 * M_PI; while (a < -M_PI) a += 2 * M_PI; return a; }
+    static double over(double x) { return x > 0.0 ? x : 0.0; }
+    // Rotor thrust of a candidate solution, body x-z [N] (what the headroom constrains).
+    Eigen::Vector2d propulsive(const VecZ &z, const Vec3 &v_air_W, double psi) const {
+        const Mat3 Rv = rot(z(kNumAct), z(kNumAct + 1), psi);
+        const RotorStates rs = rotorStates(m_, z.head<kNumAct>(), Rv.transpose() * v_air_W, om_);
+        Vec3 F = Vec3::Zero();
+        for (int i = 0; i < 3; ++i) { F += rs[i].thrust * rs[i].axis; }
+        return Eigen::Vector2d(F.x(), F.z());
+    }
     static Vec3 euler(const Mat3 &R) {
         return Vec3(std::atan2(R(2, 1), R(2, 2)), std::asin(std::clamp(-R(2, 0), -1.0, 1.0)), std::atan2(R(1, 0), R(0, 0)));
     }
@@ -341,6 +394,10 @@ private:
     Vec3 pr_ = Vec3::Zero(), vr_ = Vec3::Zero(), ar_ = Vec3::Zero(), att_cmd_ = Vec3::Zero();
     double psir_ = 0.0;
     bool fresh_ = false, grounded_ = false, init_ = false;
+    Headroom hr_;
+    Eigen::Vector2d fp_plan_ = Eigen::Vector2d::Zero();
+    Eigen::Vector3d hr_m_ = Eigen::Vector3d::Zero();
+    bool hr_init_ = false;
 };
 
 }  // namespace unified

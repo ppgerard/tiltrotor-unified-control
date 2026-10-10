@@ -71,6 +71,7 @@ struct Options {
     double dump_t0 = -1, dump_t1 = -1;
     std::string wv;
     double rmax = -1, rk = -1, tailres = -1, rmin = -1, hb = -1, wbeta = -1, walpha = -1, yfade = -1, bspeed = -1; int coordp = -1; int ydec = -1; double ydd = -1, ydh = -1, yds = -1;
+    double wqlo = 0.0, wqhi = 0.0, wzhz = 0.0, wfz = -1, wtreg = -1, wfzsat = -1; int wmode = -1;   // wing-borne vertical split
     double sigma_fixed = -1;
     double qw = -1, qwz = -1, p0w = -1;   // wind estimator process noise and initial std
     int ebias = -1, ekt = -1; double p0kt = -1;
@@ -93,7 +94,7 @@ struct Options {
     double k1r = -1, k2r = -1, klin = -1, closure = -1, kr = -1, kw = -1, cin = -1;
     double lam = -1, k1s = -1, k2s = -1, rkx = -1, takeoff = 0.0, rel = -1;
     // law=1: the state-of-the-art baseline (indi_nca_controller.h) and its gain scales
-    int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1, brmax = -1, bdelay = -1, bkvs = -1, bslam = -1, bsk1 = -1, bsk2 = -1, bslamz = -1, bdtilt = -1; int bsta = 0, bhclamp = 0;
+    int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1, brmax = -1, bdelay = -1, bkvs = -1, bslam = -1, bsk1 = -1, bsk2 = -1, bslamz = -1, bdtilt = -1; int bsta = 0, bhclamp = 0; int bhr = 0; double bhrw = -1, bhrhz = -1;
     int gov = 0; double gdb = -1, gspan = -1, gvmax = -1, gkmin = -1, gkmax = -1, gfeas = -1, gleak = -1, gcmax = -1;
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
     int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1; int hscore = -1; double tbud = -1, wtrust = -1, hrate = -1;   // calibrated headroom (headroom.h)
@@ -144,6 +145,13 @@ Options parse(int argc, char **argv) {
         else if (k == "rmax") { o.rmax = std::stod(v); }
         else if (k == "rmin") { o.rmin = std::stod(v); }
         else if (k == "hb") { o.hb = std::stod(v); }
+        else if (k == "wqlo") { o.wqlo = std::stod(v); }
+        else if (k == "wqhi") { o.wqhi = std::stod(v); }
+        else if (k == "wzhz") { o.wzhz = std::stod(v); }
+        else if (k == "wmode") { o.wmode = std::stoi(v); }
+        else if (k == "wfz") { o.wfz = std::stod(v); }
+        else if (k == "wtreg") { o.wtreg = std::stod(v); }
+        else if (k == "wfzsat") { o.wfzsat = std::stod(v); }
         else if (k == "wbeta") { o.wbeta = std::stod(v); }
         else if (k == "walpha") { o.walpha = std::stod(v); }
         else if (k == "yfade") { o.yfade = std::stod(v); }
@@ -233,6 +241,9 @@ Options parse(int argc, char **argv) {
         else if (k == "lam") { o.lam = std::stod(v); }
         else if (k == "takeoff") { o.takeoff = std::stod(v); }
         else if (k == "law") { o.law = std::stoi(v); }
+        else if (k == "bhr") { o.bhr = std::stoi(v); }
+        else if (k == "bhrw") { o.bhrw = std::stod(v); }
+        else if (k == "bhrhz") { o.bhrhz = std::stod(v); }
         else if (k == "bkp") { o.bkp = std::stod(v); }
         else if (k == "bkv") { o.bkv = std::stod(v); }
         else if (k == "batt") { o.batt = std::stod(v); }
@@ -413,6 +424,11 @@ int main(int argc, char **argv) {
     if (o.rmax >= 0) { cfg.config.reserve_max = o.rmax; }
     if (o.rmin >= 0) { cfg.config.reserve_min = o.rmin; }
     if (o.hb >= 0) { cfg.gains.handback_tau = o.hb; }
+    cfg.gains.wing_q_lo = o.wqlo; cfg.gains.wing_q_hi = o.wqhi; cfg.gains.wing_z_hz = o.wzhz;
+    if (o.wmode >= 0) { cfg.gains.wing_mode = o.wmode; }
+    if (o.wfz >= 0) { cfg.gains.wing_fz_weight = o.wfz; }
+    if (o.wtreg >= 0) { cfg.gains.wing_tilt_reg = o.wtreg; }
+    if (o.wfzsat >= 0) { cfg.gains.wing_fz_sat = o.wfzsat; }
     if (o.wbeta >= 0) { cfg.config.w_beta = o.wbeta; }
     if (o.walpha >= 0) { cfg.config.w_alpha = o.walpha; }
     if (o.yfade >= 0) { cfg.config.yaw_margin_fade_q = o.yfade; }
@@ -522,6 +538,11 @@ int main(int argc, char **argv) {
             if (o.bsk2 > 0) { bg.sta_k2.head<2>() *= o.bsk2; }
             bg.sta_heading_clamp = o.bhclamp != 0;
         }
+        if (o.bhr) {   // our calibrated headroom, the calibrated arm's settings
+            bg.hr.mode = 2; bg.hr.eps = 0.01; bg.hr.kappa_min = 2.33; bg.hr.score = 1;
+        }
+        if (o.bhrw >= 0) { bg.hr_weight = o.bhrw; }
+        if (o.bhrhz > 0) { bg.hr_plan_hz = o.bhrhz; }
         B.configure(cfg.model, cfg.dyn, cfg.air, bg, cfg.dt);
         B.setStateDelay(cfg.state_delay);
     }
@@ -796,12 +817,12 @@ int main(int argc, char **argv) {
                 kappa_min_seen);
     std::printf("  AIRDATA rejected %d, gate recoveries %d\n", C.airData().rejected(), C.airData().recoveries());
     {
-        const Headroom &H = C.headroom();
+        const Headroom &H = (o.law == 1) ? B.headroom() : C.headroom();
         const double n = std::max(1L, H.planOkCount());
         std::printf("  HEADROOM mode %d eps %.4f plan_ok %ld viol up %.4f back %.4f max %.4f kappa %.2f %.2f %.2f\n",
                     cfg.headroom.mode, cfg.headroom.eps, H.planOkCount(), H.violationCount(0) / n, H.violationCount(1) / n,
                     H.violationCount(2) / n, H.kappa(0), H.kappa(1), H.kappa(2));
-        if (cfg.headroom.score == 1) {
+        if (cfg.headroom.score == 1 || (o.law == 1 && o.bhr)) {
             const double nc = std::max(1L, H.cycleCount());
             std::printf("  HEADROOM2 cycles %ld exceed up %.4f back %.4f max %.4f shortfall up %.4f back %.4f max %.4f\n",
                         H.cycleCount(), H.exceedCount(0) / nc, H.exceedCount(1) / nc, H.exceedCount(2) / nc,

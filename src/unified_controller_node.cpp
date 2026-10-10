@@ -181,6 +181,19 @@ public:
         cfg.config.reserve_k = declare_parameter<double>("reserve_k", cfg.config.reserve_k);
         cfg.config.joint = declare_parameter<bool>("config_joint", cfg.config.joint);
         cfg.alloc.invert_dynamics = declare_parameter<bool>("alloc_invert_dynamics", cfg.alloc.invert_dynamics);
+        // Wing-borne vertical split (unified_controller.h, UnifiedGains): hi <= lo is off.
+        cfg.gains.wing_q_lo = declare_parameter<double>("wing_q_lo", cfg.gains.wing_q_lo);
+        cfg.gains.wing_q_hi = declare_parameter<double>("wing_q_hi", cfg.gains.wing_q_hi);
+        cfg.gains.wing_mode = declare_parameter<int>("wing_mode", cfg.gains.wing_mode);
+        cfg.gains.wing_z_hz = declare_parameter<double>("wing_z_hz", cfg.gains.wing_z_hz);
+        cfg.gains.wing_fz_weight = declare_parameter<double>("wing_fz_weight", cfg.gains.wing_fz_weight);
+        cfg.gains.wing_tilt_reg = declare_parameter<double>("wing_tilt_reg", cfg.gains.wing_tilt_reg);
+        cfg.gains.wing_fz_sat = declare_parameter<double>("wing_fz_sat", cfg.gains.wing_fz_sat);
+        if (law_check_wing(cfg)) {
+            RCLCPP_INFO(get_logger(), "Wing-borne vertical split ON: q %.0f -> %.0f Pa, mode %d, Fz weight %.2f, tilt reg %.2f.",
+                        cfg.gains.wing_q_lo, cfg.gains.wing_q_hi, cfg.gains.wing_mode, cfg.gains.wing_fz_weight,
+                        cfg.gains.wing_tilt_reg);
+        }
         controller_.configure(cfg);
         controller_.setHeadingWeight(heading_weight_);
         // law 1: the state-of-the-art baseline (indi_nca_controller.h, after Mancinelli et al.
@@ -211,6 +224,11 @@ public:
             bg.sta_lambda(2) *= declare_parameter<double>("b_sta_lam_z", 1.0);
             bg.sta_k1.head<2>() *= declare_parameter<double>("b_sta_k1_xy", 1.0);
             bg.sta_k2.head<2>() *= declare_parameter<double>("b_sta_k2_xy", 1.0);
+            // Our calibrated headroom given to the baseline: the headroom_* parameters above, the margins in its
+            // secondary objective (indi_nca_controller.h). false = the published form.
+            if (declare_parameter<bool>("b_headroom", false)) { bg.hr = cfg.headroom; }
+            bg.hr_weight = declare_parameter<double>("b_hr_weight", bg.hr_weight);
+            bg.hr_plan_hz = declare_parameter<double>("b_hr_plan_hz", bg.hr_plan_hz);
             baseline_.configure(cfg.model, cfg.dyn, cfg.air, bg, cfg.dt);
             if (law_ == 1) {
                 RCLCPP_INFO(get_logger(), "Law: unified INDI baseline (attitude as virtual actuator); outer loop %s "
@@ -218,6 +236,11 @@ public:
                             "differential-tilt weight %.3f.",
                             bg.outer_sta ? "OUR L1 (super-twisting)" : "published speed-level", bg.sta_lambda(0), bg.sta_k1(0),
                             bg.sta_k2(0), bg.sta_lambda(2), bg.kv_sched, 1e3 * bg.act_delay, bg.w_dtilt);
+                if (bg.hr.mode > 0) {
+                    RCLCPP_INFO(get_logger(), "Baseline WITH our calibrated headroom: mode %d, eps %.3f, kappa_min %.2f, "
+                                "score %d, weight %.1f, plan %.1f Hz.", bg.hr.mode, bg.hr.eps, bg.hr.kappa_min, bg.hr.score,
+                                bg.hr_weight, bg.hr_plan_hz);
+                }
             }
         }
 
@@ -531,10 +554,24 @@ private:
         for (int i = 0; i < 3; ++i) { a.push_back(a_r_(i)); }
         for (int i = 0; i < 4; ++i) { a.push_back(0.0); }
         a.push_back(1e-6 * static_cast<double>(odo_sample_us_));
-        for (int i = 0; i < 8; ++i) { a.push_back(0.0); }
+        {   // headroom fields, as publishDiagnostics (zero when the baseline flies without headroom)
+            const unified::Headroom &H = baseline_.headroom();
+            const Eigen::Vector3d &mg = baseline_.margins();
+            for (int i = 0; i < 3; ++i) { a.push_back(mg(i)); }
+            for (int i = 0; i < 3; ++i) { a.push_back(H.kappa(i)); }
+            int bits = 0;
+            for (int i = 0; i < 3; ++i) {
+                bits |= (H.violated(i) ? 1 : 0) << i;
+                bits |= (H.exceeded(i) ? 1 : 0) << (3 + i);
+                bits |= (H.shortfall(i) ? 1 : 0) << (6 + i);
+            }
+            a.push_back(bits);
+            a.push_back(H.planOk() ? 1.0 : 0.0);
+        }
         diag_pub_->publish(m);
     }
 
+    static bool law_check_wing(const unified::UnifiedConfig &c) { return c.gains.wing_q_hi > c.gains.wing_q_lo; }
     unified::UnifiedController controller_;
     unified::IndiNcaController baseline_;
     int law_ = 0;

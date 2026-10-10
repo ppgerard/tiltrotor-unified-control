@@ -231,6 +231,9 @@ public:
     void setMargins(bool on, double m_up, double m_back, double m_max) {
         use_margins_ = on; m_up_ = m_up; m_back_ = m_back; m_max_ = m_max;
     }
+    // Share of the LEGACY lift reserve still held (wing-borne vertical split, unified_controller.h); the
+    // calibrated margins arrive already scaled through setMargins. 1 = unchanged.
+    void setLiftReserveScale(double f) { lift_scale_ = std::clamp(f, 0.0, 1.0); }
     // The backward-stop angle in force this cycle (stop + yaw differential) [rad].
     double backAngle() const { return cfg_.tilt_back + yaw_margin_; }
     double thrustMax() const { return cfg_.thrust_max; }
@@ -295,6 +298,7 @@ public:
                 reserve_x_ *= std::clamp(1.0 - decel_ref_ / cfg_.reserve_decel_release, 0.0, 1.0);
             }
             reserve_z_ = std::clamp(cfg_.reserve_k * diag_.gust_force_std.z(), cfg_.reserve_min, cfg_.reserve_max);
+            if (lift_scale_ < 1.0) { reserve_z_ *= lift_scale_; }
         }
         if (use_margins_) { reserve_x_ = m_back_; reserve_z_ = m_up_; }
         diag_.reserve_x = reserve_x_;
@@ -728,6 +732,7 @@ private:
     bool initialised_ = false;
     double reserve_x_ = 0.0, reserve_z_ = 0.0, alpha_limit_ = 0.3;
     bool use_margins_ = false;
+    double lift_scale_ = 1.0;
     double m_up_ = 0.0, m_back_ = 0.0, m_max_ = 0.0;
     // Trust region (margin_attitude_budget): shadow solution and the residual's switches.
     Vec3 z0_ = Vec3::Zero(), res_prev_ = Vec3::Zero();

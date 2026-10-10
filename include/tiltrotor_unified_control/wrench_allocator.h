@@ -109,6 +109,7 @@ struct AllocatorWeights {
     Act move = (Act() << 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0).finished();
     // Exploration switches (defaults = shipped).
     bool invert_dynamics = true;   // false: command the solution directly; each actuator follows at its own lag
+    double fz_sat = 1.0;           // [N] an Fz residual beyond this counts as saturation
     int iterations = 3;            // Gauss-Newton iterations per cycle
 };
 
@@ -273,7 +274,7 @@ public:
         if (cpl && weights_.invert_dynamics) { cmd_(AIL_R) = -cmd_(AIL_L); }
         // A wrench the solution cannot reach is saturation too (anti-windup).
         const Vec6 res = tgt - totalWrench(model_, x_des_, v_air_b, omega_b).vec();
-        if (std::abs(res(2)) > 1.0) { saturated_ = true; sat_mask_ |= (1 << 10); }
+        if (std::abs(res(2)) > weights_.fz_sat) { saturated_ = true; sat_mask_ |= (1 << 10); }
         if (res.segment<3>(3).cwiseAbs().maxCoeff() > 0.15) { saturated_ = true; sat_mask_ |= (1 << 11); }
         residual_ = res;
         x_ = dyn_.step(x_, cmd_, dt_);

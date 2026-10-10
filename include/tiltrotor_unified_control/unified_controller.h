@@ -81,6 +81,31 @@ struct UnifiedGains {
     double handback_tau = 0.3;
     double handback_leak = 5.0;
     double handback_max = 0.3;
+    // WING-BORNE VERTICAL SPLIT. In hover the fast channel (tilt + thrust) owns the vertical force; in
+    // wing-borne flight the wing does, through the attitude: at 22 m/s a vertical gust of 1 m/s is ~17 N of
+    // wing lift, the rotors can only add lift by tilting up (which takes the forward thrust the speed needs)
+    // and can never shed it. Asked for it anyway, they flew the nacelles at 42-52 deg at 22 m/s with the
+    // elevator trimming the rotors' pitch-up, and lost 3-7 m in severe turbulence (Gazebo mc9s draw 11, every
+    // variant), where an allocation that keeps the nacelles at cruise and takes lift through pitch held 0.6 m.
+    // Share s of wing-borne flight: 0 below wing_q_lo, 1 above wing_q_hi (dynamic pressure of the planned
+    // speed, as for the tail rotor). What it moves, by bit of wing_mode:
+    //   1  the rotors hold no lift margin (calibrated m_up and the legacy reserve scaled by 1 - s);
+    //   2  the body-z part of the feedback the configuration's input low-pass has not passed yet goes to the
+    //      attitude now (wing_z_hz > 0: through that low-pass instead of none);
+    //   4  the allocator stops chasing body-z force with the rotors: its Fz row weight falls to
+    //      wing_fz_weight of its value, the nacelles are held toward the PLANNED propulsive direction
+    //      (regularisation + wing_tilt_reg), and an Fz residual is not saturation -- it is the attitude's
+    //      and reaches it through the hand-back.
+    // Holding the PLANNED body-z force in the allocator instead was tried first and failed even in still
+    // air (22 m/s: 4 m RMS): the plan prices free-stream aerodynamics, so the wing's wake lift was nobody's.
+    // hi <= lo: off (the previous law, bit-exact).
+    double wing_q_lo = 0.0;   // [Pa]
+    double wing_q_hi = 0.0;   // [Pa]
+    int wing_mode = 7;
+    double wing_z_hz = 0.0;   // [Hz]
+    double wing_fz_weight = 0.1;
+    double wing_tilt_reg = 1.0;
+    double wing_fz_sat = 1e9;   // [N] Fz residual counted as saturation when wing-borne
     double yaw_deficit_free = 0.03;              // yaw shortfall tolerated before yielding [N m]
     double yaw_yield_gain = 4.0;                 // heading yield rate per N m of shortfall [rad/s]
     double yaw_return_rate = 0.05;               // heading return rate once yaw can be held [rad/s]
@@ -141,6 +166,7 @@ struct UnifiedDiagnostics {
     Vec3 hr_margin = Vec3::Zero(), hr_kappa = Vec3::Zero();
     int hr_viol = 0;
     bool hr_plan_ok = false;
+    double wing_share = 0.0;   // wing-borne vertical split, 0 (rotors) .. 1 (attitude)
 };
 
 class UnifiedController {
@@ -337,6 +363,15 @@ public:
             F_dir1_ = F_dir2_ = F_req;
         }
 
+        // ---- Wing-borne vertical split (see UnifiedGains) ----
+        double s_w = 0.0;
+        if (g.wing_q_hi > g.wing_q_lo) {
+            const double v_plan_w = v_r_.norm();
+            const double q_w = 0.5 * m.rho * std::min(v_air_b.squaredNorm(), v_plan_w * v_plan_w);
+            s_w = std::clamp((q_w - g.wing_q_lo) / (g.wing_q_hi - g.wing_q_lo), 0.0, 1.0);
+        }
+        diag_.wing_share = s_w;
+
         // ---- L2: configuration on the low-passed demand ----
         const double ac = 1.0 - std::exp(-dt * 2.0 * M_PI * g.config_input_hz);
         // The reference feedforward m (a_r + g e3) is smooth by construction
@@ -370,6 +405,19 @@ public:
             handback_.setZero();
         }
         F_cfg_lp_ = F_ff + F_fb_lp_ + handback_;
+        if (s_w > 0.0 && (g.wing_mode & 2)) {
+            // The vertical (body z) part of the feedback the input low-pass has not passed yet goes to the
+            // attitude now: in wing-borne flight the attitude IS the vertical force actuator.
+            const Vec3 nz = R_.col(2);
+            double dz = ((F_req - F_ff) - F_fb_lp_).dot(nz);
+            if (g.wing_z_hz > 0.0) {
+                wz_lp_ += (1.0 - std::exp(-dt * 2.0 * M_PI * g.wing_z_hz)) * (dz - wz_lp_);
+                dz = wz_lp_;
+            }
+            F_cfg_lp_ += s_w * dz * nz;
+        } else {
+            wz_lp_ = 0.0;
+        }
         v_air_lp_ += ac * (v_air_W - v_air_lp_);
         Mat3 sigma = air_.gustCovariance();
         if (g.gust_from_dob) {
@@ -444,12 +492,16 @@ public:
             S2 << Cb(0, 0), Cb(0, 2), Cb(2, 0), Cb(2, 2);
             headroom_.setShape(S2);
         }
+        // In wing-borne flight the rotors are not asked for vertical force (split above), so they hold no
+        // lift margin: one with the rotors carrying lift at speed is what tilted the nacelles off cruise.
+        const double lift_keep = (g.wing_mode & 1) ? 1.0 - s_w : 1.0;
+        solver_.setLiftReserveScale(lift_keep);
         if (cfg_.headroom.mode > 0) {
             const Vec3 &Fpl = solver_.diagnostics().F_p;
             const Eigen::Vector2d F2(Fpl.x(), Fpl.z());
             const double bk = solver_.backAngle();
-            solver_.setMargins(true, headroom_.margin(Headroom::kUp, F2, bk), headroom_.margin(Headroom::kBack, F2, bk),
-                               headroom_.margin(Headroom::kMax, F2, bk));
+            solver_.setMargins(true, lift_keep * headroom_.margin(Headroom::kUp, F2, bk),
+                               headroom_.margin(Headroom::kBack, F2, bk), headroom_.margin(Headroom::kMax, F2, bk));
         }
         const Mat3 R_d = solver_.solve(F_cfg_lp_, v_air_lp_, sigma, x_act, psi_r_ + heading_offset_, hw,
                                        dt, &R_);
@@ -546,8 +598,13 @@ public:
                 bits |= (solver_.diagnostics().trust_active ? 1 : 0) << 9;
                 diag_.hr_viol = bits;
             }
-            const double gamma = std::clamp(std::atan2(Fp_now.x(), std::max(Fp_now.z(), 0.1)),
-                                            m.tilt_min, m.tilt_max);
+            double gamma = std::clamp(std::atan2(Fp_now.x(), std::max(Fp_now.z(), 0.1)),
+                                      m.tilt_min, m.tilt_max);
+            if (s_w > 0.0 && (g.wing_mode & 4)) {   // wing-borne: toward the PLANNED propulsive direction
+                const Vec3 &Fpl = solver_.diagnostics().F_p;
+                const double g_plan = std::clamp(std::atan2(Fpl.x(), std::max(Fpl.z(), 0.1)), m.tilt_min, m.tilt_max);
+                gamma = (1.0 - s_w) * gamma + s_w * g_plan;
+            }
             Act pref = Act::Zero();
             for (int i = 0; i < 3; ++i) { pref(i) = m.rotors[i].w_min; }
             pref(CHI0) = pref(CHI1) = gamma;
@@ -571,6 +628,12 @@ public:
         const double q = 0.5 * m.rho * std::min(v_air_b.squaredNorm(), v_plan * v_plan);
         const double reserve_hold = std::clamp(solver_.diagnostics().reserve_z / g.tail_reserve_n, 0.0, 1.0);
         aw.reg(W2) = cfg_.alloc.reg(W2) + 0.05 * std::min(1.0, q / g.tail_off_q) * (1.0 - reserve_hold);
+        if (s_w > 0.0 && (g.wing_mode & 4)) {
+            aw.wrench(2) *= 1.0 - s_w * (1.0 - g.wing_fz_weight);
+            aw.reg(CHI0) += s_w * g.wing_tilt_reg;
+            aw.reg(CHI1) += s_w * g.wing_tilt_reg;
+            aw.fz_sat = cfg_.alloc.fz_sat + s_w * g.wing_fz_sat;
+        }
         alloc_.setWeights(aw);
         const Act &cmd = alloc_.step(target, v_air_b, omega_);
         diag_.alloc_saturated = alloc_.saturated();
@@ -622,6 +685,7 @@ private:
     Vec3 F_dir1_ = Vec3::Zero(), F_dir2_ = Vec3::Zero();
     Vec3 F_cfg_lp_ = Vec3::Zero(), F_fb_lp_ = Vec3::Zero(), v_air_lp_ = Vec3::Zero();
     Vec3 handback_ = Vec3::Zero();
+    double wz_lp_ = 0.0;
     Vec3 tau_prev_ = Vec3::Zero();
     double mz_lp_ = 0.0;
     double yaw_deficit_ = 0.0;
