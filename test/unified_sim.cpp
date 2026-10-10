@@ -71,7 +71,7 @@ struct Options {
     double dump_t0 = -1, dump_t1 = -1;
     std::string wv;
     double rmax = -1, rk = -1, tailres = -1, rmin = -1, hb = -1, wbeta = -1, walpha = -1, yfade = -1, bspeed = -1; int coordp = -1; int ydec = -1; double ydd = -1, ydh = -1, yds = -1;
-    double wqlo = 0.0, wqhi = 0.0, wzhz = 0.0, wfz = -1, wtreg = -1, wfzsat = -1; int wmode = -1;   // wing-borne vertical split
+    double wqlo = 0.0, wqhi = 0.0, wzhz = 0.0, wfz = -1, wtreg = -1, wfzsat = -1, wkeep = -1, wglo = 0.0, wghi = 0.0, whb = 0.0, wpbw = 1.0; int wmode = -1;   // wing-borne vertical split
     double sigma_fixed = -1;
     double qw = -1, qwz = -1, p0w = -1;   // wind estimator process noise and initial std
     int ebias = -1, ekt = -1; double p0kt = -1;
@@ -152,6 +152,11 @@ Options parse(int argc, char **argv) {
         else if (k == "wfz") { o.wfz = std::stod(v); }
         else if (k == "wtreg") { o.wtreg = std::stod(v); }
         else if (k == "wfzsat") { o.wfzsat = std::stod(v); }
+        else if (k == "wkeep") { o.wkeep = std::stod(v); }
+        else if (k == "wglo") { o.wglo = std::stod(v); }
+        else if (k == "whb") { o.whb = std::stod(v); }
+        else if (k == "wpbw") { o.wpbw = std::stod(v); }
+        else if (k == "wghi") { o.wghi = std::stod(v); }
         else if (k == "wbeta") { o.wbeta = std::stod(v); }
         else if (k == "walpha") { o.walpha = std::stod(v); }
         else if (k == "yfade") { o.yfade = std::stod(v); }
@@ -429,6 +434,9 @@ int main(int argc, char **argv) {
     if (o.wfz >= 0) { cfg.gains.wing_fz_weight = o.wfz; }
     if (o.wtreg >= 0) { cfg.gains.wing_tilt_reg = o.wtreg; }
     if (o.wfzsat >= 0) { cfg.gains.wing_fz_sat = o.wfzsat; }
+    if (o.wkeep >= 0) { cfg.gains.wing_lift_keep = o.wkeep; }
+    cfg.gains.wing_gust_lo = o.wglo; cfg.gains.wing_gust_hi = o.wghi;
+    cfg.gains.wing_hb_tau = o.whb; cfg.gains.wing_pitch_bw = o.wpbw;
     if (o.wbeta >= 0) { cfg.config.w_beta = o.wbeta; }
     if (o.walpha >= 0) { cfg.config.w_alpha = o.walpha; }
     if (o.yfade >= 0) { cfg.config.yaw_margin_fade_q = o.yfade; }
@@ -605,7 +613,7 @@ int main(int argc, char **argv) {
     if (csv) {
         std::fprintf(csv, "t,seg,x,y,z,xr,yr,zr,vx,vy,vz,vxr,vyr,vzr,roll,pitch,yaw,roll_d,pitch_d,yaw_d,"
                           "w0,w1,w2,chi0,chi1,ail_l,ail_r,elev,rud,airspeed,alpha,beta,"
-                          "wind_x,wind_y,wind_z,west_x,west_y,west_z,rx,rz,fpx,fpy,fpz,gx,gz,sat,mz,ymargin,hw,fcx,fcy,fcz,fdx,fdy,fdz,tdz,hoff,frx,fry,frz,rsx,rsy,rsz,rmx,rmy,rmz,sx,sy,sz,wsx,wsy,wsz,Pxx,Pzz,Sxx,Szz,bx,by,bz,kt,hmu,hmb,hmm,hku,hkb,hkm,hviol,hok,kap,gc,fix,fiy,fiz,rmsat\n");
+                          "wind_x,wind_y,wind_z,west_x,west_y,west_z,rx,rz,fpx,fpy,fpz,gx,gz,sat,mz,ymargin,hw,fcx,fcy,fcz,fdx,fdy,fdz,tdz,hoff,frx,fry,frz,rsx,rsy,rsz,rmx,rmy,rmz,sx,sy,sz,wsx,wsy,wsz,Pxx,Pzz,Sxx,Szz,bx,by,bz,kt,hmu,hmb,hmm,hku,hkb,hkm,hviol,hok,kap,gc,fix,fiy,fiz,rmsat,gwe\n");
     }
 
     std::map<int, SegStats> stats;
@@ -748,7 +756,7 @@ int main(int argc, char **argv) {
             const Vec3 wt = P.wind();
             std::fprintf(csv, "%.2f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
                               "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
-                              "%.2f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.4f,%.3f,%.3f,%.3f,%.3f,%d\n",
+                              "%.2f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.4f,%.3f,%.3f,%.3f,%.3f,%d,%.3f\n",
                          t, r.segment, P.p.x(), P.p.y(), P.p.z(), r.p.x(), r.p.y(), r.p.z(),
                          P.v.x(), P.v.y(), P.v.z(), r.v.x(), r.v.y(), r.v.z(),
                          eul(0), eul(1), eul(2), ed(0), ed(1), ed(2),
@@ -773,7 +781,8 @@ int main(int argc, char **argv) {
                          C.diagnostics().hr_kappa(0), C.diagnostics().hr_kappa(1), C.diagnostics().hr_kappa(2),
                          C.diagnostics().hr_viol, C.diagnostics().hr_plan_ok ? 1 : 0,
                          G.kappa(), G.feasibilityCorrection(), C.diagnostics().F_infeasible_W.x(), C.diagnostics().F_infeasible_W.y(),
-                         C.diagnostics().F_infeasible_W.z(), (C.allocator().saturationMask() >> 9) & 7);
+                         C.diagnostics().F_infeasible_W.z(), (C.allocator().saturationMask() >> 9) & 7,
+                         C.diagnostics().gust_w_est);
         }
         {
             const double pe = pathError(P.p, G.tau());

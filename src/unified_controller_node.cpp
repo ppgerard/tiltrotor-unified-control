@@ -189,10 +189,18 @@ public:
         cfg.gains.wing_fz_weight = declare_parameter<double>("wing_fz_weight", cfg.gains.wing_fz_weight);
         cfg.gains.wing_tilt_reg = declare_parameter<double>("wing_tilt_reg", cfg.gains.wing_tilt_reg);
         cfg.gains.wing_fz_sat = declare_parameter<double>("wing_fz_sat", cfg.gains.wing_fz_sat);
+        cfg.gains.wing_lift_keep = declare_parameter<double>("wing_lift_keep", cfg.gains.wing_lift_keep);
+        cfg.gains.wing_gust_lo = declare_parameter<double>("wing_gust_lo", cfg.gains.wing_gust_lo);
+        cfg.gains.wing_gust_hi = declare_parameter<double>("wing_gust_hi", cfg.gains.wing_gust_hi);
+        cfg.gains.wing_scla = declare_parameter<double>("wing_scla", cfg.gains.wing_scla);
+        cfg.gains.wing_hb_tau = declare_parameter<double>("wing_hb_tau", cfg.gains.wing_hb_tau);
+        cfg.gains.wing_pitch_bw = declare_parameter<double>("wing_pitch_bw", cfg.gains.wing_pitch_bw);
         if (law_check_wing(cfg)) {
-            RCLCPP_INFO(get_logger(), "Wing-borne vertical split ON: q %.0f -> %.0f Pa, mode %d, Fz weight %.2f, tilt reg %.2f.",
+            RCLCPP_INFO(get_logger(), "Wing-borne vertical split ON: q %.0f -> %.0f Pa, mode %d, Fz weight %.2f, tilt reg %.2f, "
+                        "lift reserve kept %.2f, gust-scheduled %.2f -> %.2f, pitch bandwidth x%.2f, hand-back %.2f s.",
                         cfg.gains.wing_q_lo, cfg.gains.wing_q_hi, cfg.gains.wing_mode, cfg.gains.wing_fz_weight,
-                        cfg.gains.wing_tilt_reg);
+                        cfg.gains.wing_tilt_reg, cfg.gains.wing_lift_keep, cfg.gains.wing_gust_lo, cfg.gains.wing_gust_hi,
+                        cfg.gains.wing_pitch_bw, cfg.gains.wing_hb_tau);
         }
         controller_.configure(cfg);
         controller_.setHeadingWeight(heading_weight_);
@@ -487,12 +495,13 @@ private:
     //  57-59 a_r | 60-62 Fp (config) | 63 heading offset
     //  64 odometry timestamp_sample [s, PX4 clock] (for time-aligned groundtruth)
     //  65-67 headroom margins (up, back, max) [N] | 68-70 their scales kappa | 71 violation bits | 72 plan inside
+    //  73 vertical gust intensity seen through the wing [m/s] | 74 wing-borne share of the vertical split
     void publishDiagnostics(const unified::Act &cmd) {
         const auto &d = controller_.diagnostics();
         const auto &cd = controller_.configDiagnostics();
         std_msgs::msg::Float64MultiArray m;
         auto &a = m.data;
-        a.reserve(73);
+        a.reserve(75);
         a.push_back(now().seconds());
         for (int i = 0; i < 3; ++i) { a.push_back(p_(i)); }
         for (int i = 0; i < 3; ++i) { a.push_back(v_(i)); }
@@ -525,6 +534,8 @@ private:
         for (int i = 0; i < 3; ++i) { a.push_back(d.hr_kappa(i)); }
         a.push_back(d.hr_viol);
         a.push_back(d.hr_plan_ok ? 1.0 : 0.0);
+        a.push_back(d.gust_w_est);
+        a.push_back(d.wing_share);
         diag_pub_->publish(m);
     }
 
@@ -568,6 +579,8 @@ private:
             a.push_back(bits);
             a.push_back(H.planOk() ? 1.0 : 0.0);
         }
+        a.push_back(0.0);   // gust estimate / wing share: not in the baseline
+        a.push_back(0.0);
         diag_pub_->publish(m);
     }
 

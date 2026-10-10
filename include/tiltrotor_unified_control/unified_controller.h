@@ -96,6 +96,11 @@ struct UnifiedGains {
     //      wing_fz_weight of its value, the nacelles are held toward the PLANNED propulsive direction
     //      (regularisation + wing_tilt_reg), and an Fz residual is not saturation -- it is the attitude's
     //      and reaches it through the hand-back.
+    //   8  the headroom measures the vertical deviation the fast channel is still ASKED for: its body-z
+    //      part scaled by the allocator's remaining Fz share, 1 - s (1 - wing_fz_weight). Without it the
+    //      lift margin is sized on the wing's whole gust response, which bit 4 hands to the attitude, and
+    //      sat at its 10 N cap in every cruise (nacelles ~45 deg at 22 m/s).
+    // With bit 1, wing_lift_keep is the fraction of the lift margin kept when fully wing-borne (0: none).
     // Holding the PLANNED body-z force in the allocator instead was tried first and failed even in still
     // air (22 m/s: 4 m RMS): the plan prices free-stream aerodynamics, so the wing's wake lift was nobody's.
     // hi <= lo: off (the previous law, bit-exact).
@@ -106,6 +111,23 @@ struct UnifiedGains {
     double wing_fz_weight = 0.1;
     double wing_tilt_reg = 1.0;
     double wing_fz_sat = 1e9;   // [N] Fz residual counted as saturation when wing-borne
+    double wing_lift_keep = 0.0;
+    // GUST-SCHEDULED lift reserve (with bit 1): when fully wing-borne the rotors keep the lift margin only in
+    // rough air -- the share kept rises from 0 at an estimated vertical gust intensity of wing_gust_lo to 1 at
+    // wing_gust_hi [m/s]. The intensity is the force observer's high-passed vertical force (the gust force the
+    // airframe actually felt, C_F) over the wing's gust admittance 0.5 rho V (S CLa)_wing. hi <= lo: off.
+    double wing_gust_lo = 0.0, wing_gust_hi = 0.0;
+    double wing_scla = 1.2547;   // wing area x lift slope [m^2/rad] (4 panels x 0.066 m^2 x 4.75)
+    // The vertical channel at 90 deg is the attitude, and two things limited it (fast_c, 3 m/s + sigma 0.7:
+    // cruise vertical error 2.8 -> 6.8 cm against the partly tilted design). (1) The hand-back integrates the
+    // allocator's unmet body-z force, which -- once bit 2 routes the fast vertical demand to the attitude -- is
+    // mostly the attitude's own lag: the same force counted twice (configuration demand std 4.6 N against the
+    // law's 3.1 N). wing_hb_tau > 0: the hand-back time constant when fully wing-borne, so it only reconciles
+    // the steady model mismatch it exists for. (2) Pitch lagged its reference by 120 ms; at speed the elevator
+    // has the authority for more. wing_pitch_bw > 1: the pitch loop's natural frequency scaled by it when fully
+    // wing-borne (K_R_y x bw^2, K_W_y x bw). Both 0/1: off.
+    double wing_hb_tau = 0.0;   // [s]
+    double wing_pitch_bw = 1.0;
     double yaw_deficit_free = 0.03;              // yaw shortfall tolerated before yielding [N m]
     double yaw_yield_gain = 4.0;                 // heading yield rate per N m of shortfall [rad/s]
     double yaw_return_rate = 0.05;               // heading return rate once yaw can be held [rad/s]
@@ -167,6 +189,7 @@ struct UnifiedDiagnostics {
     int hr_viol = 0;
     bool hr_plan_ok = false;
     double wing_share = 0.0;   // wing-borne vertical split, 0 (rotors) .. 1 (attitude)
+    double gust_w_est = 0.0;   // vertical gust intensity seen through the wing [m/s]
 };
 
 class UnifiedController {
@@ -392,13 +415,15 @@ public:
         // without it: a steady -0.3..-0.8 N of lift excess in cruise, -2.7 N
         // while accelerating (the wing outgrowing the attitude), corrected
         // only by the slow outer integral -- a 68 cm balloon.
+        const double hb_tau = (s_w > 0.0 && g.wing_hb_tau > 0.0)
+                                  ? g.handback_tau + s_w * (g.wing_hb_tau - g.handback_tau) : g.handback_tau;
         if (g.handback_tau > 0.0 && !grounded_) {
             // Body z only: the lift the fast channel cannot shed (or add). The
             // body-y side force can never be made fast -- rolling into it is
             // already this layer's job -- and handing it back double-counted
             // it and over-rolled (hover 1.5 -> 3.6 cm).
             const Vec3 unmet_W = R_.col(2) * alloc_.residual()(2);
-            handback_ += dt * (unmet_W / g.handback_tau - handback_ / g.handback_leak);
+            handback_ += dt * (unmet_W / hb_tau - handback_ / g.handback_leak);
             const double hmax = g.handback_max * m.mass * m.gravity;
             if (handback_.norm() > hmax) { handback_ *= hmax / handback_.norm(); }
         } else {
@@ -494,7 +519,16 @@ public:
         }
         // In wing-borne flight the rotors are not asked for vertical force (split above), so they hold no
         // lift margin: one with the rotors carrying lift at speed is what tilted the nacelles off cruise.
-        const double lift_keep = (g.wing_mode & 1) ? 1.0 - s_w : 1.0;
+        double keep = g.wing_lift_keep;
+        {
+            const double V = std::max(v_air_b.norm(), 5.0);
+            const double sw = std::sqrt(std::max(C_F_(2, 2), 0.0)) / (0.5 * m.rho * V * g.wing_scla);
+            diag_.gust_w_est = sw;
+            if (g.wing_gust_hi > g.wing_gust_lo) {
+                keep = std::max(keep, std::clamp((sw - g.wing_gust_lo) / (g.wing_gust_hi - g.wing_gust_lo), 0.0, 1.0));
+            }
+        }
+        const double lift_keep = (g.wing_mode & 1) ? 1.0 - s_w * (1.0 - keep) : 1.0;
         solver_.setLiftReserveScale(lift_keep);
         if (cfg_.headroom.mode > 0) {
             const Vec3 &Fpl = solver_.diagnostics().F_p;
@@ -531,16 +565,21 @@ public:
         const Vec3 e_R(eRm(2, 1), eRm(0, 2), eRm(1, 0));
         const Vec3 omega_ref_b = R_.transpose() * R_d * omega_ref_f_;
         const Vec3 e_W = omega_ - omega_ref_b;
-        Vec3 nu = -g.K_R.cwiseProduct(e_R) - g.K_W.cwiseProduct(e_W);
+        Vec3 K_R = g.K_R, K_W = g.K_W;
+        if (s_w > 0.0 && g.wing_pitch_bw > 1.0) {
+            K_R(1) *= 1.0 + s_w * (g.wing_pitch_bw * g.wing_pitch_bw - 1.0);
+            K_W(1) *= 1.0 + s_w * (g.wing_pitch_bw - 1.0);
+        }
+        Vec3 nu = -K_R.cwiseProduct(e_R) - K_W.cwiseProduct(e_W);
         if (g.att_law != 0) {
-            const Vec3 lam_R = g.K_R.cwiseQuotient(g.K_W);
+            const Vec3 lam_R = K_R.cwiseQuotient(K_W);
             const Vec3 s_R = e_W + lam_R.cwiseProduct(e_R);
             if (grounded_) { w_R_.setZero(); }
             px4_offboard::StaGains gr;
             gr.k1 = g.k1_R; gr.k2 = g.k2_R;
             const bool msat = (alloc_.saturationMask() & (1 << 11)) != 0;
             const Vec3 u_R = px4_offboard::staReachingStep(s_R, w_R_, gr, g.sta_R_limit, msat, dt);
-            nu = (g.att_law == 1) ? Vec3(-g.K_W.cwiseProduct(s_R) + u_R)
+            nu = (g.att_law == 1) ? Vec3(-K_W.cwiseProduct(s_R) + u_R)
                                   : Vec3(-lam_R.cwiseProduct(e_W) + u_R);
         }
         const Vec3 tau_req = m.inertia * nu + omega_.cross(m.inertia * omega_) -
@@ -575,7 +614,12 @@ public:
             // Headroom statistics: the fast channel's demand against the plan.
             if (!grounded_) {
                 const Vec3 &Fpl = solver_.diagnostics().F_p;
-                headroom_.update(Eigen::Vector2d(Fpl.x(), Fpl.z()), Eigen::Vector2d(Fp_now.x(), Fp_now.z()),
+                double z_dem = Fp_now.z();
+                if (s_w > 0.0 && (g.wing_mode & 8)) {   // only the vertical deviation the fast channel is asked for
+                    const double r_z = 1.0 - s_w * (1.0 - g.wing_fz_weight);
+                    z_dem = Fpl.z() + r_z * (Fp_now.z() - Fpl.z());
+                }
+                headroom_.update(Eigen::Vector2d(Fpl.x(), Fpl.z()), Eigen::Vector2d(Fp_now.x(), z_dem),
                                  solver_.backAngle(), solver_.thrustMax(), dt);
             }
             {
