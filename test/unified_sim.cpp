@@ -48,7 +48,8 @@ namespace {
 double g_ptau = -1.0, g_pservo = -1.0;   // overrides of the drawn actuator-lag multipliers
 // Single-parameter perturbations of the NOMINAL plant (plant=0), for isolation.
 double g_pmass = 1, g_pin = 1, g_pct = 1, g_pcla = 1, g_pcp = 0, g_pcda = 1, g_pcd0 = 1, g_pelev = 1;
-int g_pfault_rotor = -1; double g_pfault = 1.0;   // one rotor's thrust coefficient scaled (distribution shift)
+int g_pfault_rotor = -1; double g_pfault = 1.0;
+bool g_pthesis = false, g_cthesis = false;   // plant / controller model: the thesis plant (v1)   // one rotor's thrust coefficient scaled (distribution shift)
 
 struct Options {
     std::string scenario = "hover";
@@ -118,6 +119,8 @@ Options parse(int argc, char **argv) {
         }
         else if (k == "seed") { o.seed = std::stoul(v); }
         else if (k == "plant") { o.plant_seed = std::stoul(v); }
+        else if (k == "pplant") { g_pthesis = (v == "thesis"); }
+        else if (k == "cplant") { g_cthesis = (v == "thesis"); }
         else if (k == "reserve") { o.reserve = std::stoi(v) != 0; }
         else if (k == "direct") { o.direct = std::stoi(v) != 0; }
         else if (k == "sigma_known") { o.sigma_known = std::stoi(v) != 0; }
@@ -293,9 +296,9 @@ Options parse(int argc, char **argv) {
 // The plant: the nominal model with each uncertain parameter drawn uniformly
 // in a bound (the Monte-Carlo campaign's ranges where they exist).
 VehicleModel perturbedPlant(unsigned seed, ActuatorDynamics *dyn, double cdax) {
-    VehicleModel m = makeT2Model();
+    VehicleModel m = g_pthesis ? makeT2ModelThesis() : makeT2Model();
     if (cdax >= 0.0) { m.cdA.x() = cdax; }
-    *dyn = ActuatorDynamics::t2(m);
+    *dyn = ActuatorDynamics::t2(m, g_pthesis ? 0.010 : 0.030);
     if (seed == 0) {
         m.mass *= g_pmass;
         m.inertia *= g_pin;
@@ -416,6 +419,7 @@ int main(int argc, char **argv) {
     P.x.head<3>().setConstant(w_h);
 
     UnifiedConfig cfg;
+    if (g_cthesis) { cfg.model = makeT2ModelThesis(); cfg.dyn = ActuatorDynamics::t2(cfg.model, 0.010); }
     cfg.dt = dt_ctl;
     cfg.state_delay = o.cdelay >= 0 ? o.cdelay : 0.010 * o.sdelay;   // the odometry delay below
     cfg.direct_force = o.direct;

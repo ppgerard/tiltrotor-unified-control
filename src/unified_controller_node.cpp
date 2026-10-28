@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -95,6 +96,17 @@ public:
         // CA_ROTOR2_KM is NEGATIVE (tail spins CW) where the model's tail spins CCW --
         // confirm every spin on the bench before flying this law (a wrong sign flips the
         // yaw allocation; it is what spun the aircraft on log_20).
+        // Which simulator plant the model describes: "v3" (current) or "thesis" (plant v1,
+        // the mcthesis* Monte-Carlo: no aero moments, dead surfaces, cdA_x 0.045, relay servo).
+        const std::string plant = declare_parameter<std::string>("model_plant", "v3");
+        double servo_tau = 0.030;
+        if (plant == "thesis") {
+            cfg.model = unified::makeT2ModelThesis();
+            servo_tau = declare_parameter<double>("model_servo_tau", 0.010);
+        } else if (plant != "v3") {
+            throw std::invalid_argument("model_plant must be v3 or thesis, got " + plant);
+        }
+        RCLCPP_INFO(get_logger(), "Model plant: %s (servo tau %.3f s)", plant.c_str(), servo_tau);
         cfg.model.mass = declare_parameter<double>("model_mass", cfg.model.mass);
         {
             const double tmin = declare_parameter<double>("model_tilt_min_deg", cfg.model.tilt_min * 180.0 / M_PI);
@@ -104,7 +116,7 @@ public:
             for (const auto &r : cfg.model.rotors) { spin0.push_back(r.spin); }
             const std::vector<double> spin = declare_parameter<std::vector<double>>("rotor_spin", spin0);
             for (size_t i = 0; i < 3 && i < spin.size(); ++i) { cfg.model.rotors[i].spin = (spin[i] >= 0.0) ? 1.0 : -1.0; }
-            cfg.dyn = unified::ActuatorDynamics::t2(cfg.model);
+            cfg.dyn = unified::ActuatorDynamics::t2(cfg.model, servo_tau);
         }
         cfg.state_delay = declare_parameter<double>("state_delay", 0.01);
         cfg.act_delay = 1e-3 * declare_parameter<double>("act_delay_ms", 0.0);   // command -> actuator transport delay

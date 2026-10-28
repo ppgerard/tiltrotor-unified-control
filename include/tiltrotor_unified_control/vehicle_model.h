@@ -316,6 +316,28 @@ inline VehicleModel makeT2Model() {
     return m;
 }
 
+// ---- The THESIS plant (plant v1, the mcthesis* campaigns) -----------------------
+// Same airframe, rotors and mass properties; the BodyAero block of
+// model.sdf.pristine.plantv1 with the 5c2ebe3 plugin build: per-axis drag
+// (0.045, 0.178, 0.100) at the CoM, two wing halves, elevator (a0 -0.2) and
+// rudder ALL at cp 0 (no aerodynamic moments), no control joints (the surfaces
+// do nothing), no slipstream, no propeller inflow law, flat plate cd90 2.0.
+inline VehicleModel makeT2ModelThesis() {
+    VehicleModel m = makeT2Model();
+    m.cdA = Vec3(0.045, 0.178, 0.100);
+    m.cp_drag = {Vec3::Zero(), Vec3::Zero(), Vec3::Zero()};
+    m.inflow = false;
+    auto plate = [](double area, double a0, Vec3 up, double cd0, double ar) {
+        Surface s = makeSurface(area, a0, Vec3::Zero(), up, cd0, ar);
+        s.cd90 = 2.0;
+        return s;
+    };
+    const double a0 = 0.05984281113;
+    m.surfaces = {plate(0.132, a0, Vec3::UnitZ(), 0.03, 5.45), plate(0.132, a0, Vec3::UnitZ(), 0.03, 5.45),
+                  plate(0.0247, -0.2, Vec3::UnitZ(), 0.02, 4.0), plate(0.0185, 0.0, Vec3::UnitY(), 0.02, 2.4)};
+    return m;
+}
+
 }  // namespace unified
 
 #endif  // PX4_OFFBOARD_UNIFIED_VEHICLE_MODEL_H

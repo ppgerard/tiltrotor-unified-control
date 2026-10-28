@@ -36,14 +36,16 @@ using Vec6 = Eigen::Matrix<double, 6, 1>;
 // actuator. Rotors spin down slower than they spin up.
 struct ActuatorDynamics {
     Act tau_up, tau_down, rate_max, lo, hi;
-    static ActuatorDynamics t2(const VehicleModel &m) {
+    // servo_tau: the tilt servo's time constant (plant v2+ 30 ms; the thesis plant's
+    // joint is a stiff relay that reaches its command within a cycle).
+    static ActuatorDynamics t2(const VehicleModel &m, double servo_tau = 0.030) {
         ActuatorDynamics d;
         for (int i = 0; i < 3; ++i) {
             d.tau_up(i) = 0.036; d.tau_down(i) = 0.072; d.rate_max(i) = 1e9;
             d.lo(i) = m.rotors[i].w_min; d.hi(i) = m.rotors[i].w_max;
         }
         for (int i = CHI0; i <= CHI1; ++i) {
-            d.tau_up(i) = d.tau_down(i) = 0.030;
+            d.tau_up(i) = d.tau_down(i) = servo_tau;
             d.rate_max(i) = 600.0 * M_PI / 180.0;   // the real servo
             d.lo(i) = m.tilt_min; d.hi(i) = m.tilt_max;
         }
