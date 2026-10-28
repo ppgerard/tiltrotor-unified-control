@@ -395,7 +395,10 @@ private:
             }
         }
         if (landed_) {
-            if (p_r_.z() > p_.z() + 0.1) {
+            // Leave idle when the reference climbs: either its position is above the body or it
+            // commands a climb rate. The landing guidance re-anchors its Phase 1 position reference
+            // to the vehicle every cycle, so there only the velocity says the climb has started.
+            if (p_r_.z() > p_.z() + 0.1 || v_r_.z() > 0.2) {
                 landed_ = false;
                 RCLCPP_INFO(get_logger(), "Reference above the body: leaving idle.");
             } else {
