@@ -100,6 +100,11 @@ struct UnifiedGains {
     //      part scaled by the allocator's remaining Fz share, 1 - s (1 - wing_fz_weight). Without it the
     //      lift margin is sized on the wing's whole gust response, which bit 4 hands to the attitude, and
     //      sat at its 10 N cap in every cruise (nacelles ~45 deg at 22 m/s).
+    //  16  (with 1) the headroom measures the vertical deviation on the rotors' DESIGNATED share, the kept
+    //      lift fraction 1 - s (1 - keep), and the lift margin carries no separate kept-fraction factor: the
+    //      calibrated statistic and the margin then describe the same request. Without it the statistics
+    //      count the whole vertical demand the attitude now serves (Gazebo mc10, >= 10 m/s: lift
+    //      "violations" 22 %, thrust-bound exceedance 2.96 %, kappa near its clip, shortfall 47-58 %).
     // With bit 1, wing_lift_keep is the fraction of the lift margin kept when fully wing-borne (0: none).
     // Holding the PLANNED body-z force in the allocator instead was tried first and failed even in still
     // air (22 m/s: 4 m RMS): the plan prices free-stream aerodynamics, so the wing's wake lift was nobody's.
@@ -534,7 +539,8 @@ public:
             const Vec3 &Fpl = solver_.diagnostics().F_p;
             const Eigen::Vector2d F2(Fpl.x(), Fpl.z());
             const double bk = solver_.backAngle();
-            solver_.setMargins(true, lift_keep * headroom_.margin(Headroom::kUp, F2, bk),
+            const double up_scale = (g.wing_mode & 16) ? 1.0 : lift_keep;   // bit 16: already in the shape
+            solver_.setMargins(true, up_scale * headroom_.margin(Headroom::kUp, F2, bk),
                                headroom_.margin(Headroom::kBack, F2, bk), headroom_.margin(Headroom::kMax, F2, bk));
         }
         const Mat3 R_d = solver_.solve(F_cfg_lp_, v_air_lp_, sigma, x_act, psi_r_ + heading_offset_, hw,
@@ -615,8 +621,8 @@ public:
             if (!grounded_) {
                 const Vec3 &Fpl = solver_.diagnostics().F_p;
                 double z_dem = Fp_now.z();
-                if (s_w > 0.0 && (g.wing_mode & 8)) {   // only the vertical deviation the fast channel is asked for
-                    const double r_z = 1.0 - s_w * (1.0 - g.wing_fz_weight);
+                if (s_w > 0.0 && (g.wing_mode & 24)) {   // only the vertical deviation the fast channel is asked for
+                    const double r_z = (g.wing_mode & 16) ? lift_keep : 1.0 - s_w * (1.0 - g.wing_fz_weight);
                     z_dem = Fpl.z() + r_z * (Fp_now.z() - Fpl.z());
                 }
                 headroom_.update(Eigen::Vector2d(Fpl.x(), Fpl.z()), Eigen::Vector2d(Fp_now.x(), z_dem),
