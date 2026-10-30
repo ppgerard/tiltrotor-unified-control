@@ -96,6 +96,14 @@ struct ConfigSolverConfig {
     double yaw_margin_gain = 1.3;   // margin = gain * asin(|Mz| / (T_front * arm)), see setYawDemand
     double yaw_margin_fade_q = 60.0;   // the margin fades out by this dynamic pressure [Pa] (10 m/s)
     bool coordinated_pricing = true;   // price candidate attitudes at zero sideslip in forward flight
+    // Level pull scheduled on the PLANNED speed, as the sideslip and heading weights and the wing-borne
+    // split already are. On the airspeed, a hover over a pad in a 9 m/s wind counts as forward flight:
+    // the level weight falls 3 -> 0.3/rad and the solver pitches up to use the wing whenever the wind has
+    // a headwind component, which tilts a down-looking camera off the tag (thesis MC, 9 m/s at 135 deg:
+    // lean 35 deg median against the STSMC's 17 for the same wind force; tag lost at 1.2 m, 6 cm off
+    // centre). The roll/pitch BOUND stays on the airspeed: holding station in that wind needs it.
+    // false: the previous law, bit-exact.
+    bool level_on_plan = false;
     // Yaw out of the force trade. Every residual is soft, so a force the airframe
     // cannot make leaks into the cheapest variable, and that was yaw: braking past
     // the backward-tilt stop, the feasibility residual (w_feasible 4/N) outweighed
@@ -280,7 +288,8 @@ public:
         w_beta_ = cfg_.w_beta * b;
         coord_ = cfg_.coordinated_pricing ? b : 0.0;
         const double lv = std::clamp(V / cfg_.level_speed, 0.0, 1.0);
-        w_level_ = cfg_.w_level_hover + (cfg_.w_level - cfg_.w_level_hover) * lv;
+        const double lw = cfg_.level_on_plan ? std::clamp(vb / cfg_.level_speed, 0.0, 1.0) : lv;
+        w_level_ = cfg_.w_level_hover + (cfg_.w_level - cfg_.w_level_hover) * lw;
         max_tilt_ = cfg_.max_tilt_hover + (cfg_.max_tilt_rad - cfg_.max_tilt_hover) * lv;
         w_alpha_ = cfg_.w_alpha * std::clamp((V - cfg_.alpha_min_speed) /
                                              std::max(cfg_.alpha_full_speed - cfg_.alpha_min_speed, 0.1), 0.0, 1.0);

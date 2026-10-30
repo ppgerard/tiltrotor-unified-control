@@ -136,6 +136,10 @@ public:
         cfg.config.reserve_enable = declare_parameter<bool>("reserve_enable", true);
         cfg.config.yaw_decouple_decel = declare_parameter<double>("yaw_decouple_decel", cfg.config.yaw_decouple_decel);
         cfg.config.yaw_decouple_speed = declare_parameter<double>("yaw_decouple_speed", cfg.config.yaw_decouple_speed);
+        cfg.config.level_on_plan = declare_parameter<bool>("level_on_plan", false);
+        if (cfg.config.level_on_plan) {
+            RCLCPP_INFO(get_logger(), "Level pull on the planned speed (level_on_plan)");
+        }
         // Air data: pull the horizontal wind toward zero below v_obs, where it is not
         // observable (air_data.h). 0 disables.
         cfg.air.tau_wlow = declare_parameter<double>("air_tau_wlow", 5.0);

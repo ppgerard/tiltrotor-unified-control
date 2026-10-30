@@ -71,7 +71,7 @@ struct Options {
     double mv_rot = -1, mv_tilt = -1, mv_srf = -1;
     double dump_t0 = -1, dump_t1 = -1;
     std::string wv;
-    double rmax = -1, rk = -1, tailres = -1, rmin = -1, hb = -1, wbeta = -1, walpha = -1, yfade = -1, bspeed = -1; int coordp = -1; int ydec = -1; double ydd = -1, ydh = -1, yds = -1;
+    double rmax = -1, rk = -1, tailres = -1, rmin = -1, hb = -1, wbeta = -1, walpha = -1, yfade = -1, bspeed = -1; int coordp = -1; int ydec = -1; int lplan = -1; double ydd = -1, ydh = -1, yds = -1;
     double wqlo = 0.0, wqhi = 0.0, wzhz = 0.0, wfz = -1, wtreg = -1, wfzsat = -1, wkeep = -1, wglo = 0.0, wghi = 0.0, whb = 0.0, wpbw = 1.0; int wmode = -1;   // wing-borne vertical split
     double sigma_fixed = -1;
     double qw = -1, qwz = -1, p0w = -1;   // wind estimator process noise and initial std
@@ -166,6 +166,7 @@ Options parse(int argc, char **argv) {
         else if (k == "bspeed") { o.bspeed = std::stod(v); }
         else if (k == "coordp") { o.coordp = std::stoi(v); }
         else if (k == "ydec") { o.ydec = std::stoi(v); }
+        else if (k == "lplan") { o.lplan = std::stoi(v); }
         else if (k == "ydd") { o.ydd = std::stod(v); }
         else if (k == "ydh") { o.ydh = std::stod(v); }
         else if (k == "yds") { o.yds = std::stod(v); }
@@ -447,6 +448,7 @@ int main(int argc, char **argv) {
     if (o.bspeed >= 0) { cfg.config.beta_speed = o.bspeed; }
     if (o.coordp >= 0) { cfg.config.coordinated_pricing = o.coordp != 0; }
     if (o.ydec >= 0) { cfg.config.yaw_decouple = o.ydec != 0; }
+    if (o.lplan >= 0) { cfg.config.level_on_plan = o.lplan != 0; }
     if (o.ydd >= 0) { cfg.config.yaw_decouple_decel = o.ydd; }
     if (o.ydh >= 0) { cfg.config.yaw_decouple_hold = o.ydh; }
     if (o.yds >= 0) { cfg.config.yaw_decouple_speed = o.yds; }
