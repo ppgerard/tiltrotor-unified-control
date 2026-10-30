@@ -34,6 +34,7 @@
 
 #include <eigen3/Eigen/Eigen>
 
+#include "px4_offboard_lowlevel/control/indi_effectiveness.h"
 #include "px4_offboard_lowlevel/control/sta_reaching_law.h"
 #include "px4_offboard_lowlevel/unified/air_data.h"
 #include "px4_offboard_lowlevel/unified/config_solver.h"
@@ -150,6 +151,19 @@ struct UnifiedGains {
     // the estimate (the actuators bound the command), the measurement is HELD
     // when stale (observer form decays to the model), and w x Jw is filtered.
     bool indi_classical = false;
+    // Adaptive effectiveness on the torque increment (Smeur, Chu & de Croon, JGCD 2016), classical form
+    // only: theta = (measured J w_dot change) / (modelled torque change), one scalar, regressed on the
+    // two filtered signals high-passed at eff_hp_hz; the increment is divided by theta. Projection
+    // [eff_theta_min, eff_theta_max], excitation gate eff_excite [rad/s^2], forgetting eff_forget
+    // (0 = off, theta = 1 exactly), output filter eff_filter_hz.
+    double eff_forget = 0.0;
+    double eff_theta_min = 0.5, eff_theta_max = 2.0;
+    double eff_excite = 0.2;
+    double eff_hp_hz = 1.0;
+    double eff_filter_hz = 0.5;
+    // Without adaptation: a FIXED assumed effectiveness (classical form). > 1 assumes the aircraft more
+    // effective than modelled, i.e. a lower increment gain: robustness to an under-estimated effectiveness.
+    double eff_theta_fixed = 1.0;
     Vec3 k1_R = Vec3(3.0, 2.0, 0.4);             // [rad/s^2 / sqrt(rad/s)]
     Vec3 k2_R = Vec3(0.6, 0.4, 0.08);            // [rad/s^3]
     Vec3 sta_R_limit = Vec3(4.0, 4.0, 1.5);      // [rad/s^2]
@@ -177,6 +191,7 @@ struct UnifiedConfig {
 };
 
 struct UnifiedDiagnostics {
+    double eff_theta = 1.0;         // adaptive effectiveness scale (1 when off)
     Vec3 F_req = Vec3::Zero();      // world [N]
     Vec3 F_d_hat = Vec3::Zero();    // world [N]
     // Everything but rotor thrust and gravity (modelled aero + residual), world [N]:
@@ -213,6 +228,13 @@ public:
         alloc_.setActuatorDelay(c.act_delay);
         alloc_.setWeights(c.alloc);
         air_.configure(c.model, c.air);
+        {
+            px4_offboard::IndiEffectivenessConfig ec;
+            ec.rls_forget = c.gains.eff_forget;
+            ec.theta_min = c.gains.eff_theta_min; ec.theta_max = c.gains.eff_theta_max;
+            ec.excitation_min = c.gains.eff_excite; ec.filter_hz = c.gains.eff_filter_hz;
+            eff_.configure(ec, c.dt);
+        }
         solver_.configure(c.model, c.config);
         headroom_.configure(c.headroom);
         sta_.k1 = c.gains.k1; sta_.k2 = c.gains.k2; sta_.k4 = c.gains.k4; sta_.beta = c.gains.beta;
@@ -236,6 +258,7 @@ public:
         solver_.reset(R_);
         headroom_.reset();
         w_sta_.setZero();
+        eff_.reset(); eff_init_ = false;
         w_R_.setZero();
         f_meas_lp_.setZero(); f_mod_lp_.setZero();
         t_meas_lp_.setZero(); t_mod_lp_.setZero();
@@ -600,8 +623,22 @@ public:
             nu = (g.att_law == 1) ? Vec3(-K_W.cwiseProduct(s_R) + u_R)
                                   : Vec3(-lam_R.cwiseProduct(e_W) + u_R);
         }
+        // Adaptive effectiveness: regress what the aircraft did on what the model said the actuators did,
+        // both through the same 8 Hz filter, high-passed so a steady disturbance does not enter.
+        if (g.indi_classical && g.eff_forget > 0.0) {
+            const double ah = 1.0 - std::exp(-dt * 2.0 * M_PI * g.eff_hp_hz);
+            if (!eff_init_) { eff_mod_slow_ = t_mod_lp_; eff_meas_slow_ = jwd_lp_; eff_init_ = true; }
+            eff_mod_slow_ += ah * (t_mod_lp_ - eff_mod_slow_);
+            eff_meas_slow_ += ah * (jwd_lp_ - eff_meas_slow_);
+            if (!grounded_ && imu_fresh_) {
+                const Vec3 Jd = m.inertia.diagonal();
+                eff_.update((t_mod_lp_ - eff_mod_slow_).cwiseQuotient(Jd), (jwd_lp_ - eff_meas_slow_).cwiseQuotient(Jd));
+            }
+        }
+        const double theta = !g.indi_classical ? 1.0 : (g.eff_forget > 0.0 ? eff_.scale() : g.eff_theta_fixed);
+        diag_.eff_theta = theta;
         const Vec3 tau_req = g.indi_classical
-            ? Vec3(t_mod_lp_ + m.inertia * nu - jwd_lp_ - m.inertia * omega_.cross(omega_ref_b))
+            ? Vec3(t_mod_lp_ + (m.inertia * nu - jwd_lp_ - m.inertia * omega_.cross(omega_ref_b)) / theta)
             : Vec3(m.inertia * nu + omega_.cross(m.inertia * omega_) - m.inertia * omega_.cross(omega_ref_b) - tau_d);
         diag_.e_R = e_R;
         diag_.tau_req = tau_req;
@@ -741,6 +778,9 @@ private:
     Vec3 f_meas_lp_ = Vec3::Zero(), f_mod_lp_ = Vec3::Zero();
     Vec3 t_meas_lp_ = Vec3::Zero(), t_mod_lp_ = Vec3::Zero();
     Vec3 jwd_lp_ = Vec3::Zero();   // LPF(J w_dot), classical form only
+    px4_offboard::IndiEffectiveness eff_;
+    Vec3 eff_mod_slow_ = Vec3::Zero(), eff_meas_slow_ = Vec3::Zero();
+    bool eff_init_ = false;
     bool dob_init_ = false;
     long n_dob_ = 0, n_fclamp_ = 0, n_tclamp_ = 0;   // airborne cycles, and cycles with an observer bound active
 
@@ -749,6 +789,8 @@ public:
     // (observer form), or would have been (classical form, which has none).
     double forceClampFraction() const { return n_dob_ ? double(n_fclamp_) / n_dob_ : 0.0; }
     double torqueClampFraction() const { return n_dob_ ? double(n_tclamp_) / n_dob_ : 0.0; }
+    double effectivenessScale() const { return eff_.scale(); }
+    int effectivenessUpdates() const { return eff_.updates(); }
 
 private:
     bool direct_init_ = false;
