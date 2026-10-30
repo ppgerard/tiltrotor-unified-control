@@ -49,6 +49,7 @@ double g_ptau = -1.0, g_pservo = -1.0;   // overrides of the drawn actuator-lag 
 // Single-parameter perturbations of the NOMINAL plant (plant=0), for isolation.
 double g_pmass = 1, g_pin = 1, g_pct = 1, g_pcla = 1, g_pcp = 0, g_pcda = 1, g_pcd0 = 1, g_pelev = 1;
 int g_pfault_rotor = -1; double g_pfault = 1.0;
+double g_cct = 1, g_ckm = 1, g_cin = 1, g_ccda = 1, g_csurf = 1; int g_iclass = 0, g_nobound = 0;   // controller model scales, classical INDI form
 bool g_pthesis = false, g_cthesis = false;   // plant / controller model: the thesis plant (v1)   // one rotor's thrust coefficient scaled (distribution shift)
 
 struct Options {
@@ -121,6 +122,13 @@ Options parse(int argc, char **argv) {
         else if (k == "plant") { o.plant_seed = std::stoul(v); }
         else if (k == "pplant") { g_pthesis = (v == "thesis"); }
         else if (k == "cplant") { g_cthesis = (v == "thesis"); }
+        else if (k == "cct") { g_cct = std::stod(v); }
+        else if (k == "ckm") { g_ckm = std::stod(v); }
+        else if (k == "cjin") { g_cin = std::stod(v); }
+        else if (k == "ccda") { g_ccda = std::stod(v); }
+        else if (k == "csurf") { g_csurf = std::stod(v); }
+        else if (k == "iclass") { g_iclass = std::stoi(v); }
+        else if (k == "nobound") { g_nobound = std::stoi(v); }
         else if (k == "reserve") { o.reserve = std::stoi(v) != 0; }
         else if (k == "direct") { o.direct = std::stoi(v) != 0; }
         else if (k == "sigma_known") { o.sigma_known = std::stoi(v) != 0; }
@@ -421,6 +429,9 @@ int main(int argc, char **argv) {
 
     UnifiedConfig cfg;
     if (g_cthesis) { cfg.model = makeT2ModelThesis(); cfg.dyn = ActuatorDynamics::t2(cfg.model, 0.010); }
+    scaleModel(cfg.model, g_cct, g_ckm, g_cin, g_ccda, g_csurf);
+    cfg.gains.indi_classical = g_iclass != 0;
+    if (g_nobound) { cfg.gains.dob_force_max = 1e6; cfg.gains.dob_alpha_max *= 1e6; }
     cfg.dt = dt_ctl;
     cfg.state_delay = o.cdelay >= 0 ? o.cdelay : 0.010 * o.sdelay;   // the odometry delay below
     cfg.direct_force = o.direct;
@@ -844,6 +855,7 @@ int main(int argc, char **argv) {
                         H.shortfallCount(0) / nc, H.shortfallCount(1) / nc, H.shortfallCount(2) / nc);
         }
     }
+    std::printf("  DOBBOUND force %.4f torque %.4f\n", C.forceClampFraction(), C.torqueClampFraction());
     if (!ctl_us.empty()) {
         std::sort(ctl_us.begin(), ctl_us.end());
         std::printf("  CONTROLLER %.0f us median, %.0f us p99, %.0f us max per 10 ms cycle\n", ctl_us[ctl_us.size() / 2],

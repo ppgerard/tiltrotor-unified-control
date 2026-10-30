@@ -142,6 +142,14 @@ struct UnifiedGains {
     //   1  PD + STA:  nu = -K_W s_R + u_STA(s_R)
     //   2  STA:       nu = -(K_R/K_W) e_W + u_STA(s_R)    (the landing ISTSMC's form)
     int att_law = 0;
+    // Disturbance cancellation in the classical recursive INDI form instead of
+    // the observer form (30 Oct):
+    //   observer   F = m(a_cmd + g) - sat(LPF(m R a) - LPF(F_mod)),  tau = J nu + w x Jw - sat(LPF(J w_dot + w x Jw) - LPF(M_mod))
+    //   classical  F = LPF(F_mod) + m(a_cmd - LPF(a)),               tau = LPF(M_mod) + J(nu - LPF(w_dot))
+    // Algebraically the same law (x_act plays u0). What differs: no bound on
+    // the estimate (the actuators bound the command), the measurement is HELD
+    // when stale (observer form decays to the model), and w x Jw is filtered.
+    bool indi_classical = false;
     Vec3 k1_R = Vec3(3.0, 2.0, 0.4);             // [rad/s^2 / sqrt(rad/s)]
     Vec3 k2_R = Vec3(0.6, 0.4, 0.08);            // [rad/s^3]
     Vec3 sta_R_limit = Vec3(4.0, 4.0, 1.5);      // [rad/s^2]
@@ -324,6 +332,7 @@ public:
         const Vec3 t_meas = m.inertia * omega_dot_ + omega_.cross(m.inertia * omega_);
         if (!dob_init_ || grounded_) {
             f_meas_lp_ = f_mod; f_mod_lp_ = f_mod; t_meas_lp_ = Wm.M; t_mod_lp_ = Wm.M;
+            jwd_lp_ = Wm.M - omega_.cross(m.inertia * omega_);
             dob_init_ = true;
         }
         if (grounded_) { w_sta_.setZero(); }
@@ -332,7 +341,8 @@ public:
         if (imu_fresh_) {
             f_meas_lp_ += af * (f_meas - f_meas_lp_);
             t_meas_lp_ += at * (t_meas - t_meas_lp_);
-        } else {
+            jwd_lp_ += at * (m.inertia * omega_dot_ - jwd_lp_);
+        } else if (!g.indi_classical) {
             f_meas_lp_ += af * (f_mod - f_meas_lp_);
             t_meas_lp_ += at * (Wm.M - t_meas_lp_);
         }
@@ -352,12 +362,14 @@ public:
             C_F_ += (1.0 - std::exp(-dt / g.gust_cov_tau)) * (hp * hp.transpose() - C_F_);
         }
         const double fmax = g.dob_force_max * m.mass * m.gravity;
-        if (F_d.norm() > fmax) { F_d *= fmax / F_d.norm(); }
+        bool fcl = false, tcl = false;
+        if (F_d.norm() > fmax) { fcl = true; if (!g.indi_classical) { F_d *= fmax / F_d.norm(); } }
         Vec3 tau_d = t_meas_lp_ - t_mod_lp_;
         for (int i = 0; i < 3; ++i) {
             const double lim = g.dob_alpha_max(i) * m.inertia(i, i);
-            tau_d(i) = std::clamp(tau_d(i), -lim, lim);
+            if (std::abs(tau_d(i)) > lim) { tcl = true; if (!g.indi_classical) { tau_d(i) = std::clamp(tau_d(i), -lim, lim); } }
         }
+        if (!grounded_) { ++n_dob_; n_fclamp_ += fcl; n_tclamp_ += tcl; }
         diag_.F_d_hat = F_d;
         {
             const RotorStates rs = rotorStates(m, x_act, v_air_b, omega_);
@@ -588,8 +600,9 @@ public:
             nu = (g.att_law == 1) ? Vec3(-K_W.cwiseProduct(s_R) + u_R)
                                   : Vec3(-lam_R.cwiseProduct(e_W) + u_R);
         }
-        const Vec3 tau_req = m.inertia * nu + omega_.cross(m.inertia * omega_) -
-                             m.inertia * omega_.cross(omega_ref_b) - tau_d;
+        const Vec3 tau_req = g.indi_classical
+            ? Vec3(t_mod_lp_ + m.inertia * nu - jwd_lp_ - m.inertia * omega_.cross(omega_ref_b))
+            : Vec3(m.inertia * nu + omega_.cross(m.inertia * omega_) - m.inertia * omega_.cross(omega_ref_b) - tau_d);
         diag_.e_R = e_R;
         diag_.tau_req = tau_req;
         tau_prev_ = tau_req;
@@ -727,7 +740,17 @@ private:
     // Filters.
     Vec3 f_meas_lp_ = Vec3::Zero(), f_mod_lp_ = Vec3::Zero();
     Vec3 t_meas_lp_ = Vec3::Zero(), t_mod_lp_ = Vec3::Zero();
+    Vec3 jwd_lp_ = Vec3::Zero();   // LPF(J w_dot), classical form only
     bool dob_init_ = false;
+    long n_dob_ = 0, n_fclamp_ = 0, n_tclamp_ = 0;   // airborne cycles, and cycles with an observer bound active
+
+public:
+    // Fraction of airborne cycles on which the force / torque estimate was at its bound
+    // (observer form), or would have been (classical form, which has none).
+    double forceClampFraction() const { return n_dob_ ? double(n_fclamp_) / n_dob_ : 0.0; }
+    double torqueClampFraction() const { return n_dob_ ? double(n_tclamp_) / n_dob_ : 0.0; }
+
+private:
     bool direct_init_ = false;
     bool gust_init_ = false;
     Vec3 Fd_slow_ = Vec3::Zero();

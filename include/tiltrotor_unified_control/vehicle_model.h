@@ -338,6 +338,15 @@ inline VehicleModel makeT2ModelThesis() {
     return m;
 }
 
+// A deliberately wrong model, for robustness tests: thrust constant, drag torque,
+// inertia, non-lifting drag areas and lifting-surface areas scaled.
+inline void scaleModel(VehicleModel &m, double ct, double km, double inertia, double cda, double surf) {
+    for (auto &r : m.rotors) { r.k *= ct; r.km *= km; }
+    m.inertia *= inertia;
+    m.cdA *= cda;
+    for (auto &s : m.surfaces) { s.area *= surf; }
+}
+
 }  // namespace unified
 
 #endif  // PX4_OFFBOARD_UNIFIED_VEHICLE_MODEL_H

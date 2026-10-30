@@ -108,6 +108,18 @@ public:
         }
         RCLCPP_INFO(get_logger(), "Model plant: %s (servo tau %.3f s)", plant.c_str(), servo_tau);
         cfg.model.mass = declare_parameter<double>("model_mass", cfg.model.mass);
+        {   // Deliberately wrong model (robustness tests): scales on the model the controller flies on.
+            const double sct = declare_parameter<double>("model_ct_scale", 1.0);
+            const double skm = declare_parameter<double>("model_km_scale", 1.0);
+            const double sij = declare_parameter<double>("model_inertia_scale", 1.0);
+            const double scd = declare_parameter<double>("model_cda_scale", 1.0);
+            const double ssf = declare_parameter<double>("model_surface_scale", 1.0);
+            unified::scaleModel(cfg.model, sct, skm, sij, scd, ssf);
+            if (sct != 1.0 || skm != 1.0 || sij != 1.0 || scd != 1.0 || ssf != 1.0) {
+                RCLCPP_WARN(get_logger(), "Model SCALED: ct x%.2f, km x%.2f, inertia x%.2f, cdA x%.2f, surfaces x%.2f",
+                            sct, skm, sij, scd, ssf);
+            }
+        }
         {
             const double tmin = declare_parameter<double>("model_tilt_min_deg", cfg.model.tilt_min * 180.0 / M_PI);
             cfg.model.tilt_min = tmin * M_PI / 180.0;
@@ -186,6 +198,10 @@ public:
         cfg.gains.K_R *= declare_parameter<double>("att_kr_scale", 1.0);
         cfg.gains.K_W *= declare_parameter<double>("att_kw_scale", 1.0);
         cfg.gains.att_law = declare_parameter<int>("att_law", cfg.gains.att_law);
+        cfg.gains.indi_classical = declare_parameter<bool>("indi_classical", false);
+        RCLCPP_INFO(get_logger(), "Disturbance cancellation: %s",
+                    cfg.gains.indi_classical ? "classical INDI form (unbounded, held when stale)"
+                                             : "observer form (bounded estimate)");
         cfg.gains.closure_tau = declare_parameter<double>("closure_tau", cfg.gains.closure_tau);
         cfg.config.iterations = declare_parameter<int>("config_iterations", cfg.config.iterations);
         cfg.gains.config_input_hz = declare_parameter<double>("config_input_hz", cfg.gains.config_input_hz);
@@ -292,6 +308,10 @@ public:
 
         offboard_timer_ = create_wall_timer(100ms, [this]() { publishOffboardMode(); });
         control_timer_ = create_wall_timer(10ms, [this]() { step(); });
+        clamp_timer_ = create_wall_timer(10s, [this]() {
+            RCLCPP_INFO(get_logger(), "Observer bound active: force %.2f%%, torque %.2f%% of airborne cycles",
+                        100.0 * controller_.forceClampFraction(), 100.0 * controller_.torqueClampFraction());
+        });
         RCLCPP_INFO(get_logger(), "Unified controller: state_delay %.3f s, reserve %d, direct force %d, "
                     "coupled ailerons %d, heading weight %.2f",
                     cfg.state_delay, cfg.config.reserve_enable, cfg.direct_force, cfg.alloc.coupled_ailerons,
@@ -640,7 +660,7 @@ private:
     rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr diag_pub_;
     rclcpp::Publisher<geometry_msgs::msg::WrenchStamped>::SharedPtr f_ext_pub_;
-    rclcpp::TimerBase::SharedPtr offboard_timer_, control_timer_;
+    rclcpp::TimerBase::SharedPtr offboard_timer_, control_timer_, clamp_timer_;
 };
 
 int main(int argc, char **argv) {
