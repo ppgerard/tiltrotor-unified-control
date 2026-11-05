@@ -382,16 +382,15 @@ private:
         RCLCPP_INFO_ONCE(get_logger(), "First specific force.");
     }
     // Height of the body origin above the ground. Inside the minimum range the beam is silent (inf): the body
-    // is then no higher than the minimum range allows, which is the upper bound passed on.
+    // is then anywhere between resting on the ground and the minimum range, so contact is POSSIBLE -- the guard
+    // takes the low end (0), not the upper bound, which would close it exactly where contact happens.
     void onRange(const px4_msgs::msg::DistanceSensor::SharedPtr msg) {
         ++rng_count_;
         const double c = std::max(R_(2, 2), 0.3);
         const double d = msg->current_distance;
-        double r;
-        if (!std::isfinite(d) || d < msg->min_distance) { r = msg->min_distance; }
-        else if (d > msg->max_distance) { r = 1e3; }
-        else { r = d; }
-        h_ag_ = r * c - (R_ * rng_offset_).z();
+        if (!std::isfinite(d) || d < msg->min_distance) { h_ag_ = 0.0; }
+        else if (d > msg->max_distance) { h_ag_ = 1e3; }
+        else { h_ag_ = d * c - (R_ * rng_offset_).z(); }
         rng_stamp_ = now().seconds();
     }
     void onAngularVelocity(const px4_msgs::msg::VehicleAngularVelocity::SharedPtr msg) {
