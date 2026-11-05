@@ -49,7 +49,8 @@ double g_ptau = -1.0, g_pservo = -1.0;   // overrides of the drawn actuator-lag 
 // Single-parameter perturbations of the NOMINAL plant (plant=0), for isolation.
 double g_pmass = 1, g_pin = 1, g_pct = 1, g_pcla = 1, g_pcp = 0, g_pcda = 1, g_pcd0 = 1, g_pelev = 1;
 int g_pfault_rotor = -1; double g_pfault = 1.0;
-double g_cct = 1, g_ckm = 1, g_cin = 1, g_ccda = 1, g_csurf = 1; int g_iclass = 0, g_nobound = 0; double g_theta = 1, g_eff = 0, g_effmax = -1, g_effexc = -1, g_effhp = -1;   // controller model scales, classical INDI form
+double g_cct = 1, g_ckm = 1, g_cin = 1, g_ccda = 1, g_csurf = 1; int g_iclass = 0, g_nobound = 0; int g_lockin = 0, g_llag = 0; double g_dith = 1, g_ltau = -1, g_dobsc = 1;
+double g_theta = 1, g_eff = 0, g_effmax = -1, g_effexc = -1, g_effhp = -1;   // controller model scales, classical INDI form
 bool g_pthesis = false, g_cthesis = false;   // plant / controller model: the thesis plant (v1)   // one rotor's thrust coefficient scaled (distribution shift)
 
 struct Options {
@@ -134,6 +135,11 @@ Options parse(int argc, char **argv) {
         else if (k == "effexc") { g_effexc = std::stod(v); }
         else if (k == "effhp") { g_effhp = std::stod(v); }
         else if (k == "theta") { g_theta = std::stod(v); }
+        else if (k == "lockin") { g_lockin = std::stoi(v); }
+        else if (k == "dith") { g_dith = std::stod(v); }
+        else if (k == "ltau") { g_ltau = std::stod(v); }
+        else if (k == "dobsc") { g_dobsc = std::stod(v); }
+        else if (k == "llag") { g_llag = std::stoi(v); }
         else if (k == "reserve") { o.reserve = std::stoi(v) != 0; }
         else if (k == "direct") { o.direct = std::stoi(v) != 0; }
         else if (k == "sigma_known") { o.sigma_known = std::stoi(v) != 0; }
@@ -438,6 +444,11 @@ int main(int argc, char **argv) {
     cfg.gains.indi_classical = g_iclass != 0;
     cfg.gains.eff_forget = g_eff;
     cfg.gains.eff_theta_fixed = g_theta;
+    cfg.gains.lockin = g_lockin != 0;
+    cfg.gains.lockin_lag = g_llag != 0;
+    cfg.gains.dither_amp *= g_dith;
+    if (g_ltau > 0) { cfg.gains.lockin_tau = g_ltau; }
+    cfg.gains.dob_alpha_max *= g_dobsc; cfg.gains.dob_force_max *= g_dobsc;
     if (g_effmax > 0) { cfg.gains.eff_theta_max = g_effmax; }
     if (g_effexc >= 0) { cfg.gains.eff_excite = g_effexc; }
     if (g_effhp > 0) { cfg.gains.eff_hp_hz = g_effhp; }
@@ -867,6 +878,8 @@ int main(int argc, char **argv) {
     }
     std::printf("  DOBBOUND force %.4f torque %.4f\n", C.forceClampFraction(), C.torqueClampFraction());
     std::printf("  EFF theta %.3f updates %d\n", C.effectivenessScale(), C.effectivenessUpdates());
+    std::printf("  LOCKIN theta %.3f %.3f %.3f updates %ld\n", C.lockinTheta()(0), C.lockinTheta()(1), C.lockinTheta()(2), C.lockinUpdates());
+    std::printf("  LOCKLAG %.4f %.4f %.4f\n", C.lockinLag()(0), C.lockinLag()(1), C.lockinLag()(2));
     if (!ctl_us.empty()) {
         std::sort(ctl_us.begin(), ctl_us.end());
         std::printf("  CONTROLLER %.0f us median, %.0f us p99, %.0f us max per 10 ms cycle\n", ctl_us[ctl_us.size() / 2],

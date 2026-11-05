@@ -30,6 +30,7 @@
 // ROS-free, header-only (the offline simulator and the node share it).
 
 #include <algorithm>
+#include <complex>
 #include <cmath>
 
 #include <eigen3/Eigen/Eigen>
@@ -164,6 +165,26 @@ struct UnifiedGains {
     // Without adaptation: a FIXED assumed effectiveness (classical form). > 1 assumes the aircraft more
     // effective than modelled, i.e. a lower increment gain: robustness to an under-estimated effectiveness.
     double eff_theta_fixed = 1.0;
+    // Effectiveness by persistent excitation (4 Nov), classical form only: a known sinusoidal dither is added
+    // to the angular-acceleration demand of each axis at its own frequency, and the effectiveness is the
+    // ratio of the measured to the modelled torque AT THAT FREQUENCY (lock-in demodulation, averaging time
+    // lockin_tau). The dither is the instrument: the turbulence is not correlated with it, so the estimate
+    // carries none of the closed-loop bias of the regression above. theta_i = |Z_meas,i| / |Z_model,i|,
+    // projected into [eff_theta_min, eff_theta_max], updated only while the modelled response exceeds
+    // lockin_gate x A_i/2; the increment of axis i is divided by theta_i.
+    bool lockin = false;
+    Vec3 dither_amp = Vec3(0.6, 0.6, 0.3);       // [rad/s^2]
+    Vec3 dither_hz = Vec3(4.1, 4.7, 3.3);
+    double lockin_tau = 3.0;                     // [s]
+    double lockin_gate = 0.3;
+    double lockin_out_hz = 0.2;                  // output low-pass on theta [Hz]
+    // ...and the PHASE of the same ratio: the extra lag the model path does not carry (actuator lag mismatch,
+    // delay, measurement filters), identified as a first-order lag lag_i = tan(-arg r_i)/w_i and applied to the
+    // model torque before the observer's Q-filter, so the two observer paths are synchronised (the INDI
+    // filter-synchronisation condition, met by identification). The gain is then corrected for the lag's own
+    // attenuation, theta_i = |r_i| sqrt(1 + (w_i lag_i)^2).
+    bool lockin_lag = false;
+    double lockin_lag_max = 0.08;                // [s]
     Vec3 k1_R = Vec3(3.0, 2.0, 0.4);             // [rad/s^2 / sqrt(rad/s)]
     Vec3 k2_R = Vec3(0.6, 0.4, 0.08);            // [rad/s^3]
     Vec3 sta_R_limit = Vec3(4.0, 4.0, 1.5);      // [rad/s^2]
@@ -259,6 +280,8 @@ public:
         headroom_.reset();
         w_sta_.setZero();
         eff_.reset(); eff_init_ = false;
+        for (int i = 0; i < 3; ++i) { lz_mod_[i] = lz_meas_[i] = 0.0; r_avg_[i] = 1.0; }
+        lock_t_ = 0.0; theta_ax_.setOnes(); lock_updates_ = 0; lag_ax_.setZero(); msync_.setZero();
         w_R_.setZero();
         f_meas_lp_.setZero(); f_mod_lp_.setZero();
         t_meas_lp_.setZero(); t_mod_lp_.setZero();
@@ -356,6 +379,7 @@ public:
         if (!dob_init_ || grounded_) {
             f_meas_lp_ = f_mod; f_mod_lp_ = f_mod; t_meas_lp_ = Wm.M; t_mod_lp_ = Wm.M;
             jwd_lp_ = Wm.M - omega_.cross(m.inertia * omega_);
+            msync_ = Wm.M;
             dob_init_ = true;
         }
         if (grounded_) { w_sta_.setZero(); }
@@ -370,7 +394,12 @@ public:
             t_meas_lp_ += at * (Wm.M - t_meas_lp_);
         }
         f_mod_lp_ += af * (f_mod - f_mod_lp_);
-        t_mod_lp_ += at * (Wm.M - t_mod_lp_);
+        Vec3 m_in = Wm.M;
+        if (g.indi_classical && g.lockin && g.lockin_lag) {   // synchronise the model path by the identified lag
+            for (int i = 0; i < 3; ++i) { msync_(i) += dt / (lag_ax_(i) + dt) * (Wm.M(i) - msync_(i)); }
+            m_in = msync_;
+        }
+        t_mod_lp_ += at * (m_in - t_mod_lp_);
         Vec3 F_d = f_meas_lp_ - f_mod_lp_;
         // Gust FORCE statistics, from the observer's unclamped output: the
         // gust forces the airframe actually felt, independent of the airspeed
@@ -637,8 +666,40 @@ public:
         }
         const double theta = !g.indi_classical ? 1.0 : (g.eff_forget > 0.0 ? eff_.scale() : g.eff_theta_fixed);
         diag_.eff_theta = theta;
+        Vec3 theta_v = Vec3::Constant(theta);
+        if (g.indi_classical && g.lockin) {
+            // the known dither, and lock-in demodulation of the modelled and measured torque at its frequency
+            const double al = 1.0 - std::exp(-dt / std::max(g.lockin_tau, 1e-3));
+            const double ao = 1.0 - std::exp(-dt * 2.0 * M_PI * g.lockin_out_hz);
+            const Vec3 Jd = m.inertia.diagonal();
+            for (int i = 0; i < 3; ++i) {
+                const double ph = 2.0 * M_PI * g.dither_hz(i) * lock_t_;
+                if (!grounded_) { nu(i) += g.dither_amp(i) * std::sin(ph); }
+                if (!grounded_ && imu_fresh_) {
+                    const std::complex<double> ref = std::polar(1.0, -ph);
+                    lz_mod_[i] += al * (Wm.M(i) / Jd(i) * ref - lz_mod_[i]);
+                    lz_meas_[i] += al * (t_meas(i) / Jd(i) * ref - lz_meas_[i]);
+                    if (std::abs(lz_mod_[i]) > g.lockin_gate * 0.5 * g.dither_amp(i)) {
+                        // the COMPLEX ratio is averaged: the part of the measurement not coherent with the dither is
+                        // zero-mean in it, whereas it would bias a magnitude upward (|signal + noise| > |signal|)
+                        r_avg_[i] += ao * (lz_meas_[i] / lz_mod_[i] - r_avg_[i]);
+                        double mag = std::abs(r_avg_[i]);
+                        if (g.lockin_lag) {
+                            const double w = 2.0 * M_PI * g.dither_hz(i);
+                            lag_ax_(i) = std::clamp(std::tan(std::clamp(-std::arg(r_avg_[i]), 0.0, 1.3)) / w, 0.0, g.lockin_lag_max);
+                            mag *= std::sqrt(1.0 + w * w * lag_ax_(i) * lag_ax_(i));
+                        }
+                        theta_ax_(i) = std::clamp(mag, g.eff_theta_min, g.eff_theta_max);
+                        ++lock_updates_;
+                    }
+                }
+            }
+            lock_t_ += dt;
+            theta_v = theta_ax_;
+        }
+        diag_.eff_theta = theta_v.mean();
         const Vec3 tau_req = g.indi_classical
-            ? Vec3(t_mod_lp_ + (m.inertia * nu - jwd_lp_ - m.inertia * omega_.cross(omega_ref_b)) / theta)
+            ? Vec3(t_mod_lp_ + (m.inertia * nu - jwd_lp_ - m.inertia * omega_.cross(omega_ref_b)).cwiseQuotient(theta_v))
             : Vec3(m.inertia * nu + omega_.cross(m.inertia * omega_) - m.inertia * omega_.cross(omega_ref_b) - tau_d);
         diag_.e_R = e_R;
         diag_.tau_req = tau_req;
@@ -781,6 +842,11 @@ private:
     px4_offboard::IndiEffectiveness eff_;
     Vec3 eff_mod_slow_ = Vec3::Zero(), eff_meas_slow_ = Vec3::Zero();
     bool eff_init_ = false;
+    std::complex<double> lz_mod_[3], lz_meas_[3], r_avg_[3] = {1.0, 1.0, 1.0};
+    double lock_t_ = 0.0;
+    Vec3 theta_ax_ = Vec3::Ones();
+    Vec3 lag_ax_ = Vec3::Zero(), msync_ = Vec3::Zero();
+    long lock_updates_ = 0;
     bool dob_init_ = false;
     long n_dob_ = 0, n_fclamp_ = 0, n_tclamp_ = 0;   // airborne cycles, and cycles with an observer bound active
 
@@ -790,6 +856,9 @@ public:
     double forceClampFraction() const { return n_dob_ ? double(n_fclamp_) / n_dob_ : 0.0; }
     double torqueClampFraction() const { return n_dob_ ? double(n_tclamp_) / n_dob_ : 0.0; }
     double effectivenessScale() const { return eff_.scale(); }
+    const Vec3 &lockinTheta() const { return theta_ax_; }
+    const Vec3 &lockinLag() const { return lag_ax_; }
+    long lockinUpdates() const { return lock_updates_; }
     int effectivenessUpdates() const { return eff_.updates(); }
 
 private:

@@ -199,6 +199,20 @@ public:
         cfg.gains.K_W *= declare_parameter<double>("att_kw_scale", 1.0);
         cfg.gains.att_law = declare_parameter<int>("att_law", cfg.gains.att_law);
         cfg.gains.indi_classical = declare_parameter<bool>("indi_classical", false);
+        cfg.gains.lockin = declare_parameter<bool>("eff_lockin", false);
+        cfg.gains.dither_amp *= declare_parameter<double>("eff_dither_scale", 1.0);
+        cfg.gains.lockin_tau = declare_parameter<double>("eff_lockin_tau", cfg.gains.lockin_tau);
+        cfg.gains.lockin_lag = declare_parameter<bool>("eff_lockin_lag", false);
+        if (cfg.gains.lockin_lag) { RCLCPP_INFO(get_logger(), "Lock-in also identifies the lag and synchronises the observer"); }
+        {   // observer bounds as a scale on the shipped values (a physically sized safety limit)
+            const double sc = declare_parameter<double>("dob_bound_scale", 1.0);
+            cfg.gains.dob_alpha_max *= sc; cfg.gains.dob_force_max *= sc;
+            if (sc != 1.0) { RCLCPP_INFO(get_logger(), "Observer bounds scaled x%.2f", sc); }
+        }
+        if (cfg.gains.lockin) {
+            RCLCPP_INFO(get_logger(), "Effectiveness by lock-in on a dither (x%.2f amplitude, tau %.1f s)",
+                        cfg.gains.dither_amp(0) / 0.6, cfg.gains.lockin_tau);
+        }
         RCLCPP_INFO(get_logger(), "Disturbance cancellation: %s",
                     cfg.gains.indi_classical ? "classical INDI form (unbounded, held when stale)"
                                              : "observer form (bounded estimate)");
@@ -309,8 +323,12 @@ public:
         offboard_timer_ = create_wall_timer(100ms, [this]() { publishOffboardMode(); });
         control_timer_ = create_wall_timer(10ms, [this]() { step(); });
         clamp_timer_ = create_wall_timer(10s, [this]() {
-            RCLCPP_INFO(get_logger(), "Observer bound active: force %.2f%%, torque %.2f%% of airborne cycles",
-                        100.0 * controller_.forceClampFraction(), 100.0 * controller_.torqueClampFraction());
+            RCLCPP_INFO(get_logger(), "Observer bound active: force %.2f%%, torque %.2f%% of airborne cycles; "
+                        "lock-in theta %.3f %.3f %.3f (%ld updates), lag %.1f %.1f %.1f ms",
+                        100.0 * controller_.forceClampFraction(), 100.0 * controller_.torqueClampFraction(),
+                        controller_.lockinTheta()(0), controller_.lockinTheta()(1), controller_.lockinTheta()(2),
+                        controller_.lockinUpdates(), 1e3 * controller_.lockinLag()(0),
+                        1e3 * controller_.lockinLag()(1), 1e3 * controller_.lockinLag()(2));
         });
         RCLCPP_INFO(get_logger(), "Unified controller: state_delay %.3f s, reserve %d, direct force %d, "
                     "coupled ailerons %d, heading weight %.2f",
