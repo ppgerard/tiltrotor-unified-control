@@ -200,6 +200,13 @@ public:
         cfg.gains.K_W *= declare_parameter<double>("att_kw_scale", 1.0);
         cfg.gains.att_law = declare_parameter<int>("att_law", cfg.gains.att_law);
         cfg.gains.indi_classical = declare_parameter<bool>("indi_classical", false);
+        // Design effectiveness of the classical increment: the increment is divided by it, so the loop gain is
+        // (true / model effectiveness) / eff_theta. Sized to centre the effectiveness uncertainty set in the
+        // increment's stable gain interval (RULE8). 1 = the model's own effectiveness.
+        cfg.gains.eff_theta_fixed = declare_parameter<double>("eff_theta", cfg.gains.eff_theta_fixed);
+        if (cfg.gains.eff_theta_fixed != 1.0) {
+            RCLCPP_INFO(get_logger(), "Classical increment: design effectiveness x%.3f", cfg.gains.eff_theta_fixed);
+        }
         cfg.gains.lockin = declare_parameter<bool>("eff_lockin", false);
         cfg.gains.dither_amp *= declare_parameter<double>("eff_dither_scale", 1.0);
         cfg.gains.lockin_tau = declare_parameter<double>("eff_lockin_tau", cfg.gains.lockin_tau);

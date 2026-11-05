@@ -51,6 +51,7 @@ double g_pmass = 1, g_pin = 1, g_pct = 1, g_pcla = 1, g_pcp = 0, g_pcda = 1, g_p
 int g_pfault_rotor = -1; double g_pfault = 1.0;
 double g_cct = 1, g_ckm = 1, g_cin = 1, g_ccda = 1, g_csurf = 1; int g_iclass = 0, g_nobound = 0; int g_lockin = 0, g_llag = 0; double g_dith = 1, g_ltau = -1, g_dobsc = 1;
 double g_theta = 1, g_eff = 0, g_effmax = -1, g_effexc = -1, g_effhp = -1;   // controller model scales, classical INDI form
+double g_ctau_up = -1, g_ctau_dn = -1;   // controller model rotor lag [s] (<0: the model's own)
 bool g_pthesis = false, g_cthesis = false;   // plant / controller model: the thesis plant (v1)   // one rotor's thrust coefficient scaled (distribution shift)
 
 struct Options {
@@ -225,6 +226,7 @@ Options parse(int argc, char **argv) {
         else if (k == "gdev") { o.gdev = std::stod(v); }
         else if (k == "trate") { o.trate = std::stod(v); }
         else if (k == "ptau") { g_ptau = std::stod(v); }
+        else if (k == "ctau") { const auto c = v.find(','); g_ctau_up = std::stod(v.substr(0, c)); g_ctau_dn = std::stod(v.substr(c + 1)); }
         else if (k == "pservo") { g_pservo = std::stod(v); }
         else if (k == "pmass") { g_pmass = std::stod(v); }
         else if (k == "pfault") { const auto c = v.find(','); g_pfault_rotor = std::stoi(v.substr(0, c)); g_pfault = std::stod(v.substr(c + 1)); }
@@ -441,6 +443,7 @@ int main(int argc, char **argv) {
     UnifiedConfig cfg;
     if (g_cthesis) { cfg.model = makeT2ModelThesis(); cfg.dyn = ActuatorDynamics::t2(cfg.model, 0.010); }
     scaleModel(cfg.model, g_cct, g_ckm, g_cin, g_ccda, g_csurf);
+    if (g_ctau_up > 0) { for (int i = 0; i < 3; ++i) { cfg.dyn.tau_up(i) = g_ctau_up; cfg.dyn.tau_down(i) = g_ctau_dn; } }
     cfg.gains.indi_classical = g_iclass != 0;
     cfg.gains.eff_forget = g_eff;
     cfg.gains.eff_theta_fixed = g_theta;
