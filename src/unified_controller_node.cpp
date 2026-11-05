@@ -29,6 +29,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <px4_msgs/msg/actuator_motors.hpp>
 #include <px4_msgs/msg/actuator_servos.hpp>
+#include <px4_msgs/msg/distance_sensor.hpp>
 #include <px4_msgs/msg/offboard_control_mode.hpp>
 #include <px4_msgs/msg/sensor_combined.hpp>
 #include <px4_msgs/msg/vehicle_angular_velocity.hpp>
@@ -209,6 +210,23 @@ public:
             cfg.gains.dob_alpha_max *= sc; cfg.gains.dob_force_max *= sc;
             if (sc != 1.0) { RCLCPP_INFO(get_logger(), "Observer bounds scaled x%.2f", sc); }
         }
+        cfg.gains.contact_mode = declare_parameter<bool>("contact_mode", false);
+        cfg.gains.contact.margin = declare_parameter<double>("contact_margin", cfg.gains.contact.margin);
+        cfg.gains.contact.chi2 = declare_parameter<double>("contact_chi2", cfg.gains.contact.chi2);
+        {
+            const auto bc = declare_parameter<std::vector<double>>("contact_box_centre", {-0.01, 0.0, -0.08});
+            const auto bs = declare_parameter<std::vector<double>>("contact_box_size", {0.55, 2.144, 0.05});
+            const auto rs = declare_parameter<std::vector<double>>("rangefinder_offset", {0.10, 0.0, -0.145});
+            if (bc.size() == 3) { cfg.gains.contact.box_c = Eigen::Vector3d(bc[0], bc[1], bc[2]); }
+            if (bs.size() == 3) { cfg.gains.contact.box_s = Eigen::Vector3d(bs[0], bs[1], bs[2]); }
+            if (rs.size() == 3) { rng_offset_ = Eigen::Vector3d(rs[0], rs[1], rs[2]); }
+        }
+        if (cfg.gains.contact_mode) {
+            RCLCPP_INFO(get_logger(), "Contact mode: hull box %.3f x %.3f x %.3f m, margin %.3f m, chi2 %.2f "
+                        "(observers hold their free-flight means in contact)",
+                        cfg.gains.contact.box_s.x(), cfg.gains.contact.box_s.y(), cfg.gains.contact.box_s.z(),
+                        cfg.gains.contact.margin, cfg.gains.contact.chi2);
+        }
         if (cfg.gains.lockin) {
             RCLCPP_INFO(get_logger(), "Effectiveness by lock-in on a dither (x%.2f amplitude, tau %.1f s)",
                         cfg.gains.dither_amp(0) / 0.6, cfg.gains.lockin_tau);
@@ -309,6 +327,8 @@ public:
         wdot_sub_ = create_subscription<px4_msgs::msg::VehicleAngularVelocity>(
             "/fmu/out/vehicle_angular_velocity", qos,
             std::bind(&UnifiedControllerNode::onAngularVelocity, this, _1));
+        rng_sub_ = create_subscription<px4_msgs::msg::DistanceSensor>(
+            "/fmu/out/distance_sensor", qos, std::bind(&UnifiedControllerNode::onRange, this, _1));
         traj_sub_ = create_subscription<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>(
             traj_topic_, 10, std::bind(&UnifiedControllerNode::onTrajectory, this, _1));
 
@@ -329,6 +349,14 @@ public:
                         controller_.lockinTheta()(0), controller_.lockinTheta()(1), controller_.lockinTheta()(2),
                         controller_.lockinUpdates(), 1e3 * controller_.lockinLag()(0),
                         1e3 * controller_.lockinLag()(1), 1e3 * controller_.lockinLag()(2));
+            if (controller_.contactEpisodes() > 0 || rng_count_ > 0) {
+                RCLCPP_INFO(get_logger(), "Contact: %.2f%% of airborne cycles, %ld episode(s), last onset at hull clearance "
+                            "%.3f m; outside contact the would-be bound is active force %.2f%%, torque %.2f%%; "
+                            "rangefinder %ld msgs",
+                            100.0 * controller_.contactFraction(), controller_.contactEpisodes(),
+                            controller_.contactOnsetClearance(), 100.0 * controller_.freeForceClampFraction(),
+                            100.0 * controller_.freeTorqueClampFraction(), rng_count_);
+            }
         });
         RCLCPP_INFO(get_logger(), "Unified controller: state_delay %.3f s, reserve %d, direct force %d, "
                     "coupled ailerons %d, heading weight %.2f",
@@ -352,6 +380,19 @@ private:
             msg->accelerometer_m_s2[0], msg->accelerometer_m_s2[1], msg->accelerometer_m_s2[2]));
         accel_fresh_ = true;
         RCLCPP_INFO_ONCE(get_logger(), "First specific force.");
+    }
+    // Height of the body origin above the ground. Inside the minimum range the beam is silent (inf): the body
+    // is then no higher than the minimum range allows, which is the upper bound passed on.
+    void onRange(const px4_msgs::msg::DistanceSensor::SharedPtr msg) {
+        ++rng_count_;
+        const double c = std::max(R_(2, 2), 0.3);
+        const double d = msg->current_distance;
+        double r;
+        if (!std::isfinite(d) || d < msg->min_distance) { r = msg->min_distance; }
+        else if (d > msg->max_distance) { r = 1e3; }
+        else { r = d; }
+        h_ag_ = r * c - (R_ * rng_offset_).z();
+        rng_stamp_ = now().seconds();
     }
     void onAngularVelocity(const px4_msgs::msg::VehicleAngularVelocity::SharedPtr msg) {
         omega_dot_ = px4_frames::rotateVectorFromToFRD_FLU(
@@ -437,15 +478,18 @@ private:
             const bool down = controller_.diagnostics().a_cmd.z() < -1.0 && v_r_.z() < -0.1 &&
                               p_.z() - z_engage_ < 0.5;
             const bool impact = down && a_z_lp_ > 5.0;
+            // Contact on a descending reference: the pad is holding part of the aircraft, so the landing is
+            // finished; flying on would mean fighting the contact.
+            const bool contact = controller_.contact() && v_r_.z() < -0.1 && p_.z() - z_engage_ < 0.5;
             const bool settled = down && std::abs(a_z_lp_) < 1.0 && v_.norm() < 0.25;
             touchdown_timer_ = settled ? touchdown_timer_ + dt : 0.0;
-            if (impact || touchdown_timer_ >= touchdown_hold_) {
+            if (impact || contact || touchdown_timer_ >= touchdown_hold_) {
                 airborne_ = false;
                 landed_ = touchdown_idle_;
                 z_engage_ = p_.z();
                 touchdown_timer_ = 0.0;
                 RCLCPP_INFO(get_logger(), "Touchdown (%s, a_z %.1f m/s^2) at z = %.2f m: grounded (observers and integral reset).",
-                            impact ? "impact" : "settled", a_z_lp_, p_.z());
+                            impact ? "impact" : (contact ? "contact" : "settled"), a_z_lp_, p_.z());
             }
         }
         if (landed_) {
@@ -468,6 +512,7 @@ private:
         }
         controller_.setGrounded(!airborne_);
         baseline_.setGrounded(!airborne_);
+        controller_.setHeightAboveGround(h_ag_, rng_stamp_ > 0.0 && now().seconds() - rng_stamp_ < 0.3);
         if (measured_delay_) {
             const double age = 1e-6 * (static_cast<double>(now().nanoseconds() / 1000) - static_cast<double>(odo_sample_us_));
             const bool ok = std::isfinite(age) && age >= 0.0 && age <= max_delay_;
@@ -672,6 +717,10 @@ private:
     rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_sub_;
     rclcpp::Subscription<px4_msgs::msg::SensorCombined>::SharedPtr accel_sub_;
     rclcpp::Subscription<px4_msgs::msg::VehicleAngularVelocity>::SharedPtr wdot_sub_;
+    rclcpp::Subscription<px4_msgs::msg::DistanceSensor>::SharedPtr rng_sub_;
+    Eigen::Vector3d rng_offset_ = Eigen::Vector3d(0.10, 0.0, -0.145);
+    double h_ag_ = 0.0, rng_stamp_ = -1.0;
+    long rng_count_ = 0;
     rclcpp::Subscription<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>::SharedPtr traj_sub_;
     rclcpp::Publisher<px4_msgs::msg::ActuatorMotors>::SharedPtr motors_pub_;
     rclcpp::Publisher<px4_msgs::msg::ActuatorServos>::SharedPtr servos_pub_;

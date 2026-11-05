@@ -29,6 +29,7 @@
 //
 // ROS-free, header-only (the offline simulator and the node share it).
 
+#include "contact_mode.h"
 #include <algorithm>
 #include <complex>
 #include <cmath>
@@ -188,6 +189,16 @@ struct UnifiedGains {
     Vec3 k1_R = Vec3(3.0, 2.0, 0.4);             // [rad/s^2 / sqrt(rad/s)]
     Vec3 k2_R = Vec3(0.6, 0.4, 0.08);            // [rad/s^3]
     Vec3 sta_R_limit = Vec3(4.0, 4.0, 1.5);      // [rad/s^2]
+    // Contact mode (s-CAFE style, Tomic et al. IJRR 2020): the observers model FREE flight, so a ground
+    // contact wrench is outside their model and must not be cancelled (cancelling the pad's reaction on a
+    // banked landing is dynamic rollover). Contact is declared when it is GEOMETRICALLY POSSIBLE -- the
+    // collision hull (a box, centre/size in body axes) at the measured height and attitude is within
+    // contact_margin of the ground -- AND the torque residual is ANOMALOUS against its own free-flight
+    // statistics (squared Mahalanobis distance > contact_chi2, i.e. chi^2_3 at a false-alarm rate of 1e-4),
+    // or no free-flight statistics exist yet (lift-off). In contact both estimates hold their free-flight
+    // means and the integrals hold; the estimate is otherwise unbounded. Off = bit-exact.
+    bool contact_mode = false;
+    ContactModeConfig contact;
     // Translational law: 0 super-twisting (shipped); 1 linear, u = -k_lin s.
     int trans_law = 0;
     Vec3 k_lin = Vec3(1.5, 1.5, 2.0);
@@ -283,6 +294,7 @@ public:
         for (int i = 0; i < 3; ++i) { lz_mod_[i] = lz_meas_[i] = 0.0; r_avg_[i] = 1.0; }
         lock_t_ = 0.0; theta_ax_.setOnes(); lock_updates_ = 0; lag_ax_.setZero(); msync_.setZero();
         w_R_.setZero();
+        contact_ = false; cmode_.release();
         f_meas_lp_.setZero(); f_mod_lp_.setZero();
         t_meas_lp_.setZero(); t_mod_lp_.setZero();
         dob_init_ = false;
@@ -330,6 +342,9 @@ public:
     // the super-twisting integral stays at zero, the wind estimator is idle.
     void setGrounded(bool g) { grounded_ = g; }
     bool grounded() const { return grounded_; }
+    // Height of the body origin above the ground (rangefinder, or its blind-zone upper bound); ok = fresh.
+    void setHeightAboveGround(double h, bool ok) { h_ag_ = h; h_ok_ = ok; }
+    bool contact() const { return contact_; }
     // Replace the estimated wind with a known one (tests: isolates the air
     // data from the rest of the loop).
     void setWindOverride(bool on, const Vec3 &w = Vec3::Zero()) { wind_override_ = on; wind_true_ = w; }
@@ -401,13 +416,17 @@ public:
         }
         t_mod_lp_ += at * (m_in - t_mod_lp_);
         Vec3 F_d = f_meas_lp_ - f_mod_lp_;
+        if (g.contact_mode) {
+            contact_ = cmode_.update(g.contact, t_meas_lp_ - t_mod_lp_, ContactMode::hullClearance(g.contact, R_, h_ag_),
+                                     h_ok_, grounded_, dt);
+        }
         // Gust FORCE statistics, from the observer's unclamped output: the
         // gust forces the airframe actually felt, independent of the airspeed
         // estimate. (The wind estimate is now a slow, rate-limited MEAN -- a
         // wind that could follow gusts could also follow an accelerating
         // aircraft, which is the air-data trap -- so it cannot supply gust
         // statistics any more.)
-        if (!grounded_) {
+        if (!grounded_ && !contact_) {
             if (!gust_init_) { Fd_slow_ = F_d; C_F_.setZero(); gust_init_ = true; }
             Fd_slow_ += (1.0 - std::exp(-dt * 2.0 * M_PI * g.gust_hp_hz)) * (F_d - Fd_slow_);
             const Vec3 hp = F_d - Fd_slow_;
@@ -422,6 +441,10 @@ public:
             if (std::abs(tau_d(i)) > lim) { tcl = true; if (!g.indi_classical) { tau_d(i) = std::clamp(tau_d(i), -lim, lim); } }
         }
         if (!grounded_) { ++n_dob_; n_fclamp_ += fcl; n_tclamp_ += tcl; }
+        if (!grounded_ && g.contact_mode) {
+            if (contact_) { ++n_contact_; } else { ++n_free_; n_fclamp_free_ += fcl; n_tclamp_free_ += tcl; }
+        }
+        if (contact_) { F_d = Fd_slow_; tau_d = cmode_.mean(); }   // hold the free-flight disturbance
         diag_.F_d_hat = F_d;
         {
             const RotorStates rs = rotorStates(m, x_act, v_air_b, omega_);
@@ -439,7 +462,7 @@ public:
         const Vec3 u_sta = (g.trans_law == 1)
                                ? Vec3(-g.k_lin.cwiseProduct(s))
                                : px4_offboard::staReachingStep(s, w_sta_, sta_, g.sta_w_limit,
-                                                               alloc_.saturated(), dt);
+                                                               alloc_.saturated() || contact_, dt);
         Vec3 a_cmd = a_r_ - g.lambda.cwiseProduct(e_v) + u_sta;
         for (int i = 0; i < 3; ++i) { a_cmd(i) = std::clamp(a_cmd(i), -g.accel_max(i), g.accel_max(i)); }
         diag_.a_cmd = a_cmd;
@@ -647,7 +670,7 @@ public:
             if (grounded_) { w_R_.setZero(); }
             px4_offboard::StaGains gr;
             gr.k1 = g.k1_R; gr.k2 = g.k2_R;
-            const bool msat = (alloc_.saturationMask() & (1 << 11)) != 0;
+            const bool msat = (alloc_.saturationMask() & (1 << 11)) != 0 || contact_;
             const Vec3 u_R = px4_offboard::staReachingStep(s_R, w_R_, gr, g.sta_R_limit, msat, dt);
             nu = (g.att_law == 1) ? Vec3(-K_W.cwiseProduct(s_R) + u_R)
                                   : Vec3(-lam_R.cwiseProduct(e_W) + u_R);
@@ -675,7 +698,7 @@ public:
             for (int i = 0; i < 3; ++i) {
                 const double ph = 2.0 * M_PI * g.dither_hz(i) * lock_t_;
                 if (!grounded_) { nu(i) += g.dither_amp(i) * std::sin(ph); }
-                if (!grounded_ && imu_fresh_) {
+                if (!grounded_ && !contact_ && imu_fresh_) {
                     const std::complex<double> ref = std::polar(1.0, -ph);
                     lz_mod_[i] += al * (Wm.M(i) / Jd(i) * ref - lz_mod_[i]);
                     lz_meas_[i] += al * (t_meas(i) / Jd(i) * ref - lz_meas_[i]);
@@ -698,7 +721,7 @@ public:
             theta_v = theta_ax_;
         }
         diag_.eff_theta = theta_v.mean();
-        const Vec3 tau_req = g.indi_classical
+        const Vec3 tau_req = (g.indi_classical && !contact_)
             ? Vec3(t_mod_lp_ + (m.inertia * nu - jwd_lp_ - m.inertia * omega_.cross(omega_ref_b)).cwiseQuotient(theta_v))
             : Vec3(m.inertia * nu + omega_.cross(m.inertia * omega_) - m.inertia * omega_.cross(omega_ref_b) - tau_d);
         diag_.e_R = e_R;
@@ -849,12 +872,23 @@ private:
     long lock_updates_ = 0;
     bool dob_init_ = false;
     long n_dob_ = 0, n_fclamp_ = 0, n_tclamp_ = 0;   // airborne cycles, and cycles with an observer bound active
+    // Contact mode.
+    double h_ag_ = 0.0;
+    bool h_ok_ = false, contact_ = false;
+    ContactMode cmode_;
+    long n_free_ = 0, n_fclamp_free_ = 0, n_tclamp_free_ = 0, n_contact_ = 0;
 
 public:
     // Fraction of airborne cycles on which the force / torque estimate was at its bound
     // (observer form), or would have been (classical form, which has none).
     double forceClampFraction() const { return n_dob_ ? double(n_fclamp_) / n_dob_ : 0.0; }
     double torqueClampFraction() const { return n_dob_ ? double(n_tclamp_) / n_dob_ : 0.0; }
+    // Contact mode: share of airborne cycles in contact, episodes, and the would-be bound OUTSIDE contact.
+    double contactFraction() const { return n_dob_ ? double(n_contact_) / n_dob_ : 0.0; }
+    long contactEpisodes() const { return cmode_.episodes(); }
+    double contactOnsetClearance() const { return cmode_.onsetClearance(); }
+    double freeForceClampFraction() const { return n_free_ ? double(n_fclamp_free_) / n_free_ : 0.0; }
+    double freeTorqueClampFraction() const { return n_free_ ? double(n_tclamp_free_) / n_free_ : 0.0; }
     double effectivenessScale() const { return eff_.scale(); }
     const Vec3 &lockinTheta() const { return theta_ax_; }
     const Vec3 &lockinLag() const { return lag_ax_; }
