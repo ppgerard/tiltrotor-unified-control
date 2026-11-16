@@ -31,6 +31,33 @@ struct ContactModeConfig {
     double confirm_s = 0.03, exit_s = 0.3;
 };
 
+// Height of the body origin above the ground for the contact guard, from a rangefinder whose beam is SILENT in
+// two opposite situations: inside its minimum range (resting on or just above the ground -- contact possible)
+// and with no return at all (above its range, or over a surface it does not see -- contact impossible). The
+// two are told apart by dead reckoning: the ground level in the odometry frame is latched from every valid
+// return (the pad level before the first one), and a silent beam means "near the ground" only while the
+// odometry height above that level is under `blind_ceiling`. Treating every silent beam as near the ground
+// declared contact in free flight at 22 m/s and 25 m (Gazebo, 16 Nov 2026: the simulated lidar renders only a
+// 100 m ground visual; the vehicle's own TFmini-S is out of range above 12 m).
+struct GroundHeight {
+    double z_ground = std::nan("");   // ground level in the odometry frame [m], from the last valid return
+    // d: reported range (non-finite or under dmin: silent; over dmax: out of range) [m]; cos_tilt and lever_z
+    // project the beam and its mount ((R r_sensor).z) on the vertical; z: odometry height of the body origin;
+    // z_pad: odometry height where the vehicle was last known to rest. Returns the height for hullClearance():
+    // measured, 0 when the beam is silent near the ground, 1e3 when it is silent or out of range away from it.
+    double update(double d, double dmin, double dmax, double cos_tilt, double lever_z, double z, double z_pad,
+                  double blind_ceiling = 1.0) {
+        if (std::isfinite(d) && d >= dmin && d <= dmax) {
+            const double h = d * cos_tilt - lever_z;
+            z_ground = z - h;
+            return h;
+        }
+        if (std::isfinite(d) && d > dmax) { return 1e3; }
+        const double zg = std::isfinite(z_ground) ? z_ground : z_pad;
+        return (z - zg < blind_ceiling) ? 0.0 : 1e3;
+    }
+};
+
 class ContactMode {
 public:
     // Lowest point of the hull above the ground, for the body origin at height h with attitude R (world z up).

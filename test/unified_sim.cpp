@@ -48,6 +48,11 @@ namespace {
 double g_ptau = -1.0, g_pservo = -1.0;   // overrides of the drawn actuator-lag multipliers
 // Single-parameter perturbations of the NOMINAL plant (plant=0), for isolation.
 double g_pmass = 1, g_pin = 1, g_pct = 1, g_pcla = 1, g_pcp = 0, g_pcda = 1, g_pcd0 = 1, g_pelev = 1;
+// STRUCTURAL plant variants, which the controller's model class cannot represent by a parameter (applied to
+// every plant, drawn or nominal): pinflow=0 the propellers keep their static thrust at any airspeed (what the
+// Gazebo plugin did before 2 Oct); pslip scales the rotor-wake coverage of the wing panels (0: no slipstream);
+// pstall scales every surface's stall angle (0.75: stalls a quarter earlier). Defaults leave the plant untouched.
+int g_pinflow = 1; double g_pslip = 1, g_pstall = 1;
 int g_pfault_rotor = -1; double g_pfault = 1.0;
 double g_cct = 1, g_ckm = 1, g_cin = 1, g_ccda = 1, g_csurf = 1; int g_iclass = 0, g_nobound = 0; int g_lockin = 0, g_llag = 0; double g_dith = 1, g_ltau = -1, g_dobsc = 1;
 double g_theta = 1, g_eff = 0, g_effmax = -1, g_effexc = -1, g_effhp = -1;   // controller model scales, classical INDI form
@@ -237,6 +242,9 @@ Options parse(int argc, char **argv) {
         else if (k == "pcda") { g_pcda = std::stod(v); }
         else if (k == "pcd0") { g_pcd0 = std::stod(v); }
         else if (k == "pelev") { g_pelev = std::stod(v); }
+        else if (k == "pinflow") { g_pinflow = std::stoi(v); }
+        else if (k == "pslip") { g_pslip = std::stod(v); }
+        else if (k == "pstall") { g_pstall = std::stod(v); }
         else if (k == "rk") { o.rk = std::stod(v); }
         else if (k == "hm") { o.hm = std::stoi(v); }
         else if (k == "hscore") { o.hscore = std::stoi(v); }
@@ -321,6 +329,9 @@ VehicleModel perturbedPlant(unsigned seed, ActuatorDynamics *dyn, double cdax) {
     VehicleModel m = g_pthesis ? makeT2ModelThesis() : makeT2Model();
     if (cdax >= 0.0) { m.cdA.x() = cdax; }
     *dyn = ActuatorDynamics::t2(m, g_pthesis ? 0.010 : 0.030);
+    if (g_pinflow == 0) { m.inflow = false; }
+    if (g_pslip != 1.0) { for (auto &sf : m.surfaces) { sf.slip_fraction *= g_pslip; } }
+    if (g_pstall != 1.0) { for (auto &sf : m.surfaces) { sf.alpha_stall *= g_pstall; } }
     if (seed == 0) {
         m.mass *= g_pmass;
         m.inertia *= g_pin;

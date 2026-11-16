@@ -5,7 +5,7 @@
 // headroom margins m_up/m_back) and the wing angle of attack inside its limit.
 // Also the nacelle angle and pitch at the trim (a = 0).
 //
-//   unified_corridor [margin=N] [alpha_slack=rad] [vmax=24] [dv=1]
+//   unified_corridor [margin=N] [alpha_slack=rad] [vmax=24] [dv=1] [tiltmin=deg]
 //
 // Output: V a_max a_min(decel) tilt_trim pitch_trim, one line per airspeed.
 
@@ -56,7 +56,7 @@ Result trimAt(const VehicleModel &m, const ConfigSolverConfig &cc, double V, dou
 }  // namespace
 
 int main(int argc, char **argv) {
-    double margin = 0.0, alpha_slack = 0.02, vmax = 24.0, dv = 1.0;
+    double margin = 0.0, alpha_slack = 0.02, vmax = 24.0, dv = 1.0, tiltmin_deg = std::nan("");
     for (int i = 1; i < argc; ++i) {
         const std::string s = argv[i];
         const auto e = s.find('=');
@@ -65,10 +65,14 @@ int main(int argc, char **argv) {
         const double v = std::atof(s.substr(e + 1).c_str());
         if (k == "margin") { margin = v; } else if (k == "alpha_slack") { alpha_slack = v; }
         else if (k == "vmax") { vmax = v; } else if (k == "dv") { dv = v; }
+        else if (k == "tiltmin") { tiltmin_deg = v; }
     }
-    const VehicleModel m = makeT2Model();
+    VehicleModel m = makeT2Model();
+    // Design sweep: the backward tilt stop of the nacelles [deg] (the T2's is -7).
+    if (!std::isnan(tiltmin_deg)) { m.tilt_min = tiltmin_deg * M_PI / 180.0; }
     ConfigSolverConfig cc;
     cc.iterations = 5;
+    if (!std::isnan(tiltmin_deg)) { cc.tilt_back = m.tilt_min; }   // the solver keeps its own copy of the stop
     std::printf("# margin %.1f N, alpha slack %.3f rad\n#   V  a_max  a_min  tilt_trim  pitch_trim\n", margin, alpha_slack);
     for (double V = 0.0; V <= vmax + 1e-9; V += dv) {
         const Result t0 = trimAt(m, cc, V, 0.0, margin, alpha_slack);

@@ -391,13 +391,16 @@ private:
     // Height of the body origin above the ground. Inside the minimum range the beam is silent (inf): the body
     // is then anywhere between resting on the ground and the minimum range, so contact is POSSIBLE -- the guard
     // takes the low end (0), not the upper bound, which would close it exactly where contact happens.
+    // The beam is equally silent with no return at all (above its range, or beyond the simulator's ground
+    // visual): there the guard must stay closed, and the odometry height above the last measured ground level
+    // tells which case it is.
     void onRange(const px4_msgs::msg::DistanceSensor::SharedPtr msg) {
         ++rng_count_;
         const double c = std::max(R_(2, 2), 0.3);
-        const double d = msg->current_distance;
-        if (!std::isfinite(d) || d < msg->min_distance) { h_ag_ = 0.0; }
-        else if (d > msg->max_distance) { h_ag_ = 1e3; }
-        else { h_ag_ = d * c - (R_ * rng_offset_).z(); }
+        // A silent beam is "near the ground" only while the odometry says so (GroundHeight, contact_mode.h):
+        // it is also silent with no return at all, at altitude.
+        h_ag_ = ground_height_.update(msg->current_distance, msg->min_distance, msg->max_distance, c,
+                                      (R_ * rng_offset_).z(), p_.z(), z_engage_);
         rng_stamp_ = now().seconds();
     }
     void onAngularVelocity(const px4_msgs::msg::VehicleAngularVelocity::SharedPtr msg) {
@@ -726,6 +729,7 @@ private:
     rclcpp::Subscription<px4_msgs::msg::DistanceSensor>::SharedPtr rng_sub_;
     Eigen::Vector3d rng_offset_ = Eigen::Vector3d(0.10, 0.0, -0.145);
     double h_ag_ = 0.0, rng_stamp_ = -1.0;
+    unified::GroundHeight ground_height_;
     long rng_count_ = 0;
     rclcpp::Subscription<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>::SharedPtr traj_sub_;
     rclcpp::Publisher<px4_msgs::msg::ActuatorMotors>::SharedPtr motors_pub_;

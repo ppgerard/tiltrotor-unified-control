@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <limits>
 #include <string>
 
 using unified::ContactMode;
@@ -128,6 +129,31 @@ int main() {
         check(!after && M.statTime() > 0.0, "released once the hull clears, and statistics start");
         ContactMode G;
         check(!G.update(c, Eigen::Vector3d(5.0, 0.0, 0.0), 0.0, true, true, kDt), "grounded: never contact mode");
+    }
+
+    {   // A silent beam: near the ground (inside the minimum range) or no return at all (at altitude).
+        const double inf = std::numeric_limits<double>::infinity();
+        unified::GroundHeight H;
+        check(H.update(inf, 0.1, 12.0, 1.0, -0.145, 0.105, 0.105) == 0.0,
+              "silent beam on the pad, before any return: near the ground");
+        const double h2 = H.update(1.855, 0.1, 12.0, 1.0, -0.145, 2.105, 0.105);
+        check(std::abs(h2 - 2.0) < 1e-9 && std::abs(H.z_ground - 0.105) < 1e-9,
+              "valid return at 2 m: measured height, ground level latched", std::to_string(h2));
+        check(H.update(inf, 0.1, 12.0, 1.0, -0.145, 25.0, 0.105) == 1e3,
+              "silent beam at 25 m (no return): contact impossible");
+        check(H.update(-inf, 0.1, 12.0, 1.0, -0.145, 25.0, 0.105) == 1e3, "the same for -inf");
+        check(H.update(13.0, 0.1, 12.0, 1.0, -0.145, 14.0, 0.105) == 1e3, "reported beyond the maximum range: impossible");
+        check(H.update(inf, 0.1, 12.0, 1.0, -0.145, 0.30, 0.105) == 0.0,
+              "silent beam back at 0.2 m above the latched ground: near the ground");
+        // The odometry height drifts by 0.3 m in the blind zone (GPS-referenced z): still near the ground.
+        check(H.update(inf, 0.1, 12.0, 1.0, -0.145, 0.105 + 0.3, 0.105) == 0.0, "0.3 m of odometry drift tolerated");
+        unified::GroundHeight D;   // a rangefinder that never returns anything
+        check(D.update(inf, 0.1, 12.0, 1.0, -0.145, 5.0, 0.105) == 1e3,
+              "dead rangefinder, 5 m above the pad level: contact impossible");
+        // Terrain: the ground level follows the last valid return, not the pad.
+        unified::GroundHeight T;
+        T.update(3.0, 0.1, 12.0, 1.0, -0.145, 53.0, 0.0);   // 3.145 m above ground that is 49.855 m above the pad
+        check(T.update(inf, 0.1, 12.0, 1.0, -0.145, 50.2, 0.0) == 0.0, "silent beam 0.35 m above raised terrain: near the ground");
     }
 
     std::printf("\n%s (%d failure%s)\n", g_failures ? "FAILED" : "ALL PASSED", g_failures, g_failures == 1 ? "" : "s");
