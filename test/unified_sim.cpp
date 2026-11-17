@@ -95,6 +95,7 @@ struct Options {
     double drel = -1;    // reserve_x release at this reference deceleration [m/s^2] (0: never)
    // injected vertical-velocity bias [m/s] (PX4's, measured +-0.09-0.15); remove it
    // gust-statistics averaging / slow-mean times [s]
+    double sync = 0.0;   // sync=<ms>: observers' actuator state synchronised with the IMU age above this reference
     double lb_t0 = -1, lb_dur = 0, lb_extra = 0;   // lburst=t0,dur,extra_ms: transport-delay burst (host starvation, mc8 d35)
     int jit = 0, mdelay = 0;   // jit: odometry sampled off the control tick, transport U(4,13) ms (SITL-measured);
                                // mdelay: the controller predicts over each sample's ACTUAL age (the node does)
@@ -204,6 +205,7 @@ Options parse(int argc, char **argv) {
         else if (k == "sdelay") { o.sdelay = std::max(1, std::stoi(v)); }
         else if (k == "adelay") { o.adelay = std::stod(v); }
         else if (k == "cadelay") { o.cadelay = std::stod(v); }
+        else if (k == "sync") { o.sync = std::stod(v); }
         else if (k == "cdelay") { o.cdelay = std::stod(v); }
         else if (k == "jit") { o.jit = std::stoi(v); }
         else if (k == "lburst") {
@@ -552,6 +554,7 @@ int main(int argc, char **argv) {
     if (o.citers >= 0) { cfg.config.iterations = o.citers; }
     if (o.closure >= 0) { cfg.gains.closure_tau = o.closure; }
     if (o.cadelay >= 0) { cfg.act_delay = o.cadelay * 1e-3; }
+    cfg.sync_age_ref = o.sync * 1e-3;
     if (o.kr >= 0) { cfg.gains.K_R *= o.kr; }
     if (o.lam >= 0) { cfg.gains.lambda *= o.lam; }
     if (o.rel >= 0) { cfg.air.release_hold_s = o.rel; }
@@ -670,6 +673,7 @@ int main(int argc, char **argv) {
 
     std::map<int, SegStats> stats;
     std::vector<double> ctl_us;
+    std::vector<double> ages_ms;   // IMU sample age at each control cycle (jit only)
     std::map<int, int> sat_bits;
     Act cmd = P.x;
     std::deque<Act> cmd_hist;   // actuator transport delay (adelay)
@@ -710,6 +714,8 @@ int main(int argc, char **argv) {
             while (!pend.empty() && pend.front().td <= t + 1e-9) { last_meas = pend.front().m; last_ts = pend.front().ts; pend.pop_front(); }
             if (last_ts < 0.0) { continue; }
             if (o.mdelay) { C.setStateDelay(t - last_ts); B.setStateDelay(t - last_ts); }
+            C.setMeasurementAge(t - last_ts);
+            ages_ms.push_back(1e3 * (t - last_ts));
         }
         Meas mm;
         mm.p = P.p + n3(0.01 * o.noise * o.nz_pos);
@@ -894,6 +900,11 @@ int main(int argc, char **argv) {
     std::printf("  EFF theta %.3f updates %d\n", C.effectivenessScale(), C.effectivenessUpdates());
     std::printf("  LOCKIN theta %.3f %.3f %.3f updates %ld\n", C.lockinTheta()(0), C.lockinTheta()(1), C.lockinTheta()(2), C.lockinUpdates());
     std::printf("  LOCKLAG %.4f %.4f %.4f\n", C.lockinLag()(0), C.lockinLag()(1), C.lockinLag()(2));
+    if (!ages_ms.empty()) {
+        std::sort(ages_ms.begin(), ages_ms.end());
+        std::printf("  AGE %.1f ms median, %.1f ms p99, %.1f ms max\n", ages_ms[ages_ms.size() / 2],
+                    ages_ms[static_cast<size_t>(0.99 * (ages_ms.size() - 1))], ages_ms.back());
+    }
     if (!ctl_us.empty()) {
         std::sort(ctl_us.begin(), ctl_us.end());
         std::printf("  CONTROLLER %.0f us median, %.0f us p99, %.0f us max per 10 ms cycle\n", ctl_us[ctl_us.size() / 2],

@@ -133,6 +133,9 @@ public:
         }
         cfg.state_delay = declare_parameter<double>("state_delay", 0.01);
         cfg.act_delay = 1e-3 * declare_parameter<double>("act_delay_ms", 0.0);   // command -> actuator transport delay
+        // IMU age above this reference is added to act_delay for the observers (latency bursts). 0 = off.
+        cfg.sync_age_ref = 1e-3 * declare_parameter<double>("sync_age_ref_ms", 0.0);
+        sync_age_ref_ = cfg.sync_age_ref;
         // Predict over the MEASURED age of each odometry sample (now minus its
         // timestamp_sample; the uXRCE-DDS client time-syncs PX4 stamps to this
         // clock). Measured in SITL: 15-22 ms median, 5-38 ms p5-p95, against
@@ -404,6 +407,7 @@ private:
         rng_stamp_ = now().seconds();
     }
     void onAngularVelocity(const px4_msgs::msg::VehicleAngularVelocity::SharedPtr msg) {
+        imu_sample_us_ = msg->timestamp_sample;
         omega_dot_ = px4_frames::rotateVectorFromToFRD_FLU(
             Eigen::Vector3d(msg->xyz_derivative[0], msg->xyz_derivative[1], msg->xyz_derivative[2]));
         RCLCPP_INFO_ONCE(get_logger(), "First angular acceleration.");
@@ -530,6 +534,25 @@ private:
             if (!ok) {
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                                      "Odometry age %.1f ms implausible (no timesync?): fixed %.0f ms delay.", 1e3 * age, 1e3 * fixed_delay_);
+            }
+        }
+        {
+            const double age = 1e-6 * (static_cast<double>(now().nanoseconds() / 1000) - static_cast<double>(imu_sample_us_));
+            const bool ok = imu_sample_us_ > 0 && std::isfinite(age) && age >= 0.0 && age <= 0.2;
+            controller_.setMeasurementAge(ok ? age : std::nan(""));
+            // The synchronisation reference (sync_age_ref_ms) is the 99th percentile of this age in normal running:
+            // report it every 20 s so it can be read off a hover on the bench or in simulation.
+            if (ok) { imu_age_win_.push_back(1e3 * age); }
+            if (imu_age_win_.size() >= 2000) {
+                std::vector<double> &w = imu_age_win_;
+                std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
+                const double med = w[w.size() / 2];
+                std::nth_element(w.begin(), w.begin() + (w.size() * 99) / 100, w.end());
+                const double p99 = w[(w.size() * 99) / 100];
+                const double mx = *std::max_element(w.begin(), w.end());
+                RCLCPP_INFO(get_logger(), "IMU age over %zu cycles: median %.1f ms, p99 %.1f ms, max %.1f ms (sync ref %.1f ms)",
+                            w.size(), med, p99, mx, 1e3 * sync_age_ref_);
+                w.clear();
             }
         }
         if (law_ == 1) {
@@ -718,6 +741,9 @@ private:
     double z_engage_ = 0.0;
     uint64_t odo_sample_us_ = 0;
     bool measured_delay_ = true;
+    uint64_t imu_sample_us_ = 0;
+    double sync_age_ref_ = 0.0;
+    std::vector<double> imu_age_win_;
     unified::VelocityDebias debias_;
     int air_recoveries_ = 0;
     double max_delay_ = 0.08, fixed_delay_ = 0.01;

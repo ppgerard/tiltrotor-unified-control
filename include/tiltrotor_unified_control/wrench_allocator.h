@@ -136,7 +136,7 @@ public:
     }
     void setWeights(const AllocatorWeights &w) { weights_ = w; }
     void setPreferred(const Act &pref) { pref_ = pref; }
-    void reset(const Act &x0) { x_ = x0; cmd_ = x0; x_des_ = x0; x_seen_ = x0; cmd_hist_.clear(); }
+    void reset(const Act &x0) { x_ = x0; cmd_ = x0; x_des_ = x0; x_seen_ = x0; cmd_hist_.clear(); seen_hist_.clear(); }
     // Transport delay between the command and the actuators [s] (DDS link + autopilot output path).
     // The dynamics inversion plans on the undelayed state (where the actuators WILL be); the
     // observers must compare the measured acceleration against where they ARE, which is the state
@@ -288,12 +288,25 @@ public:
         } else {
             x_seen_ = x_;
         }
+        seen_hist_.push_back(x_seen_);
+        while (seen_hist_.size() > kSeenHist) { seen_hist_.pop_front(); }
         return cmd_;
     }
 
     const Act &state() const { return x_; }
     // The actuator state the plant has NOW (state() delayed by the transport delay).
-    const Act &stateSeen() const { return x_seen_; }
+    // With an extra delay set (a measurement older than its nominal age), the state the plant had that much
+    // earlier: the observers must compare a measurement with the actuators of ITS sample time.
+    const Act &stateSeen() const {
+        if (extra_cycles_ == 0 || seen_hist_.empty()) { return x_seen_; }
+        const size_t k = std::min(static_cast<size_t>(extra_cycles_), seen_hist_.size() - 1);
+        return seen_hist_[seen_hist_.size() - 1 - k];
+    }
+    // Extra delay of the measurements beyond the nominal one [s], rounded to cycles, at most 150 ms. 0 = off.
+    void setSeenExtraDelay(double extra) {
+        extra_cycles_ = static_cast<int>(std::clamp<long>(std::lround(std::max(extra, 0.0) / dt_), 0,
+                                                          static_cast<long>(kSeenHist) - 1));
+    }
     const Act &command() const { return cmd_; }
     const Act &solution() const { return x_des_; }
     const Wrench &modelWrench() const { return model_wrench_; }
@@ -336,6 +349,9 @@ private:
     Act x_ = Act::Zero();
     Act x_seen_ = Act::Zero();
     std::deque<Act> cmd_hist_;
+    static constexpr size_t kSeenHist = 16;
+    std::deque<Act> seen_hist_;
+    int extra_cycles_ = 0;
     double act_delay_ = 0.0;
     Act cmd_ = Act::Zero();
     Act x_des_ = Act::Zero();

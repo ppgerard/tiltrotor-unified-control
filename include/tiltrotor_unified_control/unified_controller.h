@@ -219,6 +219,10 @@ struct UnifiedConfig {
     // otherwise track faithfully as a steady along-track error.
     double state_delay = 0.0;
     double act_delay = 0.0;     // command -> actuator transport delay [s], for the observers (0 = none)
+    // > 0: the IMU measurement's age above this reference [s] is added to act_delay for the observers, so a
+    // measurement that arrives late (a latency burst on the link) is compared with the actuator state of its own
+    // sample time. 0 = off (bit-exact).
+    double sync_age_ref = 0.0;
     bool direct_force = true;   // false: force target = attitude's share only (ablation)
 };
 
@@ -319,6 +323,8 @@ public:
     // state sample at this cycle. The node sets it from the odometry's own
     // timestamp; the fixed cfg.state_delay is the fallback.
     void setStateDelay(double d) { cfg_.state_delay = d; }
+    // Age of the IMU sample (angular acceleration, specific force) at this cycle [s]; NaN = unknown.
+    void setMeasurementAge(double a) { meas_age_ = a; }
     void setState(const Vec3 &p_W, const Vec3 &v_W, const Mat3 &R_WB, const Vec3 &omega_b) {
         p_meas_ = p_W; v_meas_ = v_W; R_ = R_WB; omega_ = omega_b;
     }
@@ -358,6 +364,9 @@ public:
         const double dt = cfg_.dt;
         const VehicleModel &m = cfg_.model;
         const UnifiedGains &g = cfg_.gains;
+        if (cfg_.sync_age_ref > 0.0) {
+            alloc_.setSeenExtraDelay(std::isfinite(meas_age_) ? meas_age_ - cfg_.sync_age_ref : 0.0);
+        }
         const Act &x_act = alloc_.stateSeen();   // == state() unless an actuator delay is set
 
         // ---- Latency compensation ----
@@ -832,6 +841,7 @@ public:
 
 private:
     UnifiedConfig cfg_;
+    double meas_age_ = std::nan("");
     WrenchAllocator alloc_;
     AirDataEstimator air_;
     ConfigSolver solver_;

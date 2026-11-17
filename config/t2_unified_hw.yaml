@@ -2,8 +2,9 @@
 #
 # Every value marked [BENCH] must be measured on the aircraft before the first flight
 # (tools/paper_unified/FLIGHT_TEST_PLAN.md, section 1). The law is the paper's controller as flown in
-# the Gazebo campaign mc12 (arm `pap` in tools/unified_mc_run.sh, 16 Nov 2026), with ONE deliberate
-# difference for the first flights: eff_theta 1.3 instead of 1.0 (see below).
+# the Gazebo campaign mc12 (arm `pap` in tools/unified_mc_run.sh, 16 Nov 2026), with two deliberate
+# differences for the first flights: eff_theta 1.3 instead of 1.0, and the latency-burst
+# synchronisation (sync_age_ref_ms, added 17 Nov after mc12; see below).
 unified_controller:
   ros__parameters:
     # ---- outer layers and configuration (as flown in mc12) ----
@@ -59,6 +60,11 @@ unified_controller:
     # increment form this is part of the model: offline, modelling 10 ms that are not there is free,
     # not modelling 10 ms that are there costs up to 2.7x path error on perturbed plants.
     act_delay_ms: 10.0
+    # Latency bursts: the observers' actuator state is delayed further by (IMU age - sync_age_ref_ms) when the
+    # age exceeds it (17 Nov, xpl/v28: burst failures 185 -> 21 of 378 offline, no change in normal running).
+    # [BENCH] set it to the p99 of the IMU age the node logs over 10 min of the full stack (FLIGHT_TEST_PLAN
+    # 1.7b; Gazebo: 20-25 ms). 0 disables it -- do not fly with 0.
+    sync_age_ref_ms: 25.0
 
     # ---- actuator outputs (offboard direct actuators) ----
     # Servo functions on the real T2 (CA_SV_CS_COUNT 3, then the tilts): Servo1 aileron (one channel),
