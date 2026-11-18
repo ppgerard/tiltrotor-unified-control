@@ -1,6 +1,6 @@
 // ROS 2 node for the unified (whole-envelope) controller of the T2 tiltrotor.
 //
-// The law itself is ROS-free (include/px4_offboard_lowlevel/unified/); this node
+// The law itself is ROS-free (include/tiltrotor_unified_control/); this node
 // only moves data. In:  PX4 odometry, the accelerometer (sensor_combined), the
 // angular acceleration (vehicle_angular_velocity.xyz_derivative), the vehicle
 // status, and the reference on command/trajectory. Out: all nine actuators as
@@ -41,10 +41,10 @@
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <trajectory_msgs/msg/multi_dof_joint_trajectory_point.hpp>
 
-#include "px4_offboard_lowlevel/common/px4_frame_conversions.h"
-#include "px4_offboard_lowlevel/unified/indi_nca_controller.h"
-#include "px4_offboard_lowlevel/unified/unified_controller.h"
-#include "px4_offboard_lowlevel/unified/velocity_debias.h"
+#include "tiltrotor_unified_control/common/px4_frame_conversions.h"
+#include "tiltrotor_unified_control/indi_nca_controller.h"
+#include "tiltrotor_unified_control/unified_controller.h"
+#include "tiltrotor_unified_control/velocity_debias.h"
 
 using namespace std::chrono_literals;
 using std::placeholders::_1;

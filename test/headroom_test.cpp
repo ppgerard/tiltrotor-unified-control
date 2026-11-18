@@ -8,7 +8,7 @@
 // calibration) or stays below it (one-sided, kappa floored at the Gaussian quantile).
 // Returns non-zero if any check fails, so it can be a build test.
 
-#include "px4_offboard_lowlevel/unified/headroom.h"
+#include "tiltrotor_unified_control/headroom.h"
 
 #include <cmath>
 #include <cstdio>

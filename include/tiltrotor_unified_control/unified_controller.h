@@ -1,5 +1,5 @@
-#ifndef PX4_OFFBOARD_UNIFIED_CONTROLLER_H
-#define PX4_OFFBOARD_UNIFIED_CONTROLLER_H
+#ifndef TILTROTOR_UNIFIED_CONTROL_CONTROLLER_H
+#define TILTROTOR_UNIFIED_CONTROL_CONTROLLER_H
 
 // One control law for the whole flight envelope of the T2 tiltrotor: hover,
 // transition at any nacelle angle, wing-borne flight. No modes, no tilt
@@ -36,13 +36,13 @@
 
 #include <eigen3/Eigen/Eigen>
 
-#include "px4_offboard_lowlevel/control/indi_effectiveness.h"
-#include "px4_offboard_lowlevel/control/sta_reaching_law.h"
-#include "px4_offboard_lowlevel/unified/air_data.h"
-#include "px4_offboard_lowlevel/unified/config_solver.h"
-#include "px4_offboard_lowlevel/unified/headroom.h"
-#include "px4_offboard_lowlevel/unified/vehicle_model.h"
-#include "px4_offboard_lowlevel/unified/wrench_allocator.h"
+#include "tiltrotor_unified_control/common/indi_effectiveness.h"
+#include "tiltrotor_unified_control/common/sta_reaching_law.h"
+#include "tiltrotor_unified_control/air_data.h"
+#include "tiltrotor_unified_control/config_solver.h"
+#include "tiltrotor_unified_control/headroom.h"
+#include "tiltrotor_unified_control/vehicle_model.h"
+#include "tiltrotor_unified_control/wrench_allocator.h"
 
 namespace unified {
 
@@ -945,4 +945,4 @@ private:
 
 }  // namespace unified
 
-#endif  // PX4_OFFBOARD_UNIFIED_CONTROLLER_H
+#endif  // TILTROTOR_UNIFIED_CONTROL_CONTROLLER_H

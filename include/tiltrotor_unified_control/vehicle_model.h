@@ -1,5 +1,5 @@
-#ifndef PX4_OFFBOARD_UNIFIED_VEHICLE_MODEL_H
-#define PX4_OFFBOARD_UNIFIED_VEHICLE_MODEL_H
+#ifndef TILTROTOR_UNIFIED_CONTROL_VEHICLE_MODEL_H
+#define TILTROTOR_UNIFIED_CONTROL_VEHICLE_MODEL_H
 
 // The controller's model of the T2 over the WHOLE envelope: every actuator
 // (three rotor speeds, two nacelle tilts, ailerons, elevator, rudder) and an
@@ -349,4 +349,4 @@ inline void scaleModel(VehicleModel &m, double ct, double km, double inertia, do
 
 }  // namespace unified
 
-#endif  // PX4_OFFBOARD_UNIFIED_VEHICLE_MODEL_H
+#endif  // TILTROTOR_UNIFIED_CONTROL_VEHICLE_MODEL_H

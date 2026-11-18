@@ -3,7 +3,7 @@
 // Geometry of the hull guard, the false-alarm rate in free flight with the guard OPEN, detection of a contact
 // torque, that nothing is declared while contact is geometrically impossible, and lift-off.
 // Returns non-zero if any check fails, so it can be a build test.
-#include "px4_offboard_lowlevel/unified/contact_mode.h"
+#include "tiltrotor_unified_control/contact_mode.h"
 
 #include <cmath>
 #include <cstdio>

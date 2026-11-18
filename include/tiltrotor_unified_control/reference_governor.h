@@ -1,5 +1,5 @@
-#ifndef PX4_OFFBOARD_UNIFIED_REFERENCE_GOVERNOR_H
-#define PX4_OFFBOARD_UNIFIED_REFERENCE_GOVERNOR_H
+#ifndef TILTROTOR_UNIFIED_CONTROL_REFERENCE_GOVERNOR_H
+#define TILTROTOR_UNIFIED_CONTROL_REFERENCE_GOVERNOR_H
 
 // Reference governor: time-scaling of a planned trajectory so that a demand the
 // airframe cannot meet becomes LAG along the path instead of a departure from it.
@@ -34,7 +34,7 @@
 
 #include <eigen3/Eigen/Eigen>
 
-#include "px4_offboard_lowlevel/unified/trajectory.h"
+#include "tiltrotor_unified_control/trajectory.h"
 
 namespace unified {
 
@@ -120,4 +120,4 @@ private:
 
 }  // namespace unified
 
-#endif  // PX4_OFFBOARD_UNIFIED_REFERENCE_GOVERNOR_H
+#endif  // TILTROTOR_UNIFIED_CONTROL_REFERENCE_GOVERNOR_H

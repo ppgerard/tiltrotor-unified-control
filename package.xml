@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>tiltrotor_unified_control</name>
+  <version>1.0.0</version>
+  <description>Unified (mode-free) flight control of a limited-tilt tiltrotor without airspeed sensing, in PX4 offboard direct-actuator mode</description>
+  <maintainer email="paul.gerard.1@ens.etsmtl.ca">Paul Gérard</maintainer>
+  <license>BSD-3-Clause</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>eigen</depend>
+  <depend>rclcpp</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>trajectory_msgs</depend>
+  <depend>px4_msgs</depend>
+
+  <!-- launch/landing_sitl.launch.py runs the landing guidance of the thesis package -->
+  <exec_depend>tiltrotor_stsmc_landing</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

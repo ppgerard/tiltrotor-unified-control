@@ -1,5 +1,5 @@
-#ifndef PX4_OFFBOARD_UNIFIED_AIR_DATA_H
-#define PX4_OFFBOARD_UNIFIED_AIR_DATA_H
+#ifndef TILTROTOR_UNIFIED_CONTROL_AIR_DATA_H
+#define TILTROTOR_UNIFIED_CONTROL_AIR_DATA_H
 
 // Air data without a pitot tube: the wind is estimated from the force the
 // airframe FEELS, through the same aerodynamic model the controller flies on.
@@ -37,7 +37,7 @@
 
 #include <eigen3/Eigen/Eigen>
 
-#include "px4_offboard_lowlevel/unified/vehicle_model.h"
+#include "tiltrotor_unified_control/vehicle_model.h"
 
 namespace unified {
 
@@ -363,4 +363,4 @@ private:
 
 }  // namespace unified
 
-#endif  // PX4_OFFBOARD_UNIFIED_AIR_DATA_H
+#endif  // TILTROTOR_UNIFIED_CONTROL_AIR_DATA_H

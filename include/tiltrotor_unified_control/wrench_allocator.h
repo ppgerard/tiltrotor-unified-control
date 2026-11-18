@@ -1,5 +1,5 @@
-#ifndef PX4_OFFBOARD_UNIFIED_WRENCH_ALLOCATOR_H
-#define PX4_OFFBOARD_UNIFIED_WRENCH_ALLOCATOR_H
+#ifndef TILTROTOR_UNIFIED_CONTROL_WRENCH_ALLOCATOR_H
+#define TILTROTOR_UNIFIED_CONTROL_WRENCH_ALLOCATOR_H
 
 // Allocation of a desired TOTAL body wrench (propulsion + aerodynamics) over all
 // nine actuators of the T2, with every actuator's dynamics inverted (ANDI).
@@ -25,8 +25,8 @@
 
 #include <eigen3/Eigen/Eigen>
 
-#include "px4_offboard_lowlevel/unified/box_ls.h"
-#include "px4_offboard_lowlevel/unified/vehicle_model.h"
+#include "tiltrotor_unified_control/box_ls.h"
+#include "tiltrotor_unified_control/vehicle_model.h"
 
 namespace unified {
 
@@ -369,4 +369,4 @@ private:
 
 }  // namespace unified
 
-#endif  // PX4_OFFBOARD_UNIFIED_WRENCH_ALLOCATOR_H
+#endif  // TILTROTOR_UNIFIED_CONTROL_WRENCH_ALLOCATOR_H

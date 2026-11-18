@@ -1,7 +1,7 @@
 # The unified (whole-envelope) controller on the REAL T2 (t2_unified_hw.launch.py).
 #
 # Every value marked [BENCH] must be measured on the aircraft before the first flight
-# (tools/paper_unified/FLIGHT_TEST_PLAN.md, section 1). The law is the paper's controller as flown in
+# (docs/FLIGHT_TEST_PLAN.md, section 1). The law is the paper's controller as flown in
 # the Gazebo campaign mc12 (arm `pap` in tools/unified_mc_run.sh, 16 Nov 2026), with two deliberate
 # differences for the first flights: eff_theta 1.3 instead of 1.0, and the latency-burst
 # synchronisation (sync_age_ref_ms, added 17 Nov after mc12; see below).

@@ -1,10 +1,10 @@
 """The unified (whole-envelope) controller on the real T2, outdoors with GNSS.
 
-    ros2 launch px4_offboard_lowlevel t2_unified_hw.launch.py scenario:=hover
-    ros2 launch px4_offboard_lowlevel t2_unified_hw.launch.py scenario:=slow_square controller:=px4vtol
+    ros2 launch tiltrotor_unified_control t2_unified_hw.launch.py scenario:=hover
+    ros2 launch tiltrotor_unified_control t2_unified_hw.launch.py scenario:=slow_square controller:=px4vtol
 
 Starts:
-  unified_controller_node     the law (config/exp/t2_unified_hw.yaml)   [controller:=unified]
+  unified_controller_node     the law (config/t2_unified_hw.yaml)   [controller:=unified]
   px4_vtol_bridge_node        the same reference flown by PX4's VTOL stack [controller:=px4vtol]
   envelope_trajectory_node    the scenario, starting WHERE THE AIRCRAFT IS when offboard is engaged
                               (takeoff_alt 0): take off manually, hand over at altitude
@@ -14,7 +14,7 @@ It does NOT start the uXRCE-DDS agent (that belongs to the link):
     MicroXRCEAgent serial --dev /dev/ttyAMA0 -b 921600     # or udp4 over Ethernet/USB
 
 BEFORE THE FIRST FLIGHT: every [BENCH] value in t2_unified_hw.yaml, and the bench checks and the order
-of test blocks in tools/paper_unified/FLIGHT_TEST_PLAN.md. Scenarios in flight-test order: hover,
+of test blocks in docs/FLIGHT_TEST_PLAN.md. Scenarios in flight-test order: hover,
 slow_square, slow_circle, intermediate_c, then (block D, >= 30 m AGL, long field) transition_c,
 cruise_turns_c. Never fly the original (non-_c) transition/fast/vmax references: their decelerations
 cross the conversion corridor.
@@ -32,8 +32,8 @@ from launch_ros.actions import Node
 
 
 def generate_launch_description():
-    share = get_package_share_directory('px4_offboard_lowlevel')
-    hw = os.path.join(share, 'config', 'exp', 't2_unified_hw.yaml')
+    share = get_package_share_directory('tiltrotor_unified_control')
+    hw = os.path.join(share, 'config', 't2_unified_hw.yaml')
 
     scenario = LaunchConfiguration('scenario')
     controller = LaunchConfiguration('controller')
@@ -57,11 +57,11 @@ def generate_launch_description():
     px4vtol = IfCondition(PythonExpression(["'", controller, "' == 'px4vtol'"]))
 
     nodes = [
-        Node(package='px4_offboard_lowlevel', executable='unified_controller_node', name='unified_controller',
+        Node(package='tiltrotor_unified_control', executable='unified_controller_node', name='unified_controller',
              parameters=[hw, {'status_topic': status_topic}], output='screen', condition=unified),
-        Node(package='px4_offboard_lowlevel', executable='px4_vtol_bridge_node', name='px4_vtol_bridge',
+        Node(package='tiltrotor_unified_control', executable='px4_vtol_bridge_node', name='px4_vtol_bridge',
              parameters=[{'fw_speed': 12.0, 'mc_speed': 9.0}], output='screen', condition=px4vtol),
-        Node(package='px4_offboard_lowlevel', executable='envelope_trajectory_node', name='envelope_trajectory',
+        Node(package='tiltrotor_unified_control', executable='envelope_trajectory_node', name='envelope_trajectory',
              parameters=[{'scenario': scenario, 'takeoff_alt': 0.0, 'status_topic': status_topic,
                           'gov_enable': PythonExpression(["'", governor, "' == 'true' and '", controller,
                                                           "' == 'unified'"]),

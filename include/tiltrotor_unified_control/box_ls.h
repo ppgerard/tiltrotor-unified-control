@@ -1,5 +1,5 @@
-#ifndef PX4_OFFBOARD_UNIFIED_BOX_LS_H
-#define PX4_OFFBOARD_UNIFIED_BOX_LS_H
+#ifndef TILTROTOR_UNIFIED_CONTROL_BOX_LS_H
+#define TILTROTOR_UNIFIED_CONTROL_BOX_LS_H
 
 // Box-constrained least squares of any (small) size:
 //
@@ -97,4 +97,4 @@ Eigen::Matrix<double, N, 1> solveBoxLS(const Eigen::Matrix<double, Eigen::Dynami
 
 }  // namespace unified
 
-#endif  // PX4_OFFBOARD_UNIFIED_BOX_LS_H
+#endif  // TILTROTOR_UNIFIED_CONTROL_BOX_LS_H

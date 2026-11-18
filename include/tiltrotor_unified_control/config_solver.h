@@ -1,5 +1,5 @@
-#ifndef PX4_OFFBOARD_UNIFIED_CONFIG_SOLVER_H
-#define PX4_OFFBOARD_UNIFIED_CONFIG_SOLVER_H
+#ifndef TILTROTOR_UNIFIED_CONTROL_CONFIG_SOLVER_H
+#define TILTROTOR_UNIFIED_CONTROL_CONFIG_SOLVER_H
 
 // The configuration layer of the unified controller: given the total force the
 // position loop needs, choose the ATTITUDE (roll, pitch and, when free, yaw)
@@ -44,8 +44,8 @@
 
 #include <eigen3/Eigen/Eigen>
 
-#include "px4_offboard_lowlevel/unified/box_ls.h"
-#include "px4_offboard_lowlevel/unified/vehicle_model.h"
+#include "tiltrotor_unified_control/box_ls.h"
+#include "tiltrotor_unified_control/vehicle_model.h"
 
 namespace unified {
 
@@ -761,4 +761,4 @@ private:
 
 }  // namespace unified
 
-#endif  // PX4_OFFBOARD_UNIFIED_CONFIG_SOLVER_H
+#endif  // TILTROTOR_UNIFIED_CONTROL_CONFIG_SOLVER_H

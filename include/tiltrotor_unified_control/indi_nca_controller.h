@@ -1,5 +1,5 @@
-#ifndef PX4_OFFBOARD_UNIFIED_INDI_NCA_CONTROLLER_H
-#define PX4_OFFBOARD_UNIFIED_INDI_NCA_CONTROLLER_H
+#ifndef TILTROTOR_UNIFIED_CONTROL_INDI_NCA_CONTROLLER_H
+#define TILTROTOR_UNIFIED_CONTROL_INDI_NCA_CONTROLLER_H
 
 // STATE-OF-THE-ART BASELINE: a unified incremental nonlinear controller with the
 // attitude as a virtual actuator, re-implemented after Mancinelli, Remes, de Croon
@@ -36,12 +36,12 @@
 
 #include <eigen3/Eigen/Eigen>
 
-#include "px4_offboard_lowlevel/control/sta_reaching_law.h"
-#include "px4_offboard_lowlevel/unified/air_data.h"
-#include "px4_offboard_lowlevel/unified/box_ls.h"
-#include "px4_offboard_lowlevel/unified/headroom.h"
-#include "px4_offboard_lowlevel/unified/vehicle_model.h"
-#include "px4_offboard_lowlevel/unified/wrench_allocator.h"
+#include "tiltrotor_unified_control/common/sta_reaching_law.h"
+#include "tiltrotor_unified_control/air_data.h"
+#include "tiltrotor_unified_control/box_ls.h"
+#include "tiltrotor_unified_control/headroom.h"
+#include "tiltrotor_unified_control/vehicle_model.h"
+#include "tiltrotor_unified_control/wrench_allocator.h"
 
 namespace unified {
 
@@ -402,4 +402,4 @@ private:
 
 }  // namespace unified
 
-#endif  // PX4_OFFBOARD_UNIFIED_INDI_NCA_CONTROLLER_H
+#endif  // TILTROTOR_UNIFIED_CONTROL_INDI_NCA_CONTROLLER_H

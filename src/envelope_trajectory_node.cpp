@@ -1,10 +1,10 @@
 // Whole-envelope reference for the unified controller: one of the offline
-// simulator's scenarios (include/px4_offboard_lowlevel/unified/trajectory.h),
+// simulator's scenarios (include/tiltrotor_unified_control/trajectory.h),
 // prefixed by a vertical takeoff from wherever the vehicle sits when it is
 // armed in offboard. Publishes command/trajectory at 100 Hz (position, heading,
 // velocity, acceleration), the topic every control law in this package reads.
 //
-//   ros2 run px4_offboard_lowlevel envelope_trajectory_node --ros-args
+//   ros2 run tiltrotor_unified_control envelope_trajectory_node --ros-args
 //       -p scenario:=transition -p takeoff_alt:=25.0
 
 #include <chrono>
@@ -18,9 +18,9 @@
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <trajectory_msgs/msg/multi_dof_joint_trajectory_point.hpp>
 
-#include "px4_offboard_lowlevel/common/px4_frame_conversions.h"
-#include "px4_offboard_lowlevel/unified/reference_governor.h"
-#include "px4_offboard_lowlevel/unified/trajectory.h"
+#include "tiltrotor_unified_control/common/px4_frame_conversions.h"
+#include "tiltrotor_unified_control/reference_governor.h"
+#include "tiltrotor_unified_control/trajectory.h"
 
 using namespace std::chrono_literals;
 using std::placeholders::_1;

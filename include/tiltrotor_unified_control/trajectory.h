@@ -1,5 +1,5 @@
-#ifndef PX4_OFFBOARD_UNIFIED_TRAJECTORY_H
-#define PX4_OFFBOARD_UNIFIED_TRAJECTORY_H
+#ifndef TILTROTOR_UNIFIED_CONTROL_TRAJECTORY_H
+#define TILTROTOR_UNIFIED_CONTROL_TRAJECTORY_H
 
 // Reference trajectories for the whole envelope: a chain of segments, each
 // ramping the path speed, the turn rate and the climb rate smoothly (quintic
@@ -193,4 +193,4 @@ private:
 
 }  // namespace unified
 
-#endif  // PX4_OFFBOARD_UNIFIED_TRAJECTORY_H
+#endif  // TILTROTOR_UNIFIED_CONTROL_TRAJECTORY_H

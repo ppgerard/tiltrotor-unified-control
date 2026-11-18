@@ -35,11 +35,11 @@
 #include <random>
 #include <string>
 
-#include "px4_offboard_lowlevel/unified/indi_nca_controller.h"
-#include "px4_offboard_lowlevel/unified/reference_governor.h"
-#include "px4_offboard_lowlevel/unified/trajectory.h"
-#include "px4_offboard_lowlevel/unified/unified_controller.h"
-#include "px4_offboard_lowlevel/unified/velocity_debias.h"
+#include "tiltrotor_unified_control/indi_nca_controller.h"
+#include "tiltrotor_unified_control/reference_governor.h"
+#include "tiltrotor_unified_control/trajectory.h"
+#include "tiltrotor_unified_control/unified_controller.h"
+#include "tiltrotor_unified_control/velocity_debias.h"
 
 using namespace unified;
 

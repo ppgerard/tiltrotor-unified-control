@@ -14,8 +14,8 @@
 #include <cstdlib>
 #include <string>
 
-#include "px4_offboard_lowlevel/unified/config_solver.h"
-#include "px4_offboard_lowlevel/unified/vehicle_model.h"
+#include "tiltrotor_unified_control/config_solver.h"
+#include "tiltrotor_unified_control/vehicle_model.h"
 
 using namespace unified;
 

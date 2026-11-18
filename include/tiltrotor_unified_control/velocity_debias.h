@@ -1,12 +1,12 @@
-#ifndef PX4_OFFBOARD_UNIFIED_VELOCITY_DEBIAS_H
-#define PX4_OFFBOARD_UNIFIED_VELOCITY_DEBIAS_H
+#ifndef TILTROTOR_UNIFIED_CONTROL_VELOCITY_DEBIAS_H
+#define TILTROTOR_UNIFIED_CONTROL_VELOCITY_DEBIAS_H
 
 // PX4's reported velocity carries a slowly varying bias that its own reported
 // position does not. Measured in SITL against groundtruth (2 Oct 2026): vertical
 // velocity off by +-0.09-0.15 m/s per run, the derivative of the reported
 // position unbiased to 7 mm/s. The sliding surface s = e_v + Lambda e_p turns a
 // velocity bias b into a steady position offset -b/Lambda: 5-7 cm of altitude in
-// every hover. (The landing work met the same bias; see the project notes, item 7.)
+// every hover. (The thesis landing work met the same bias.)
 //
 // Complementary split: the reported velocity keeps its bandwidth, the position
 // derivative supplies its mean.
@@ -54,4 +54,4 @@ private:
 
 }  // namespace unified
 
-#endif  // PX4_OFFBOARD_UNIFIED_VELOCITY_DEBIAS_H
+#endif  // TILTROTOR_UNIFIED_CONTROL_VELOCITY_DEBIAS_H
