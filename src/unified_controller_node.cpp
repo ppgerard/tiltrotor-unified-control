@@ -163,6 +163,12 @@ public:
         // Remove it against the position derivative (velocity_debias.h). 0 disables.
         debias_ = unified::VelocityDebias(declare_parameter<double>("velocity_debias_tau", 1.0));
         max_delay_ = declare_parameter<double>("max_delay", 0.08);
+        // 18 Nov 2026 (mc13 smoke test): an age above max_delay is not necessarily a missing time sync -- a stalled
+        // link delivers ages of 80-100 ms. Falling back to the fixed delay then flips the prediction between the
+        // true age and 10 ms from one cycle to the next (a 1 m jump at 16 m/s). delay_clamp_max > 0: ages in
+        // [0, 0.5 s] are plausible and the prediction uses min(age, delay_clamp_max); only outside that range
+        // does the fixed delay apply. 0 = the previous rule, bit-exact.
+        delay_clamp_max_ = declare_parameter<double>("delay_clamp_max", 0.0);
         fixed_delay_ = cfg.state_delay;
         cfg.config.reserve_enable = declare_parameter<bool>("reserve_enable", true);
         cfg.config.yaw_decouple_decel = declare_parameter<double>("yaw_decouple_decel", cfg.config.yaw_decouple_decel);
@@ -585,9 +591,11 @@ private:
         controller_.setHeightAboveGround(h_ag_, rng_stamp_ > 0.0 && now().seconds() - rng_stamp_ < 0.3);
         if (measured_delay_) {
             const double age = 1e-6 * (static_cast<double>(now().nanoseconds() / 1000) - static_cast<double>(odo_sample_us_));
-            const bool ok = std::isfinite(age) && age >= 0.0 && age <= max_delay_;
-            controller_.setStateDelay(ok ? age : fixed_delay_);
-            baseline_.setStateDelay(ok ? age : fixed_delay_);
+            const bool clamp = delay_clamp_max_ > 0.0;
+            const bool ok = std::isfinite(age) && age >= 0.0 && age <= (clamp ? 0.5 : max_delay_);
+            const double d = ok ? (clamp ? std::min(age, delay_clamp_max_) : age) : fixed_delay_;
+            controller_.setStateDelay(d);
+            baseline_.setStateDelay(d);
             if (!ok) {
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                                      "Odometry age %.1f ms implausible (no timesync?): fixed %.0f ms delay.", 1e3 * age, 1e3 * fixed_delay_);
@@ -806,7 +814,7 @@ private:
     std::vector<double> imu_age_win_;
     unified::VelocityDebias debias_;
     int air_recoveries_ = 0;
-    double max_delay_ = 0.08, fixed_delay_ = 0.01;
+    double max_delay_ = 0.08, fixed_delay_ = 0.01, delay_clamp_max_ = 0.0;
 
     rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_sub_;
