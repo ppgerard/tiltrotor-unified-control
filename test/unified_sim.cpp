@@ -427,8 +427,9 @@ struct Plant {
 };
 
 struct Meas {
-    Vec3 p, v, omega, a_spf, omega_dot;
-    Mat3 R;
+    Vec3 p = Vec3::Zero(), v = Vec3::Zero(), omega = Vec3::Zero(), a_spf = Vec3::Zero(),
+         omega_dot = Vec3::Zero();
+    Mat3 R = Mat3::Identity();
 };
 
 struct SegStats {
