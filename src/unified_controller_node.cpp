@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -136,6 +138,19 @@ public:
         // IMU age above this reference is added to act_delay for the observers (latency bursts). 0 = off.
         cfg.sync_age_ref = 1e-3 * declare_parameter<double>("sync_age_ref_ms", 0.0);
         sync_age_ref_ = cfg.sync_age_ref;
+        // TEST ONLY (18 Nov 2026): latency-burst injection, a stalled link. From burst_t1 and burst_t2 seconds
+        // after engagement, for burst_dur seconds, the odometry and IMU messages are held back burst_extra_ms
+        // and then delivered in order (DDS does not reorder). burst_extra_ms 0 = off: messages are handled on
+        // arrival exactly as before.
+        burst_t1_ = declare_parameter<double>("burst_t1", 0.0);
+        burst_t2_ = declare_parameter<double>("burst_t2", 0.0);
+        burst_dur_ = declare_parameter<double>("burst_dur", 1.5);
+        burst_extra_ = 1e-3 * declare_parameter<double>("burst_extra_ms", 0.0);
+        burst_on_ = burst_extra_ > 0.0 && (burst_t1_ > 0.0 || burst_t2_ > 0.0);
+        if (burst_on_) {
+            RCLCPP_WARN(get_logger(), "TEST: latency bursts of +%.0f ms for %.1f s at %.1f s and %.1f s after engagement.",
+                        1e3 * burst_extra_, burst_dur_, burst_t1_, burst_t2_);
+        }
         // Predict over the MEASURED age of each odometry sample (now minus its
         // timestamp_sample; the uXRCE-DDS client time-syncs PX4 stamps to this
         // clock). Measured in SITL: 15-22 ms median, 5-38 ms p5-p95, against
@@ -375,7 +390,47 @@ public:
     }
 
 private:
+    // Test-only delivery path (burst_extra_ms > 0): every odometry and IMU message goes through a FIFO whose
+    // release time is its arrival plus the injected extra latency, never earlier than the message before it.
+    void hold(std::function<void()> f) {
+        const double t = now().seconds();
+        const double extra = inBurst(t) ? burst_extra_ : 0.0;
+        held_release_ = std::max(held_release_, t + extra);
+        held_.emplace_back(held_release_, std::move(f));
+    }
+    bool inBurst(double t) const {
+        if (engaged_t_ <= 0.0) { return false; }
+        const double te = t - engaged_t_;
+        for (const double tb : {burst_t1_, burst_t2_}) {
+            if (tb > 0.0 && te >= tb && te < tb + burst_dur_) { return true; }
+        }
+        return false;
+    }
+    void releaseHeld() {
+        const double t = now().seconds();
+        const bool b = inBurst(t);
+        if (b != burst_logged_) {
+            RCLCPP_WARN(get_logger(), "TEST latency burst %s at t = %.3f", b ? "START" : "END", t);
+            burst_logged_ = b;
+        }
+        while (!held_.empty() && held_.front().first <= t) {
+            held_.front().second();
+            held_.pop_front();
+        }
+    }
     void onOdometry(const px4_msgs::msg::VehicleOdometry::SharedPtr msg) {
+        if (burst_on_) { hold([this, msg]() { handleOdometry(msg); }); return; }
+        handleOdometry(msg);
+    }
+    void onSensorCombined(const px4_msgs::msg::SensorCombined::SharedPtr msg) {
+        if (burst_on_) { hold([this, msg]() { handleSensorCombined(msg); }); return; }
+        handleSensorCombined(msg);
+    }
+    void onAngularVelocity(const px4_msgs::msg::VehicleAngularVelocity::SharedPtr msg) {
+        if (burst_on_) { hold([this, msg]() { handleAngularVelocity(msg); }); return; }
+        handleAngularVelocity(msg);
+    }
+    void handleOdometry(const px4_msgs::msg::VehicleOdometry::SharedPtr msg) {
         Eigen::Quaterniond q;
         px4_frames::eigenOdometryFromPX4Msg(msg, p_, q, v_, omega_);
         odo_sample_us_ = msg->timestamp_sample;
@@ -385,7 +440,7 @@ private:
         have_odom_ = true;
         RCLCPP_INFO_ONCE(get_logger(), "First odometry.");
     }
-    void onSensorCombined(const px4_msgs::msg::SensorCombined::SharedPtr msg) {
+    void handleSensorCombined(const px4_msgs::msg::SensorCombined::SharedPtr msg) {
         a_spf_ = px4_frames::rotateVectorFromToFRD_FLU(Eigen::Vector3d(
             msg->accelerometer_m_s2[0], msg->accelerometer_m_s2[1], msg->accelerometer_m_s2[2]));
         accel_fresh_ = true;
@@ -406,7 +461,7 @@ private:
                                       (R_ * rng_offset_).z(), p_.z(), z_engage_);
         rng_stamp_ = now().seconds();
     }
-    void onAngularVelocity(const px4_msgs::msg::VehicleAngularVelocity::SharedPtr msg) {
+    void handleAngularVelocity(const px4_msgs::msg::VehicleAngularVelocity::SharedPtr msg) {
         imu_sample_us_ = msg->timestamp_sample;
         omega_dot_ = px4_frames::rotateVectorFromToFRD_FLU(
             Eigen::Vector3d(msg->xyz_derivative[0], msg->xyz_derivative[1], msg->xyz_derivative[2]));
@@ -425,6 +480,7 @@ private:
             baseline_.setState(p_, v_, R_, omega_);
             baseline_.reset(x0);
             z_engage_ = p_.z();
+            engaged_t_ = now().seconds();
             airborne_ = false;
             // Idle on the pad until the reference leaves it (same path as after a touchdown):
             // at hover thrust with nothing climbing, the aircraft is weightless on the pad and
@@ -461,6 +517,7 @@ private:
     }
 
     void step() {
+        if (burst_on_) { releaseHeld(); }
         if (!have_odom_) {
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Waiting for odometry on %s.", odom_topic_.c_str());
             return;
@@ -743,6 +800,9 @@ private:
     bool measured_delay_ = true;
     uint64_t imu_sample_us_ = 0;
     double sync_age_ref_ = 0.0;
+    double burst_t1_ = 0.0, burst_t2_ = 0.0, burst_dur_ = 1.5, burst_extra_ = 0.0, engaged_t_ = 0.0, held_release_ = 0.0;
+    bool burst_on_ = false, burst_logged_ = false;
+    std::deque<std::pair<double, std::function<void()>>> held_;
     std::vector<double> imu_age_win_;
     unified::VelocityDebias debias_;
     int air_recoveries_ = 0;
