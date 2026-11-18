@@ -223,6 +223,12 @@ struct UnifiedConfig {
     // measurement that arrives late (a latency burst on the link) is compared with the actuator state of its own
     // sample time. 0 = off (bit-exact).
     double sync_age_ref = 0.0;
+    // Attitude prediction in latency bursts (18 Nov 2026, MC13): when the state is older than att_predict_ref [s],
+    // the attitude and the body rate are predicted forward over the excess age (at most 150 ms) from the measured
+    // rate and angular acceleration, as position and velocity already are over the whole age. < 0 = off,
+    // bit-exact. Found in Gazebo: with +50 ms of extra state latency at 20 m/s the wing-borne pitch loop swings
+    // +-30 deg within 0.5 s whatever the increment does.
+    double att_predict_ref = -1.0;
     bool direct_force = true;   // false: force target = attitude's share only (ablation)
 };
 
@@ -375,6 +381,15 @@ public:
             const Vec3 acc = R_ * a_spf_ - m.gravity * Vec3::UnitZ();
             p_ = p_meas_ + v_meas_ * d + 0.5 * acc * d * d;
             v_ = v_meas_ + acc * d;
+            if (cfg_.att_predict_ref >= 0.0) {
+                const double da = std::clamp(d - cfg_.att_predict_ref, 0.0, 0.15);
+                if (da > 0.0) {
+                    const Vec3 rv = omega_ * da + 0.5 * omega_dot_ * da * da;   // body-frame rotation vector
+                    const double ang = rv.norm();
+                    if (ang > 1e-9) { R_ = R_ * Eigen::AngleAxisd(ang, rv / ang).toRotationMatrix(); }
+                    omega_ += omega_dot_ * da;
+                }
+            }
         }
 
         // ---- Air data ----

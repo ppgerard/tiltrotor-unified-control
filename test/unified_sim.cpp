@@ -95,6 +95,7 @@ struct Options {
     double drel = -1;    // reserve_x release at this reference deceleration [m/s^2] (0: never)
    // injected vertical-velocity bias [m/s] (PX4's, measured +-0.09-0.15); remove it
    // gust-statistics averaging / slow-mean times [s]
+    double apred = -1.0; // apred=<ms>: attitude predicted over the state age above this reference (< 0 off)
     double sync = 0.0;   // sync=<ms>: observers' actuator state synchronised with the IMU age above this reference
     double lb_t0 = -1, lb_dur = 0, lb_extra = 0;   // lburst=t0,dur,extra_ms: transport-delay burst (host starvation, mc8 d35)
     int jit = 0, mdelay = 0;   // jit: odometry sampled off the control tick, transport U(4,13) ms (SITL-measured);
@@ -206,6 +207,7 @@ Options parse(int argc, char **argv) {
         else if (k == "adelay") { o.adelay = std::stod(v); }
         else if (k == "cadelay") { o.cadelay = std::stod(v); }
         else if (k == "sync") { o.sync = std::stod(v); }
+        else if (k == "apred") { o.apred = std::stod(v); }
         else if (k == "cdelay") { o.cdelay = std::stod(v); }
         else if (k == "jit") { o.jit = std::stoi(v); }
         else if (k == "lburst") {
@@ -555,6 +557,7 @@ int main(int argc, char **argv) {
     if (o.closure >= 0) { cfg.gains.closure_tau = o.closure; }
     if (o.cadelay >= 0) { cfg.act_delay = o.cadelay * 1e-3; }
     cfg.sync_age_ref = o.sync * 1e-3;
+    cfg.att_predict_ref = o.apred < 0.0 ? -1.0 : o.apred * 1e-3;
     if (o.kr >= 0) { cfg.gains.K_R *= o.kr; }
     if (o.lam >= 0) { cfg.gains.lambda *= o.lam; }
     if (o.rel >= 0) { cfg.air.release_hold_s = o.rel; }

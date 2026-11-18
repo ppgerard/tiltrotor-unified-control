@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include <geometry_msgs/msg/vector3.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <px4_msgs/msg/actuator_motors.hpp>
@@ -137,11 +138,23 @@ public:
         cfg.act_delay = 1e-3 * declare_parameter<double>("act_delay_ms", 0.0);   // command -> actuator transport delay
         // IMU age above this reference is added to act_delay for the observers (latency bursts). 0 = off.
         cfg.sync_age_ref = 1e-3 * declare_parameter<double>("sync_age_ref_ms", 0.0);
+        // < 0: off (bit-exact). >= 0: attitude and rate predicted over the state age above this reference [ms].
+        {
+            const double r = declare_parameter<double>("att_predict_ref_ms", -1.0);
+            cfg.att_predict_ref = r < 0.0 ? -1.0 : 1e-3 * r;
+        }
         sync_age_ref_ = cfg.sync_age_ref;
         // TEST ONLY (18 Nov 2026): latency-burst injection, a stalled link. From burst_t1 and burst_t2 seconds
         // after engagement, for burst_dur seconds, the odometry and IMU messages are held back burst_extra_ms
         // and then delivered in order (DDS does not reorder). burst_extra_ms 0 = off: messages are handled on
         // arrival exactly as before.
+        // TEST ONLY (18 Nov 2026): perfect air data. The controller uses the TRUE wind the simulator applies
+        // (BodyAero's mean + gusts + turbulence, bridged on /t2/body_aero/wind, world ENU) instead of its own
+        // estimate: an upper bound on what any airspeed sensor could provide. false = the estimate, bit-exact.
+        oracle_wind_ = declare_parameter<bool>("oracle_wind", false);
+        if (oracle_wind_) {
+            RCLCPP_WARN(get_logger(), "TEST: oracle air data -- the controller flies on the simulator's true wind.");
+        }
         burst_t1_ = declare_parameter<double>("burst_t1", 0.0);
         burst_t2_ = declare_parameter<double>("burst_t2", 0.0);
         burst_dur_ = declare_parameter<double>("burst_dur", 1.5);
@@ -362,6 +375,14 @@ public:
             "/fmu/out/distance_sensor", qos, std::bind(&UnifiedControllerNode::onRange, this, _1));
         traj_sub_ = create_subscription<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>(
             traj_topic_, 10, std::bind(&UnifiedControllerNode::onTrajectory, this, _1));
+        if (oracle_wind_) {
+            wind_sub_ = create_subscription<geometry_msgs::msg::Vector3>(
+                "/t2/body_aero/wind", 50, [this](const geometry_msgs::msg::Vector3 &m) {
+                    wind_true_ = Eigen::Vector3d(m.x, m.y, m.z);
+                    if (!have_wind_) { RCLCPP_INFO(get_logger(), "First true wind (oracle air data)."); }
+                    have_wind_ = true;
+                });
+        }
 
         motors_pub_ = create_publisher<px4_msgs::msg::ActuatorMotors>("/fmu/in/actuator_motors", 10);
         servos_pub_ = create_publisher<px4_msgs::msg::ActuatorServos>("/fmu/in/actuator_servos", 10);
@@ -632,6 +653,7 @@ private:
         controller_.setState(p_, v_, R_, omega_);
         controller_.setImu(a_spf_, omega_dot_, accel_fresh_);
         controller_.setReference(p_r_, v_r_, a_r_, psi_r_);
+        if (oracle_wind_ && have_wind_) { controller_.setWindOverride(true, wind_true_); }
         const unified::Act &cmd = controller_.update();
         if (controller_.airData().recoveries() != air_recoveries_) {
             air_recoveries_ = controller_.airData().recoveries();
@@ -714,7 +736,8 @@ private:
         for (int i = 0; i < 3; ++i) { a.push_back(d.F_req(i)); }
         for (int i = 0; i < 3; ++i) { a.push_back(d.F_d_hat(i)); }
         for (int i = 0; i < 3; ++i) { a.push_back(d.tau_d_hat(i)); }
-        const Eigen::Vector3d w = controller_.airData().wind();
+        // The wind the controller FLIES on (the governor's airspeed cap reads it): the oracle's under oracle_wind.
+        const Eigen::Vector3d w = (oracle_wind_ && have_wind_) ? wind_true_ : Eigen::Vector3d(controller_.airData().wind());
         for (int i = 0; i < 3; ++i) { a.push_back(w(i)); }
         a.push_back(cd.airspeed);
         a.push_back(cd.alpha);
@@ -808,6 +831,9 @@ private:
     bool measured_delay_ = true;
     uint64_t imu_sample_us_ = 0;
     double sync_age_ref_ = 0.0;
+    bool oracle_wind_ = false, have_wind_ = false;
+    Eigen::Vector3d wind_true_ = Eigen::Vector3d::Zero();
+    rclcpp::Subscription<geometry_msgs::msg::Vector3>::SharedPtr wind_sub_;
     double burst_t1_ = 0.0, burst_t2_ = 0.0, burst_dur_ = 1.5, burst_extra_ = 0.0, engaged_t_ = 0.0, held_release_ = 0.0;
     bool burst_on_ = false, burst_logged_ = false;
     std::deque<std::pair<double, std::function<void()>>> held_;
