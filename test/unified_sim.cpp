@@ -113,6 +113,11 @@ struct Options {
     int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1; int hscore = -1; double tbud = -1, wtrust = -1, hrate = -1;   // calibrated headroom (headroom.h)
     std::string csv;
     std::string fault;   // plant-side faults, see parseFaults()
+    double ffdi = -1.0;  // tell the controller the true fault this long after it [s] (<0: never)
+    double fwin = 1e9;   // score the fault over [t_fault, t_fault + fwin] only [s]
+    int fjoint = 0;      // fault mode plans jointly (gains.fault_joint)
+    double freg = -1.0;  // gains.fault_rotor_reg override
+    double ftreg = -1.0; // gains.fault_tilt_reg override
     std::string imudump;   // the 100 Hz measurement stream as the controller sees it (noise fitting)
 };
 
@@ -157,6 +162,11 @@ Options parse(int argc, char **argv) {
         else if (k == "heading_w") { o.heading_w = std::stod(v); }
         else if (k == "csv") { o.csv = v; }
         else if (k == "fault") { o.fault = v; }
+        else if (k == "ffdi") { o.ffdi = std::stod(v); }
+        else if (k == "fwin") { o.fwin = std::stod(v); }
+        else if (k == "fjoint") { o.fjoint = std::stoi(v); }
+        else if (k == "freg") { o.freg = std::stod(v); }
+        else if (k == "ftreg") { o.ftreg = std::stod(v); }
         else if (k == "imudump") { o.imudump = v; }
         else if (k == "cdax") { o.cdax = std::stod(v); }
         else if (k == "ail_coupled") { o.ail_coupled = std::stoi(v); }
@@ -392,7 +402,8 @@ struct FaultSpec {
     std::string kind;
     int act = -1;
     double t = 0.0, value = 0.0;
-    bool has_value = false, applied = false;
+    bool has_value = false, applied = false, told = false;
+    double plant_value = 0.0;   // the value applied to the plant
 };
 
 int actuatorIndex(const std::string &a) {
@@ -514,6 +525,9 @@ int main(int argc, char **argv) {
     cfg.gains.eff_theta_fixed = g_theta;
     cfg.gains.lockin = g_lockin != 0;
     cfg.gains.lockin_lag = g_llag != 0;
+    cfg.gains.fault_joint = o.fjoint != 0;
+    if (o.freg >= 0.0) { cfg.gains.fault_rotor_reg = o.freg; }
+    if (o.ftreg >= 0.0) { cfg.gains.fault_tilt_reg = o.ftreg; }
     cfg.gains.dither_amp *= g_dith;
     if (g_ltau > 0) { cfg.gains.lockin_tau = g_ltau; }
     cfg.gains.dob_alpha_max *= g_dobsc; cfg.gains.dob_force_max *= g_dobsc;
@@ -745,13 +759,32 @@ int main(int argc, char **argv) {
             if (f.applied || t < f.t) { continue; }
             f.applied = true;
             if (f.kind == "loss") {
-                P.m.rotors[f.act].k *= f.has_value ? f.value : 0.0;
+                const double keep = f.has_value ? f.value : 0.0;
+                P.m.rotors[f.act].k *= keep;            // a damaged propeller loses its in-plane drag too
+                P.m.rotors[f.act].drag_coef *= keep;
+                P.m.rotors[f.act].roll_coef *= keep;
+                f.plant_value = keep;
             } else {
                 const double v = !f.has_value ? P.x(f.act) : (f.act <= W2 ? f.value : f.value * M_PI / 180.0);
                 P.stuck.push_back({f.act, v});
+                f.plant_value = v;
             }
             std::printf("  fault: %s on actuator %d at t=%.2f s%s\n", f.kind.c_str(), f.act, t,
                         (f.kind == "stuck" && !f.has_value) ? " (at its current value)" : "");
+        }
+        for (auto &f : faults) {   // a perfect detector: the true fault, ffdi seconds late
+            if (!f.applied || f.told || o.ffdi < 0.0 || t < f.t + o.ffdi || o.law == 1) { continue; }
+            f.told = true;
+            if (f.kind == "loss") { C.setRotorEffectiveness(f.act, f.plant_value); }
+            else { C.setActuatorStuck(f.act, f.plant_value); }
+            std::printf("  controller told: %s on actuator %d at t=%.2f s\n", f.kind.c_str(), f.act, t);
+        }
+        if (o.law == 0 && C.faultMode() && std::fmod(t + 1e-9, 0.25) < dt_sim) {
+            const FaultTrim::Result &tr = C.faultTrim();
+            if (std::getenv("USIM_TRIM_DEBUG")) {
+                std::printf("  trim t=%.2f ok=%d fres=%.2f mres=%.3f chi=%.0f/%.0f w=%.0f/%.0f/%.0f slip=%.1f\n", t, tr.ok ? 1 : 0,
+                            tr.fres, tr.mres, tr.z(3) * 57.3, tr.z(4) * 57.3, tr.z(0), tr.z(1), tr.z(2), tr.z(10) * 57.3);
+            }
         }
         P.step(cmd_hist.front(), dt_sim);
         // PX4-style angular acceleration: differentiate the gyro, 2x 30 Hz low-pass.
@@ -913,7 +946,7 @@ int main(int argc, char **argv) {
         {
             const double pe = pathError(P.p, G.tau());
             path_e2 += pe * pe; path_emax = std::max(path_emax, pe); ++path_n;
-            if (t >= t_fault) { pf_e2 += pe * pe; pf_emax = std::max(pf_emax, pe); ++pf_n; }
+            if (t >= t_fault && t < t_fault + o.fwin) { pf_e2 += pe * pe; pf_emax = std::max(pf_emax, pe); ++pf_n; }
         }
         if (!P.p.allFinite() || e.norm() > 25.0) { failed = true; fail_t = t; break; }
     }
@@ -946,9 +979,9 @@ int main(int argc, char **argv) {
                 tvr / Ttot, failed ? "  ** FAILED **" : "");
     if (failed) { std::printf("  failed at t=%.1f\n", fail_t); }
     if (!faults.empty()) {
-        std::printf("  AFTER FAULT (t >= %.1f s): path rms %.1f cm, max %.1f cm over %.1f s%s\n", t_fault,
+        std::printf("  AFTER FAULT (%.1f s on): path rms %.1f cm, max %.1f cm over %.1f s%s\n", t_fault,
                     100 * std::sqrt(pf_e2 / std::max(1, pf_n)), 100 * pf_emax, pf_n * 0.01,
-                    failed ? ", FAILED" : "");
+                    (failed && fail_t < t_fault + o.fwin) ? ", FAILED" : "");
     }
     double energy = 0.0;
     for (auto &kv : stats) { energy += kv.second.power * 0.01; }

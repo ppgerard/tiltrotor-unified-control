@@ -130,6 +130,8 @@ public:
     using VecN = Eigen::Matrix<double, N, 1>;
     using MatN = Eigen::Matrix<double, N, N>;
 
+    // Fault reconfiguration: a new model, states kept.
+    void setModel(const VehicleModel &m) { model_ = m; }
     void configure(const VehicleModel &m, const AirDataConfig &c) {
         model_ = m;
         cfg_ = c;

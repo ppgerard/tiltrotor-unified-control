@@ -188,6 +188,15 @@ public:
             }
         }
     }
+    // Fault reconfiguration: a new model, states kept.
+    void setModel(const VehicleModel &m) { model_ = m; }
+    // After a fault the trim may need sideslip (asymmetric thrust balanced by the
+    // fin): price sideslip against this target, and the actual sideslip rather
+    // than zero (no coordinated pricing).
+    void setSideslipTarget(double beta, bool fault) { beta_target_ = beta; fault_ = fault; }
+    // Actuator limits narrower than the model's (a frozen actuator has lo = hi);
+    // used by the joint solve.
+    void setActuatorLimits(const Act &lo, const Act &hi) { lim_lo_ = lo; lim_hi_ = hi; lim_set_ = true; }
     const ConfigSolverConfig &config() const { return cfg_; }
     ConfigSolverConfig &mutableConfig() { return cfg_; }
 
@@ -286,7 +295,7 @@ public:
         const double vb = std::min(V, v_ref_);
         const double b = std::min(1.0, (vb / cfg_.beta_speed) * (vb / cfg_.beta_speed));
         w_beta_ = cfg_.w_beta * b;
-        coord_ = cfg_.coordinated_pricing ? b : 0.0;
+        coord_ = (cfg_.coordinated_pricing && !fault_) ? b : 0.0;
         const double lv = std::clamp(V / cfg_.level_speed, 0.0, 1.0);
         const double lw = cfg_.level_on_plan ? std::clamp(vb / cfg_.level_speed, 0.0, 1.0) : lv;
         w_level_ = cfg_.w_level_hover + (cfg_.w_level - cfg_.w_level_hover) * lw;
@@ -486,7 +495,7 @@ private:
         const double ahead = air ? std::clamp((2.0 * a0 - std::abs(wrap(psi_a - psi_ref_))) / a0, 0.0, 1.0) : 0.0;
         auto res = [&](double y) {
             Eigen::Vector3d r;
-            r << w_heading_ * wrap(y - psi_ref_), w_beta_ * ahead * (air ? wrap(y - psi_a) : 0.0),
+            r << w_heading_ * wrap(y - psi_ref_), w_beta_ * ahead * (air ? wrap(y - psi_a - beta_target_) : 0.0),
                  cfg_.w_smooth * wrap(y - z_prev_(2));
             return r;
         };
@@ -550,7 +559,7 @@ private:
         r(k++) = cfg_.w_power * Fp.norm();
         r(k++) = w_alpha_ * ex_alpha;
         r(k++) = w_heading_ * wrap(z(2) - psi_ref_);
-        r(k++) = w_beta_ * beta;
+        r(k++) = w_beta_ * wrap(beta - beta_target_);
         r(k++) = w_level_ * z(0);
         r(k++) = w_level_ * z(1);
         r(k++) = cfg_.w_smooth * (z(0) - z_prev_(0));
@@ -576,6 +585,7 @@ private:
         for (int i = 0; i < 3; ++i) { lo(i) = model_.rotors[i].w_min; hi(i) = model_.rotors[i].w_max; }
         lo(CHI0) = lo(CHI1) = model_.tilt_min; hi(CHI0) = hi(CHI1) = model_.tilt_max;
         for (int i = AIL_L; i <= RUD; ++i) { lo(i) = -model_.surf_max; hi(i) = model_.surf_max; }
+        if (lim_set_) { lo = lo.cwiseMax(lim_lo_); hi = hi.cwiseMin(lim_hi_).cwiseMax(lo); }
         {
             const Vec3 vb = rot(z_).transpose() * v_air_W;
             const RotorStates rs = rotorStates(model_, uj_, vb, Vec3::Zero());
@@ -722,7 +732,7 @@ private:
              cfg_.w_power * Fp.norm(),
              w_alpha_ * ex_alpha,
              w_heading_ * wrap(z(2) - psi_ref_),
-             w_beta_ * beta,
+             w_beta_ * wrap(beta - beta_target_),
              w_level_ * z(0),
              w_level_ * z(1),
              cfg_.w_smooth * (z(0) - res_prev_(0)),
@@ -754,6 +764,10 @@ private:
     double max_tilt_ = 0.45;
     double v_ref_ = 0.0;
     double coord_ = 0.0;
+    double beta_target_ = 0.0;   // fault mode only
+    Act lim_lo_ = Act::Zero(), lim_hi_ = Act::Zero();
+    bool lim_set_ = false;
+    bool fault_ = false;
     Act uj_ = Act::Zero(), uj_prev_ = Act::Zero();
     Vec3 tau_bias_ = Vec3::Zero();
     bool uj_init_ = false;

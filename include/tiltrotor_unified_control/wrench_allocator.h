@@ -135,6 +135,17 @@ public:
         for (int i = 0; i < 3; ++i) { pref_(i) = model.rotors[i].w_min; }
     }
     void setWeights(const AllocatorWeights &w) { weights_ = w; }
+    // Fault reconfiguration (no reset): a new model (e.g. a weakened rotor), and an
+    // actuator frozen at v -- its limits collapse onto v and every modelled copy of
+    // its state (current, desired, as seen through the transport delay) takes v.
+    void setModel(const VehicleModel &m) { model_ = m; }
+    const ActuatorDynamics &dynamics() const { return dyn_; }
+    void freezeActuator(int i, double v) {
+        dyn_.lo(i) = dyn_.hi(i) = v;
+        x_(i) = v; cmd_(i) = v; x_des_(i) = v; x_seen_(i) = v;
+        for (auto &c : cmd_hist_) { c(i) = v; }
+        for (auto &s : seen_hist_) { s(i) = v; }
+    }
     void setPreferred(const Act &pref) { pref_ = pref; }
     void reset(const Act &x0) { x_ = x0; cmd_ = x0; x_des_ = x0; x_seen_ = x0; cmd_hist_.clear(); seen_hist_.clear(); }
     // Transport delay between the command and the actuators [s] (DDS link + autopilot output path).

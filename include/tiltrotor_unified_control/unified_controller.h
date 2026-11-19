@@ -40,6 +40,7 @@
 #include "tiltrotor_unified_control/common/sta_reaching_law.h"
 #include "tiltrotor_unified_control/air_data.h"
 #include "tiltrotor_unified_control/config_solver.h"
+#include "tiltrotor_unified_control/fault_trim.h"
 #include "tiltrotor_unified_control/headroom.h"
 #include "tiltrotor_unified_control/vehicle_model.h"
 #include "tiltrotor_unified_control/wrench_allocator.h"
@@ -47,6 +48,14 @@
 namespace unified {
 
 struct UnifiedGains {
+    // Fault mode: regularisation of each rotor toward the trim's speed (the split
+    // between the rotors is otherwise free and drifts back to symmetric).
+    double fault_rotor_reg = 0.02;
+    // Fault mode plans attitude and every actuator jointly (moments included),
+    // and the allocation prefers that plan's actuators.
+    bool fault_joint = false;
+    // Fault mode: tilt regularisation toward the trim's tilts (0 keeps the normal weights).
+    double fault_tilt_reg = 0.0;
     Vec3 lambda = Vec3(1.5, 1.5, 2.0);           // surface slope [1/s]
     Vec3 k1 = Vec3(0.30, 0.30, 0.40);            // STA sqrt branch [m/s^2 / sqrt(m/s)]
     Vec3 k2 = Vec3(0.12, 0.12, 0.20);            // STA integral [m/s^3]
@@ -266,6 +275,7 @@ class UnifiedController {
 public:
     void configure(const UnifiedConfig &c) {
         cfg_ = c;
+        configured_model_ = c.model;
         alloc_.configure(c.model, c.dyn, c.dt, c.gains.closure_tau);
         alloc_.setActuatorDelay(c.act_delay);
         alloc_.setWeights(c.alloc);
@@ -284,6 +294,34 @@ public:
     }
     UnifiedConfig &mutableConfig() { return cfg_; }
     ConfigSolver &solver() { return solver_; }
+
+    // ---- Fault reconfiguration: the controller is TOLD about an actuator fault ----
+    // A rotor keeps `keep` of its thrust (0 = lost: no thrust, no in-plane drag);
+    // every layer's model is updated, no state is reset.
+    void setRotorEffectiveness(int i, double keep) {
+        VehicleModel m = cfg_.model;
+        const VehicleModel nominal = configured_model_;
+        m.rotors[i].k = nominal.rotors[i].k * keep;
+        m.rotors[i].drag_coef = nominal.rotors[i].drag_coef * keep;
+        m.rotors[i].roll_coef = nominal.rotors[i].roll_coef * keep;
+        cfg_.model = m;
+        alloc_.setModel(m);
+        air_.setModel(m);
+        solver_.setModel(m);
+        if (keep <= 0.0) { alloc_.freezeActuator(i, m.rotors[i].w_min); }
+        enterFaultMode();
+    }
+    // An actuator is stuck at v [rad/s for a rotor, rad otherwise].
+    void setActuatorStuck(int i, double v) {
+        alloc_.freezeActuator(i, v);
+        enterFaultMode();
+    }
+    // Fault mode: a steady trim with the remaining actuators (fault_trim.h) is
+    // recomputed at 5 Hz for the current airspeed; the allocation is drawn toward
+    // its actuator positions (the asymmetric split included) and the configuration
+    // layer toward its sideslip.
+    bool faultMode() const { return fault_mode_; }
+    const FaultTrim::Result &faultTrim() const { return trim_; }
     AirDataEstimator &airData() { return air_; }
 
     // Clears every state; the actuator model starts at a hover-ish guess
@@ -842,6 +880,27 @@ public:
             aw.reg(CHI1) += s_w * g.wing_tilt_reg;
             aw.fz_sat = cfg_.alloc.fz_sat + s_w * g.wing_fz_sat;
         }
+        if (fault_mode_) {
+            if (trim_tick_-- <= 0) {
+                trim_tick_ = 19;
+                trim_ = FaultTrim::solve(m, alloc_.dynamics().lo, alloc_.dynamics().hi, v_air_b.norm(),
+                                         trim_.ok ? &trim_ : nullptr, 0);
+                solver_.setSideslipTarget(trim_.ok ? trim_.sideslip() : 0.0, true);
+            }
+            solver_.setActuatorLimits(alloc_.dynamics().lo, alloc_.dynamics().hi);
+            if (cfg_.gains.fault_joint) {
+                alloc_.setPreferred(solver_.jointActuators());
+                aw.diff_tilt = 0.0;
+                aw.diff_thrust = 0.0;
+                aw.reg.head<3>().setConstant(cfg_.gains.fault_rotor_reg);
+            } else if (trim_.ok) {
+                alloc_.setPreferred(trim_.u());
+                aw.diff_tilt = 0.0;
+                aw.diff_thrust = 0.0;
+                aw.reg.head<3>().setConstant(cfg_.gains.fault_rotor_reg);
+                if (cfg_.gains.fault_tilt_reg > 0.0) { aw.reg(CHI0) = aw.reg(CHI1) = cfg_.gains.fault_tilt_reg; }
+            }
+        }
         alloc_.setWeights(aw);
         const Act &cmd = alloc_.step(target, v_air_b, omega_);
         diag_.alloc_saturated = alloc_.saturated();
@@ -856,6 +915,15 @@ public:
 
 private:
     UnifiedConfig cfg_;
+    VehicleModel configured_model_;   // the model before any fault reconfiguration
+    bool fault_mode_ = false;
+    FaultTrim::Result trim_;
+    int trim_tick_ = 0;
+    void enterFaultMode() {
+        fault_mode_ = true;
+        trim_tick_ = 0;
+        if (cfg_.gains.fault_joint) { solver_.mutableConfig().joint = true; cfg_.config.joint = true; }
+    }
     double meas_age_ = std::nan("");
     WrenchAllocator alloc_;
     AirDataEstimator air_;
