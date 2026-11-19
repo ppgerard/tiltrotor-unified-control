@@ -27,6 +27,13 @@
 // kappa follows its target through a critically damped second-order filter, so
 // kappa_dot is continuous and the acceleration feedforward has no steps.
 //
+// Envelope protection: with an airspeed floor set (after a fault, from the
+// survivable band), a reference that asks for less airspeed than the floor for
+// half a second -- a deceleration to hover the aircraft can no longer fly -- is
+// REPLACED: straight, level flight along the current track at the floor plus a
+// margin, entered from the aircraft's own position and velocity. It latches;
+// what to fly next (a loiter, a landing) is mission management's decision.
+//
 // Underspeed (energy) protection: with an airspeed floor set, an aircraft below
 // it is given height to trade for speed. The reference altitude yields (sinks)
 // in proportion to the airspeed deficit, up to a sink rate and a height budget,
@@ -67,12 +74,20 @@ struct GovernorConfig {
     double yield_hyst = 0.5;      // airspeed above the floor before climbing back [m/s]
     double yield_max = 15.0;      // height budget [m]
     double yield_tau = 0.5;       // sink-rate filter [s]
+    // Envelope protection (acts only while an airspeed floor is set).
+    bool protect = true;
+    double protect_margin = 1.0;  // airspeed above the floor [m/s]
+    double protect_delay = 0.5;   // reference below the floor this long before it engages [s]
+    double protect_tau = 1.5;     // velocity ramp toward the protected speed [s]
 };
 
 class ReferenceGovernor {
 public:
     void configure(const GovernorConfig &c) { cfg_ = c; reset(); }
-    void reset() { tau_ = 0.0; kappa_ = 1.0; kappa_dot_ = 0.0; c_ = 0.0; a_inf_.setZero(); dz_ = dz_rate_ = 0.0; }
+    void reset() {
+        tau_ = 0.0; kappa_ = 1.0; kappa_dot_ = 0.0; c_ = 0.0; a_inf_.setZero(); dz_ = dz_rate_ = 0.0;
+        protect_on_ = false; low_t_ = 0.0;
+    }
     // The plan's infeasible propulsive force divided by the mass, world [m/s^2].
     void setInfeasibleAccel(const Eigen::Vector3d &a) { a_inf_ = a; }
     double feasibilityCorrection() const { return c_; }
@@ -81,6 +96,9 @@ public:
     // The vehicle's estimated airspeed (magnitude), for the underspeed protection.
     void setAirspeed(double v) { v_air_ = v; }
     double heightYield() const { return dz_; }
+    // The vehicle's velocity (world), for entering envelope protection without a step.
+    void setVehicleVelocity(const Eigen::Vector3d &v) { v_veh_ = v; }
+    bool protecting() const { return protect_on_; }
     const GovernorConfig &config() const { return cfg_; }
     double tau() const { return tau_; }
     double kappa() const { return kappa_; }
@@ -134,8 +152,39 @@ public:
         r.a = kappa_ * kappa_ * r.a + kd * r.v;
         r.v = kappa_ * r.v;
         r.speed *= kappa_;
-        // Underspeed protection: the reference altitude yields while below the floor.
         const double vmin_e = std::max(cfg_.v_air_min, band_min_);
+        // Envelope protection: replace a reference below the floor by straight flight above it.
+        if (cfg_.protect && vmin_e > 0.0) {
+            if (!protect_on_) {
+                const double v_ref_air = (r.v - wind).head<2>().norm();
+                low_t_ = (v_ref_air < vmin_e) ? low_t_ + dt : 0.0;
+                if (low_t_ > cfg_.protect_delay) {
+                    protect_on_ = true;
+                    // along the track when moving; from a hover, into the wind (the floor airspeed is then
+                    // reached at a lower ground speed), else along the heading
+                    const Eigen::Vector2d vh = v_veh_.head<2>(), wh = wind.head<2>();
+                    const Eigen::Vector2d u2 = (vh.norm() > 3.0) ? Eigen::Vector2d(vh.normalized())
+                                             : (wh.norm() > 1.0) ? Eigen::Vector2d(-wh.normalized())
+                                                                 : Eigen::Vector2d(std::cos(r.psi), std::sin(r.psi));
+                    pu_ = Eigen::Vector3d(u2.x(), u2.y(), 0.0);
+                    pp_ = Eigen::Vector3d(p.x(), p.y(), r.p.z());
+                    pv_ = Eigen::Vector3d(v_veh_.x(), v_veh_.y(), 0.0);
+                }
+            }
+            if (protect_on_) {
+                const double vg = std::max(vmin_e + cfg_.protect_margin + wind.dot(pu_), 0.0);
+                const double ap = 1.0 - std::exp(-dt / std::max(cfg_.protect_tau, 1e-3));
+                const Eigen::Vector3d v_prev = pv_;
+                pv_ += ap * (vg * pu_ - pv_);
+                pp_ += pv_ * dt;
+                r.p = pp_;
+                r.v = pv_;
+                r.a = (pv_ - v_prev) / dt;
+                r.psi = std::atan2(pu_.y(), pu_.x());
+                r.speed = pv_.norm();
+            }
+        }
+        // Underspeed protection: the reference altitude yields while below the floor.
         double rate_t = 0.0;
         if (vmin_e > 0.0 && v_air_ >= 0.0 && v_air_ < vmin_e) {
             rate_t = (dz_ > -cfg_.yield_max) ? -std::min(cfg_.yield_gain * (vmin_e - v_air_), cfg_.yield_sink_max) : 0.0;
@@ -160,6 +209,10 @@ private:
     double tau_ = 0.0, kappa_ = 1.0, kappa_dot_ = 0.0, c_ = 0.0;
     double band_min_ = 0.0, band_max_ = 0.0;
     double v_air_ = -1.0, dz_ = 0.0, dz_rate_ = 0.0;
+    Eigen::Vector3d v_veh_ = Eigen::Vector3d::Zero();
+    bool protect_on_ = false;
+    double low_t_ = 0.0;
+    Eigen::Vector3d pp_ = Eigen::Vector3d::Zero(), pv_ = Eigen::Vector3d::Zero(), pu_ = Eigen::Vector3d::UnitX();
     Eigen::Vector3d a_inf_ = Eigen::Vector3d::Zero();
 };
 

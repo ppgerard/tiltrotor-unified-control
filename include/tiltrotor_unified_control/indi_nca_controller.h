@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 #include <deque>
 
 #include <eigen3/Eigen/Eigen>
@@ -40,6 +41,7 @@
 #include "tiltrotor_unified_control/air_data.h"
 #include "tiltrotor_unified_control/box_ls.h"
 #include "tiltrotor_unified_control/headroom.h"
+#include "tiltrotor_unified_control/survivable_band.h"
 #include "tiltrotor_unified_control/vehicle_model.h"
 #include "tiltrotor_unified_control/wrench_allocator.h"
 
@@ -111,6 +113,29 @@ public:
     }
     IndiNcaGains &gains() { return g_; }
     AirDataEstimator &airData() { return air_; }
+    // Told of an actuator fault (the standard fault-tolerant INDI: the allocation's model is updated). A rotor
+    // keeps `keep` of its thrust; a stuck actuator is pinned at v in the allocation and the actuator model.
+    void setRotorEffectiveness(int i, double keep) {
+        if (!nominal_saved_) { m_nom_ = m_; nominal_saved_ = true; }
+        m_.rotors[i].k = m_nom_.rotors[i].k * keep;
+        m_.rotors[i].drag_coef = m_nom_.rotors[i].drag_coef * keep;
+        m_.rotors[i].roll_coef = m_nom_.rotors[i].roll_coef * keep;
+        fault_ = true;
+        air_.setModel(m_);
+        band_.clear();
+        if (keep <= 0.0) { setActuatorStuck(i, m_.rotors[i].w_min); }
+    }
+    // The survivable airspeed band (survivable_band.h), built over the cycles after a fault is told.
+    const SurvivableBand &band() const { return band_; }
+    double airspeed() const { return va_; }
+    void setActuatorStuck(int i, double v) {
+        stuck_.push_back({i, v});
+        band_.clear();
+        fault_ = true;
+        dyn_.lo(i) = dyn_.hi(i) = v;
+        x_(i) = v; cmd_(i) = v;
+        for (auto &c : cmd_hist_) { c(i) = v; }
+    }
     void reset() {
         Act x0 = Act::Zero();
         x0.head<3>().setConstant(std::sqrt(m_.mass * m_.gravity / 3.0 / m_.rotors[0].k));
@@ -147,6 +172,7 @@ public:
         if (fresh_ && !grounded_) { air_.update(a_spf_, v, R_, om_, x_, dt, ar_); }
         const Vec3 v_air_W = v - air_.wind();
         const double Va = v_air_W.norm();
+        va_ = Va;
         const Vec3 eul = euler(R_);
 
         // ---- Synchronised second-order Butterworth filters (INDI) ----
@@ -219,6 +245,13 @@ public:
         lo(CHI0) = lo(CHI1) = m_.tilt_min; hi(CHI0) = hi(CHI1) = m_.tilt_max;
         for (int i = AIL_L; i <= RUD; ++i) { lo(i) = -m_.surf_max; hi(i) = m_.surf_max; }
         for (int i = CHI0; i < kNumAct; ++i) { sc(i) = 0.1; }
+        for (const auto &f : stuck_) {   // pinned actuators (fault)
+            lo(f.first) = hi(f.first) = f.second;
+            if (f.first == AIL_L || f.first == AIL_R) {   // one aileron channel: both sides pinned
+                const int o = (f.first == AIL_L) ? AIL_R : AIL_L;
+                lo(o) = hi(o) = -f.second;
+            }
+        }
         lo(kNumAct) = -g_.roll_max; hi(kNumAct) = g_.roll_max; sc(kNumAct) = 0.1;
         lo(kNumAct + 1) = -g_.pitch_max; hi(kNumAct + 1) = g_.pitch_max; sc(kNumAct + 1) = 0.1;
         if (Va > g_.alpha_prot_speed) {   // AoA protection: alpha = theta_nose_up - gamma = -theta - gamma
@@ -330,6 +363,10 @@ public:
         const size_t nd = static_cast<size_t>(std::lround(std::max(g_.act_delay, 0.0) / dt)) + 1;
         while (cmd_hist_.size() > nd) { cmd_hist_.pop_front(); }
         x_ = dyn_.step(x_, cmd_hist_.front(), dt);
+        if (fault_ && !band_.ready()) {
+            if (!band_.started()) { band_.configure(SurvivableBandConfig()); band_.start(m_, dyn_.lo, dyn_.hi, va_); }
+            band_.step();
+        }
         return cmd_;
     }
 
@@ -380,6 +417,12 @@ private:
     VehicleModel m_;
     ActuatorDynamics dyn_;
     AirDataEstimator air_;
+    std::vector<std::pair<int, double>> stuck_;
+    SurvivableBand band_;
+    bool fault_ = false;
+    double va_ = 0.0;
+    VehicleModel m_nom_;
+    bool nominal_saved_ = false;
     IndiNcaGains g_;
     double dt_ = 0.01, state_delay_ = 0.0;
     Act x_ = Act::Zero(), cmd_ = Act::Zero();

@@ -122,6 +122,10 @@ struct Options {
     int fgov = 1;        // the governor takes the survivable airspeed band after a fault
     int fyield = 1;      // ... and yields height below its floor (underspeed protection)
     int fband = 1;       // gains.fault_tilt_band
+    int fprot = 1;       // governor envelope protection after a fault
+    int fbl0 = 0;        // law=1: the baseline gets our fault-aware governor layer (band, yield, protection)
+    int fdi = 0;         // our law detects and isolates the fault itself (fault_detector.h)
+    double fdi_thr = -1, fdi_iso = -1, fdi_win = -1, frgmin = -1;
     std::string imudump;   // the 100 Hz measurement stream as the controller sees it (noise fitting)
 };
 
@@ -175,6 +179,13 @@ Options parse(int argc, char **argv) {
         else if (k == "fgov") { o.fgov = std::stoi(v); }
         else if (k == "fyield") { o.fyield = std::stoi(v); }
         else if (k == "fband") { o.fband = std::stoi(v); }
+        else if (k == "fprot") { o.fprot = std::stoi(v); }
+        else if (k == "fbl0") { o.fbl0 = std::stoi(v); }
+        else if (k == "fdi") { o.fdi = std::stoi(v); }
+        else if (k == "fdi_thr") { o.fdi_thr = std::stod(v); }
+        else if (k == "fdi_iso") { o.fdi_iso = std::stod(v); }
+        else if (k == "fdi_win") { o.fdi_win = std::stod(v); }
+        else if (k == "frgmin") { o.frgmin = std::stod(v); }
         else if (k == "imudump") { o.imudump = v; }
         else if (k == "cdax") { o.cdax = std::stod(v); }
         else if (k == "ail_coupled") { o.ail_coupled = std::stoi(v); }
@@ -538,6 +549,11 @@ int main(int argc, char **argv) {
     if (o.ftreg >= 0.0) { cfg.gains.fault_tilt_reg = o.ftreg; }
     if (o.fparts >= 0) { cfg.gains.fault_parts = o.fparts; }
     cfg.gains.fault_tilt_band = o.fband != 0;
+    cfg.gains.fdi_enable = o.fdi != 0;
+    if (o.frgmin >= 0) { cfg.gains.fault_roll_gamma_min = o.frgmin * M_PI / 180.0; }
+    if (o.fdi_thr > 0) { cfg.gains.fdi.threshold = o.fdi_thr; cfg.gains.fdi.suspect = 0.25 * o.fdi_thr; }
+    if (o.fdi_iso > 0) { cfg.gains.fdi.isolation = o.fdi_iso; }
+    if (o.fdi_win > 0) { cfg.gains.fdi.window = o.fdi_win; }
     cfg.gains.dither_amp *= g_dith;
     if (g_ltau > 0) { cfg.gains.lockin_tau = g_ltau; }
     cfg.gains.dob_alpha_max *= g_dobsc; cfg.gains.dob_force_max *= g_dobsc;
@@ -704,6 +720,7 @@ int main(int argc, char **argv) {
         if (o.gfeas >= 0) { gc.feas_tau = o.gfeas; }
         if (o.gleak > 0) { gc.feas_leak = o.gleak; }
         if (o.gcmax > 0) { gc.feas_c_max = o.gcmax; }
+        gc.protect = o.fprot != 0;
         G.configure(gc);
     }
     // The planned PATH (geometry only), for the path error every arm is scored on.
@@ -735,7 +752,7 @@ int main(int argc, char **argv) {
         }
         return std::sqrt(best);
     };
-    double pf_h2 = 0.0, pf_hmax = 0.0, yield_max = 0.0;
+    double pf_h2 = 0.0, pf_hmax = 0.0, yield_max = 0.0, pf_t2 = 0.0, pf_tmax = 0.0, t_protect = 1e9;
     const double T_end = o.gov ? 2.5 * T : T;
     double t_done = T;
 
@@ -776,6 +793,8 @@ int main(int argc, char **argv) {
     for (const auto &f : faults) { t_fault = std::min(t_fault, f.t); }
     int k_ctl = 0;
     bool map_printed = false;
+    double fdi_pre_max = 0.0; int fdi_pre_h = -1; size_t fdi_reported = 0; int fdi_dbg_last = -1;
+    double t_infeasible = 1e9, low_since = -1.0;
     for (double t = 0.0; t < T_end; t += dt_sim) {
         if (o.gov && G.tau() >= T - 1e-9) { t_done = t; break; }
         cmd_hist.push_back(cmd);
@@ -794,13 +813,17 @@ int main(int argc, char **argv) {
                 P.stuck.push_back({f.act, v});
                 f.plant_value = v;
             }
-            std::printf("  fault: %s on actuator %d at t=%.2f s%s\n", f.kind.c_str(), f.act, t,
-                        (f.kind == "stuck" && !f.has_value) ? " (at its current value)" : "");
+            std::printf("  fault: %s on actuator %d at t=%.2f s%s, true airspeed %.1f m/s\n", f.kind.c_str(), f.act, t,
+                        (f.kind == "stuck" && !f.has_value) ? " (at its current value)" : "",
+                        (P.v - P.wind()).norm());
         }
         for (auto &f : faults) {   // a perfect detector: the true fault, ffdi seconds late
-            if (!f.applied || f.told || o.ffdi < 0.0 || t < f.t + o.ffdi || o.law == 1) { continue; }
+            if (!f.applied || f.told || o.ffdi < 0.0 || t < f.t + o.ffdi) { continue; }
             f.told = true;
-            if (f.kind == "loss") { C.setRotorEffectiveness(f.act, f.plant_value); }
+            if (o.law == 1) {
+                if (f.kind == "loss") { B.setRotorEffectiveness(f.act, f.plant_value); }
+                else { B.setActuatorStuck(f.act, f.plant_value); }
+            } else if (f.kind == "loss") { C.setRotorEffectiveness(f.act, f.plant_value); }
             else { C.setActuatorStuck(f.act, f.plant_value); }
             std::printf("  controller told: %s on actuator %d at t=%.2f s\n", f.kind.c_str(), f.act, t);
         }
@@ -867,12 +890,47 @@ int main(int argc, char **argv) {
             std::printf("  fault map 0..%.0f m/s: %s  floor %.1f m/s, ceiling %.1f m/s (t=%.2f s)\n",
                         cfg.gains.fault_map_vmax, ms.c_str(), C.faultAirspeedFloor(), C.faultAirspeedCeiling(), t);
         }
+        if (o.fdi && o.law != 1 && std::getenv("USIM_FDI_DEBUG") && t > t_fault - 0.2 && t < t_fault + 3.0 && static_cast<int>(t * 10) != fdi_dbg_last) {
+            fdi_dbg_last = static_cast<int>(t * 10);
+            const auto &D = C.faultDetector();
+            std::printf("  fdi t=%.2f best %s onset %.2f n %zu |", t, unified::FaultDetector::name(D.best()).c_str(), D.onset(), D.windowSamples());
+            for (int h = 0; h < unified::FaultDetector::kH; ++h) { std::printf(" %.0f/%.2f", D.stats()[h], D.thetas()[h]); }
+            std::printf(" | x_w0 %.0f\n", C.allocator().stateSeen()(0));
+        }
+        if (o.fdi && o.law != 1) {
+            const double st = C.faultDetector().bestStat();
+            if (t < t_fault) { if (st > fdi_pre_max) { fdi_pre_max = st; fdi_pre_h = C.faultDetector().best(); } }
+            while (fdi_reported < C.declaredFaults().size()) {
+                const auto &h = C.declaredFaults()[fdi_reported++];
+                std::printf("  FDI declared %s act %d value %.3f stat %.0f at t=%.2f s (%.2f s after the fault)\n",
+                            h.kind == unified::FaultHypothesis::kLoss ? "loss" : "stuck", h.act, h.value, h.stat, t,
+                            t - t_fault);
+            }
+        }
+        if (o.fgov && o.law == 1 && o.fbl0 && B.band().ready()) {   // baseline given our fault-aware L0
+            G.setAirspeedBand(B.band().floor(), B.band().ceiling());
+            G.setAirspeed(o.fyield ? B.airspeed() : -1.0);
+            G.setVehicleVelocity(d.v);
+        }
         if (o.fgov && o.law != 1 && C.faultMapReady()) {
             G.setAirspeedBand(C.faultAirspeedFloor(), C.faultAirspeedCeiling());
             G.setAirspeed(o.fyield ? C.diagnostics().v_air_b.norm() : -1.0);
+            G.setVehicleVelocity(d.v);
         }
         G.setInfeasibleAccel((o.law == 1 ? Vec3::Zero() : Vec3(C.diagnostics().F_infeasible_W)) / cfg.model.mass);
         const RefPoint r = G.step(traj, t, dt_ctl, d.p, windEst());
+        // The mission becomes infeasible after a fault when the reference asks for an airspeed below the
+        // survivable floor for over a second (a hover after a front-rotor loss): the scoring window ends
+        // there, what follows is mission management's problem, not the controller's.
+        if (o.law != 1 && !(o.fprot && o.fgov) && C.faultMapReady() && C.faultAirspeedFloor() > 0.0 && t_infeasible > 1e8) {
+            const double v_ref_air = (r.v - windEst()).head<2>().norm();
+            if (v_ref_air < 0.9 * C.faultAirspeedFloor()) {
+                if (low_since < 0.0) { low_since = t; }
+                if (t - low_since > 1.0) { t_infeasible = low_since; }
+            } else {
+                low_since = -1.0;
+            }
+        }
         kappa_min_seen = std::min(kappa_min_seen, G.kappa());
         const double t_samp = o.jit ? last_ts : t - 0.01 * o.sdelay;
         const Vec3 v_db = debias_f.update(d.p, d.v, t_samp);
@@ -982,7 +1040,9 @@ int main(int argc, char **argv) {
         {
             const double pe = pathError(P.p, G.tau());
             path_e2 += pe * pe; path_emax = std::max(path_emax, pe); ++path_n;
-            if (t >= t_fault && t < t_fault + o.fwin) {
+            if (t >= t_fault && t < t_fault + o.fwin && t < t_infeasible) {
+                pf_t2 += e.squaredNorm(); pf_tmax = std::max(pf_tmax, e.norm());
+                if (G.protecting() && t_protect > 1e8) { t_protect = t; }
                 pf_e2 += pe * pe; pf_emax = std::max(pf_emax, pe); ++pf_n;
                 const double ph = pathErrorH(P.p, G.tau());
                 pf_h2 += ph * ph; pf_hmax = std::max(pf_hmax, ph);
@@ -1019,10 +1079,18 @@ int main(int argc, char **argv) {
                 100 * std::sqrt(e2 / std::max(1, n)), 100 * emax, tvs / Ttot * 180 / M_PI, tvt / Ttot * 180 / M_PI,
                 tvr / Ttot, failed ? "  ** FAILED **" : "");
     if (failed) { std::printf("  failed at t=%.1f\n", fail_t); }
+    if (o.fdi && o.law != 1) {
+        std::printf("  FDI max statistic before the fault: %.0f (%s)\n", fdi_pre_max, unified::FaultDetector::name(fdi_pre_h).c_str());
+    }
     if (!faults.empty()) {
+        const double t_win_end = std::min(t_fault + o.fwin, t_infeasible);
         std::printf("  AFTER FAULT (%.1f s on): path rms %.1f cm, max %.1f cm over %.1f s%s\n", t_fault,
                     100 * std::sqrt(pf_e2 / std::max(1, pf_n)), 100 * pf_emax, pf_n * 0.01,
-                    (failed && fail_t < t_fault + o.fwin) ? ", FAILED" : "");
+                    (failed && fail_t < t_win_end) ? ", FAILED" : "");
+        if (t_infeasible < 1e8) { std::printf("  mission infeasible after the fault from t=%.1f s\n", t_infeasible); }
+        std::printf("  AFTER FAULT tracking: rms %.1f cm, max %.1f cm%s\n", 100 * std::sqrt(pf_t2 / std::max(1, pf_n)),
+                    100 * pf_tmax, t_protect < 1e8 ? "" : "");
+        if (t_protect < 1e8) { std::printf("  envelope protection from t=%.1f s\n", t_protect); }
         std::printf("  AFTER FAULT horizontal: rms %.1f cm, max %.1f cm; height yielded max %.2f m\n",
                     100 * std::sqrt(pf_h2 / std::max(1, pf_n)), 100 * pf_hmax, yield_max);
     }

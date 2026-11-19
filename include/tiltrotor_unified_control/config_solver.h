@@ -294,6 +294,13 @@ public:
         Act u_aero = u;
         for (int i = AIL_L; i <= RUD; ++i) { u_aero(i) = 0.0; }
         for (int i = W0; i <= W2; ++i) { u_aero(i) = 0.0; }
+        // ... except a JAMMED surface (fault mode: its limits collapsed), which stays where it is: its moment is
+        // no longer in the disturbance estimate (the model has it), so this is the only place the
+        // configuration can see it -- a rudder jammed at 10 deg otherwise left the whole yaw moment to the
+        // front-rotor thrust split, which saturated.
+        if (lim_set_) {
+            for (int i = AIL_L; i <= RUD; ++i) { if (lim_lo_(i) >= lim_hi_(i)) { u_aero(i) = lim_lo_(i); } }
+        }
 
         // Weights scheduled on airspeed.
         w_heading_ = (heading_weight >= 0.0)
