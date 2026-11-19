@@ -160,8 +160,10 @@ public:
         // TEST ONLY: actuator faults injected on the COMMAND the node publishes, after the controller, so the
         // controller is not told: "loss:<w0|w1|w2>:<t>[:<keep>]" (the motor's speed scaled by sqrt(keep), i.e.
         // that fraction of its static thrust; 0 = stopped) and "stuck:<chi0|chi1|ail|elev|rud>:<t>[:<deg>]"
-        // (held at that angle, or where it was), ';'-separated; t in seconds after the first airborne cycle.
+        // (held at that angle, or where it was), ';'-separated; t on the trajectory node's scenario clock (as in
+        // the offline simulator), or after the first airborne cycle (fault_inject_scenario_clock false).
         parseFaultInjection(declare_parameter<std::string>("fault_inject", ""));
+        inject_clock_scenario_ = declare_parameter<bool>("fault_inject_scenario_clock", true);
         burst_t1_ = declare_parameter<double>("burst_t1", 0.0);
         burst_t2_ = declare_parameter<double>("burst_t2", 0.0);
         burst_dur_ = declare_parameter<double>("burst_dur", 1.5);
@@ -387,6 +389,12 @@ public:
             "/fmu/out/distance_sensor", qos, std::bind(&UnifiedControllerNode::onRange, this, _1));
         traj_sub_ = create_subscription<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>(
             traj_topic_, 10, std::bind(&UnifiedControllerNode::onTrajectory, this, _1));
+        if (!inject_.empty()) {   // fault injection times on the scenario clock when the trajectory node gives it
+            ref_info_sub_ = create_subscription<std_msgs::msg::Float64MultiArray>(
+                "/unified/reference_info", 10, [this](std_msgs::msg::Float64MultiArray::SharedPtr m) {
+                    if (m->data.size() > 1) { t_scenario_ = m->data[1]; }
+                });
+        }
         if (oracle_wind_) {
             wind_sub_ = create_subscription<geometry_msgs::msg::Vector3>(
                 "/t2/body_aero/wind", 50, [this](const geometry_msgs::msg::Vector3 &m) {
@@ -688,6 +696,7 @@ private:
     struct Injection { bool loss = false; int act = -1; double t = 0.0, value = 0.0; bool has_value = false, on = false; };
     std::vector<Injection> inject_;
     double t_airborne_ = -1.0;
+    bool inject_clock_scenario_ = true;
     void parseFaultInjection(const std::string &spec) {
         std::stringstream ss(spec);
         std::string item;
@@ -716,14 +725,17 @@ private:
     unified::Act injected(const unified::Act &u0) {
         unified::Act u = u0;
         if (inject_.empty() || t_airborne_ < 0.0) { return u; }
-        const double t = now().seconds() - t_airborne_;
+        // the scenario clock when the trajectory node publishes it (the same time base as the offline
+        // simulator's fault times), else seconds after the first airborne cycle
+        const double t = (inject_clock_scenario_ && t_scenario_ >= 0.0) ? t_scenario_ : now().seconds() - t_airborne_;
         for (auto &in : inject_) {
             if (t < in.t) { continue; }
             if (!in.on) {
                 in.on = true;
                 if (!in.loss && !in.has_value) { in.value = last_pub_(in.act); in.has_value = true; }
-                RCLCPP_WARN(get_logger(), "TEST: fault ON at %.2f s after takeoff: %s on actuator %d (%.3f)",
-                            t, in.loss ? "loss" : "stuck", in.act, in.value);
+                RCLCPP_WARN(get_logger(), "TEST: fault ON at %.2f s (%s clock): %s on actuator %d (%.3f)", t,
+                            (inject_clock_scenario_ && t_scenario_ >= 0.0) ? "scenario" : "airborne",
+                            in.loss ? "loss" : "stuck", in.act, in.value);
             }
             if (in.loss) {
                 u(in.act) = ec_min_ + (u(in.act) - ec_min_) * std::sqrt(std::max(in.value, 0.0));
@@ -932,6 +944,8 @@ private:
     unified::GroundHeight ground_height_;
     long rng_count_ = 0;
     rclcpp::Subscription<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>::SharedPtr traj_sub_;
+    rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr ref_info_sub_;
+    double t_scenario_ = -1.0;   // the trajectory node's scenario clock (after its takeoff prefix) [s]
     rclcpp::Publisher<px4_msgs::msg::ActuatorMotors>::SharedPtr motors_pub_;
     rclcpp::Publisher<px4_msgs::msg::ActuatorServos>::SharedPtr servos_pub_;
     rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_pub_;

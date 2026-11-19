@@ -49,7 +49,12 @@ struct FaultDetectorConfig {
     double threshold = 1500.0;    // GLR statistic to declare
     double suspect = 375.0;       // GLR statistic above which the baseline and variance freeze
     double isolation = 1.5;       // best / runner-up (3 never declared a front-rotor loss at cruise: a nacelle jam explains half of it)
-    double confirm = 0.1;         // the same hypothesis held this long [s]
+    double confirm = 0.1;         // the same hypothesis held this long [s] (a rotor loss)
+    // ... a jam. Tried 0.6 s (jams tolerate 1-2 s of delay, and a longer post-onset window should separate a
+    // jammed rudder from a weak front rotor at speed): nacelle jams that were declared in 0.6-1.6 s and held
+    // then departed -- the jam's lead keeps being interrupted, so the real delay grew far beyond 0.6 s -- and
+    // the rudder/rotor confusion stayed. Kept equal to `confirm`.
+    double confirm_jam = 0.1;     // [s]
     double min_loss = 0.25;       // smallest thrust fraction lost that counts
     double min_dev = 0.05;        // smallest |c - x| that counts for a stuck tilt/surface [rad]
     double warmup = 5.0;          // no decision before the variance has settled [s]
@@ -229,7 +234,7 @@ public:
         const bool cand = best > thr && early_ok && plausible;
         if (cand && ib == last_best_) { held_ += dt; } else { held_ = cand ? dt : 0.0; }
         last_best_ = cand ? ib : -1;
-        if (held_ >= cfg_.confirm) {
+        if (held_ >= (ib < 3 ? cfg_.confirm : cfg_.confirm_jam)) {
             result_.kind = (ib < 3) ? FaultHypothesis::kLoss : FaultHypothesis::kStuck;
             result_.act = actuatorOf(ib);
             result_.value = (ib < 3) ? (1.0 - theta_[ib] > 0.15 ? 1.0 - theta_[ib] : 0.0) : theta_[ib];
