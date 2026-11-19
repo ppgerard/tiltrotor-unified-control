@@ -125,7 +125,7 @@ struct Options {
     int fprot = 1;       // governor envelope protection after a fault
     int fbl0 = 0;        // law=1: the baseline gets our fault-aware governor layer (band, yield, protection)
     int fdi = 0;         // our law detects and isolates the fault itself (fault_detector.h)
-    double fdi_thr = -1, fdi_iso = -1, fdi_win = -1, frgmin = -1;
+    double fdi_thr = -1, fdi_iso = -1, fdi_win = -1, frgmin = -1, fdi_sus = -1;
     std::string imudump;   // the 100 Hz measurement stream as the controller sees it (noise fitting)
 };
 
@@ -185,6 +185,7 @@ Options parse(int argc, char **argv) {
         else if (k == "fdi_thr") { o.fdi_thr = std::stod(v); }
         else if (k == "fdi_iso") { o.fdi_iso = std::stod(v); }
         else if (k == "fdi_win") { o.fdi_win = std::stod(v); }
+        else if (k == "fdi_sus") { o.fdi_sus = std::stod(v); }
         else if (k == "frgmin") { o.frgmin = std::stod(v); }
         else if (k == "imudump") { o.imudump = v; }
         else if (k == "cdax") { o.cdax = std::stod(v); }
@@ -553,6 +554,7 @@ int main(int argc, char **argv) {
     if (o.frgmin >= 0) { cfg.gains.fault_roll_gamma_min = o.frgmin * M_PI / 180.0; }
     if (o.fdi_thr > 0) { cfg.gains.fdi.threshold = o.fdi_thr; cfg.gains.fdi.suspect = 0.25 * o.fdi_thr; }
     if (o.fdi_iso > 0) { cfg.gains.fdi.isolation = o.fdi_iso; }
+    if (o.fdi_sus > 0) { cfg.gains.fdi.suspect = o.fdi_sus; }
     if (o.fdi_win > 0) { cfg.gains.fdi.window = o.fdi_win; }
     cfg.gains.dither_amp *= g_dith;
     if (g_ltau > 0) { cfg.gains.lockin_tau = g_ltau; }
@@ -793,7 +795,7 @@ int main(int argc, char **argv) {
     for (const auto &f : faults) { t_fault = std::min(t_fault, f.t); }
     int k_ctl = 0;
     bool map_printed = false;
-    double fdi_pre_max = 0.0; int fdi_pre_h = -1; size_t fdi_reported = 0; int fdi_dbg_last = -1;
+    double fdi_pre_max = 0.0; int fdi_pre_h = -1; size_t fdi_reported = 0, fdi_revised = 0; int fdi_dbg_last = -1, fdi_dump_last = -1;
     double t_infeasible = 1e9, low_since = -1.0;
     for (double t = 0.0; t < T_end; t += dt_sim) {
         if (o.gov && G.tau() >= T - 1e-9) { t_done = t; break; }
@@ -813,8 +815,8 @@ int main(int argc, char **argv) {
                 P.stuck.push_back({f.act, v});
                 f.plant_value = v;
             }
-            std::printf("  fault: %s on actuator %d at t=%.2f s%s, true airspeed %.1f m/s\n", f.kind.c_str(), f.act, t,
-                        (f.kind == "stuck" && !f.has_value) ? " (at its current value)" : "",
+            std::printf("  fault: %s on actuator %d at t=%.2f s%s, value %.4f, true airspeed %.1f m/s\n", f.kind.c_str(), f.act, t,
+                        (f.kind == "stuck" && !f.has_value) ? " (at its current value)" : "", f.plant_value,
                         (P.v - P.wind()).norm());
         }
         for (auto &f : faults) {   // a perfect detector: the true fault, ffdi seconds late
@@ -895,11 +897,25 @@ int main(int argc, char **argv) {
             const auto &D = C.faultDetector();
             std::printf("  fdi t=%.2f best %s onset %.2f n %zu |", t, unified::FaultDetector::name(D.best()).c_str(), D.onset(), D.windowSamples());
             for (int h = 0; h < unified::FaultDetector::kH; ++h) { std::printf(" %.0f/%.2f", D.stats()[h], D.thetas()[h]); }
-            std::printf(" | x_w0 %.0f\n", C.allocator().stateSeen()(0));
+            std::printf(" | model w0 %.0f chi %.2f %.2f, plant w0 %.0f chi %.2f %.2f\n", C.allocator().stateSeen()(0), C.allocator().stateSeen()(3), C.allocator().stateSeen()(4), P.x(0), P.x(3), P.x(4));
+        }
+        if (o.fdi && o.law != 1 && std::getenv("USIM_FDI_DUMP") && static_cast<int>(t * 5) != fdi_dump_last && t > t_fault && t < t_fault + 3.0) {
+            fdi_dump_last = static_cast<int>(t * 5);
+            const auto &D = C.faultDetector();
+            const auto dr = D.lastResidual(), v = D.variance();
+            const auto ls = D.lastLossSig(0), jp = D.lastStuckPred(3, P.x(3));
+            std::printf("  dump t=%.2f dr [%5.2f %5.2f %5.2f | %6.3f %6.3f %6.3f] sd [%4.2f %4.2f %4.2f | %5.3f %5.3f %5.3f]\n", t,
+                        dr(0), dr(1), dr(2), dr(3), dr(4), dr(5), std::sqrt(v(0)), std::sqrt(v(1)), std::sqrt(v(2)), std::sqrt(v(3)), std::sqrt(v(4)), std::sqrt(v(5)));
+            std::printf("        w0 loss sig [%5.2f %5.2f %5.2f | %6.3f %6.3f %6.3f]  chi0@true [%5.2f %5.2f %5.2f | %6.3f %6.3f %6.3f]\n",
+                        ls(0), ls(1), ls(2), ls(3), ls(4), ls(5), jp(0), jp(1), jp(2), jp(3), jp(4), jp(5));
         }
         if (o.fdi && o.law != 1) {
             const double st = C.faultDetector().bestStat();
             if (t < t_fault) { if (st > fdi_pre_max) { fdi_pre_max = st; fdi_pre_h = C.faultDetector().best(); } }
+            while (fdi_revised < C.lossRevisions().size()) {
+                const auto &rv = C.lossRevisions()[fdi_revised++];
+                std::printf("  FDI revised rotor %d to keep %.2f at t=%.2f s\n", rv.first, rv.second, t);
+            }
             while (fdi_reported < C.declaredFaults().size()) {
                 const auto &h = C.declaredFaults()[fdi_reported++];
                 std::printf("  FDI declared %s act %d value %.3f stat %.0f at t=%.2f s (%.2f s after the fault)\n",

@@ -49,6 +49,7 @@ public:
             "/fmu/out/vehicle_odometry", qos, [this](px4_msgs::msg::VehicleOdometry::SharedPtr m) {
                 Eigen::Quaterniond q; Eigen::Vector3d v, w;
                 px4_frames::eigenOdometryFromPX4Msg(m, p_, q, v, w);
+                gov_.setVehicleVelocity(v);
                 const Eigen::Matrix3d R = q.normalized().toRotationMatrix();
                 yaw_ = std::atan2(R(1, 0), R(0, 0));
                 have_odom_ = true;
@@ -64,6 +65,11 @@ public:
         diag_sub_ = create_subscription<std_msgs::msg::Float64MultiArray>(
             "/unified/diag", 10, [this](std_msgs::msg::Float64MultiArray::SharedPtr m) {
                 if (m->data.size() > 46) { wind_ = Eigen::Vector3d(m->data[44], m->data[45], m->data[46]); }
+                // after a fault: the survivable airspeed band and the airspeed (underspeed and envelope protection)
+                if (m->data.size() > 76 && (m->data[75] > 0.0 || m->data[76] > 0.0)) {
+                    gov_.setAirspeedBand(m->data[75], m->data[76]);
+                    gov_.setAirspeed(m->data[47]);
+                }
             });
         pub_ = create_publisher<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>("command/trajectory", 10);
         seg_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>("/unified/reference_info", 10);
@@ -110,7 +116,8 @@ private:
         m.time_from_start = rclcpp::Duration::from_seconds(t);
         pub_->publish(m);
         std_msgs::msg::Float64MultiArray info;
-        info.data = {now().seconds(), t, static_cast<double>(r.segment), r.speed, traj_.duration(), gov_.kappa()};
+        info.data = {now().seconds(), t, static_cast<double>(r.segment), r.speed, traj_.duration(), gov_.kappa(),
+                     gov_.heightYield(), gov_.protecting() ? 1.0 : 0.0};
         seg_pub_->publish(info);
         if (t > traj_.duration() + 1.0 && !done_reported_) {
             RCLCPP_INFO(get_logger(), "Scenario complete.");

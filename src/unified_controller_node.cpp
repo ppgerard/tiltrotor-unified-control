@@ -25,6 +25,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <sstream>
+#include <map>
 #include <vector>
 
 #include <geometry_msgs/msg/vector3.hpp>
@@ -155,6 +157,11 @@ public:
         if (oracle_wind_) {
             RCLCPP_WARN(get_logger(), "TEST: oracle air data -- the controller flies on the simulator's true wind.");
         }
+        // TEST ONLY: actuator faults injected on the COMMAND the node publishes, after the controller, so the
+        // controller is not told: "loss:<w0|w1|w2>:<t>[:<keep>]" (the motor's speed scaled by sqrt(keep), i.e.
+        // that fraction of its static thrust; 0 = stopped) and "stuck:<chi0|chi1|ail|elev|rud>:<t>[:<deg>]"
+        // (held at that angle, or where it was), ';'-separated; t in seconds after the first airborne cycle.
+        parseFaultInjection(declare_parameter<std::string>("fault_inject", ""));
         burst_t1_ = declare_parameter<double>("burst_t1", 0.0);
         burst_t2_ = declare_parameter<double>("burst_t2", 0.0);
         burst_dur_ = declare_parameter<double>("burst_dur", 1.5);
@@ -237,6 +244,11 @@ public:
         cfg.gains.K_W *= declare_parameter<double>("att_kw_scale", 1.0);
         cfg.gains.att_law = declare_parameter<int>("att_law", cfg.gains.att_law);
         cfg.gains.indi_classical = declare_parameter<bool>("indi_classical", false);
+        // Fault tolerance: the controller's own fault detector (fault_detector.h); a declared fault
+        // reconfigures every layer. Off by default.
+        cfg.gains.fdi_enable = declare_parameter<bool>("fdi_enable", false);
+        cfg.gains.fdi.threshold = declare_parameter<double>("fdi_threshold", cfg.gains.fdi.threshold);
+        cfg.gains.fdi.suspect = 0.25 * cfg.gains.fdi.threshold;
         // Design effectiveness of the classical increment: the increment is divided by it, so the loop gain is
         // (true / model effectiveness) / eff_theta. Sized to centre the effectiveness uncertainty set in the
         // increment's stable gain interval (RULE8). 1 = the model's own effectiveness.
@@ -556,6 +568,7 @@ private:
         // Airborne once the body has risen clear of the pad (latched).
         if (!airborne_ && p_.z() - z_engage_ > airborne_height_) {
             airborne_ = true;
+            if (t_airborne_ < 0.0) { t_airborne_ = now().seconds(); }
             RCLCPP_INFO(get_logger(), "Airborne: observers and integral released.");
         }
         // Touchdown (law 0). Only while the law asks to go down (> 1 m/s^2) on a
@@ -672,8 +685,60 @@ private:
         f_ext_pub_->publish(fe);
     }
 
-    void publishActuators(const unified::Act &u) {
+    struct Injection { bool loss = false; int act = -1; double t = 0.0, value = 0.0; bool has_value = false, on = false; };
+    std::vector<Injection> inject_;
+    double t_airborne_ = -1.0;
+    void parseFaultInjection(const std::string &spec) {
+        std::stringstream ss(spec);
+        std::string item;
+        while (std::getline(ss, item, ';')) {
+            if (item.empty()) { continue; }
+            std::vector<std::string> f;
+            std::stringstream si(item);
+            std::string tok;
+            while (std::getline(si, tok, ':')) { f.push_back(tok); }
+            if (f.size() < 3) { continue; }
+            Injection in;
+            in.loss = (f[0] == "loss");
+            static const std::map<std::string, int> ix = {{"w0", unified::W0}, {"w1", unified::W1}, {"w2", unified::W2},
+                {"chi0", unified::CHI0}, {"chi1", unified::CHI1}, {"ail", unified::AIL_L}, {"elev", unified::ELEV},
+                {"rud", unified::RUD}};
+            if (!ix.count(f[1])) { RCLCPP_ERROR(get_logger(), "fault_inject: unknown actuator '%s'", f[1].c_str()); continue; }
+            in.act = ix.at(f[1]);
+            in.t = std::stod(f[2]);
+            if (f.size() > 3) { in.has_value = true; in.value = in.loss ? std::stod(f[3]) : std::stod(f[3]) * M_PI / 180.0; }
+            if (in.loss && !in.has_value) { in.has_value = true; in.value = 0.0; }
+            inject_.push_back(in);
+            RCLCPP_WARN(get_logger(), "TEST: fault injected on the published command: %s", item.c_str());
+        }
+    }
+    // The injected faults applied to a command about to be published (the controller does not see this).
+    unified::Act injected(const unified::Act &u0) {
+        unified::Act u = u0;
+        if (inject_.empty() || t_airborne_ < 0.0) { return u; }
+        const double t = now().seconds() - t_airborne_;
+        for (auto &in : inject_) {
+            if (t < in.t) { continue; }
+            if (!in.on) {
+                in.on = true;
+                if (!in.loss && !in.has_value) { in.value = last_pub_(in.act); in.has_value = true; }
+                RCLCPP_WARN(get_logger(), "TEST: fault ON at %.2f s after takeoff: %s on actuator %d (%.3f)",
+                            t, in.loss ? "loss" : "stuck", in.act, in.value);
+            }
+            if (in.loss) {
+                u(in.act) = ec_min_ + (u(in.act) - ec_min_) * std::sqrt(std::max(in.value, 0.0));
+            } else {
+                u(in.act) = in.value;
+                if (in.act == unified::AIL_L) { u(unified::AIL_R) = -in.value; }
+            }
+        }
+        return u;
+    }
+
+    void publishActuators(const unified::Act &u_ctl) {
         using unified::ActIdx;
+        const unified::Act u = injected(u_ctl);
+        last_pub_ = u;
         const float nan = std::nanf("1");
         px4_msgs::msg::ActuatorMotors mm;
         const double span = ec_max_ - ec_min_;
@@ -717,12 +782,13 @@ private:
     //  64 odometry timestamp_sample [s, PX4 clock] (for time-aligned groundtruth)
     //  65-67 headroom margins (up, back, max) [N] | 68-70 their scales kappa | 71 violation bits | 72 plan inside
     //  73 vertical gust intensity seen through the wing [m/s] | 74 wing-borne share of the vertical split
+    //  75-76 survivable airspeed band (floor, ceiling) | 77 fault mode | 78 faults declared | 79 detector statistic
     void publishDiagnostics(const unified::Act &cmd) {
         const auto &d = controller_.diagnostics();
         const auto &cd = controller_.configDiagnostics();
         std_msgs::msg::Float64MultiArray m;
         auto &a = m.data;
-        a.reserve(75);
+        a.reserve(80);
         a.push_back(now().seconds());
         for (int i = 0; i < 3; ++i) { a.push_back(p_(i)); }
         for (int i = 0; i < 3; ++i) { a.push_back(v_(i)); }
@@ -758,7 +824,19 @@ private:
         a.push_back(d.hr_plan_ok ? 1.0 : 0.0);
         a.push_back(d.gust_w_est);
         a.push_back(d.wing_share);
+        // 75 survivable-band floor, 76 ceiling [m/s] (0 = none), 77 fault mode, 78 faults declared by the
+        // detector, 79 the detector's best statistic
+        a.push_back(controller_.faultAirspeedFloor());
+        a.push_back(controller_.faultAirspeedCeiling());
+        a.push_back(controller_.faultMode() ? 1.0 : 0.0);
+        a.push_back(static_cast<double>(controller_.declaredFaults().size()));
+        a.push_back(controller_.faultDetector().bestStat());
         diag_pub_->publish(m);
+        while (fdi_reported_ < controller_.declaredFaults().size()) {
+            const auto &h = controller_.declaredFaults()[fdi_reported_++];
+            RCLCPP_WARN(get_logger(), "FDI declared %s on actuator %d (value %.3f, statistic %.0f)",
+                        h.kind == unified::FaultHypothesis::kLoss ? "loss" : "stuck", h.act, h.value, h.stat);
+        }
     }
 
     // Same layout as publishDiagnostics; fields the baseline does not have are zero.
@@ -826,6 +904,8 @@ private:
     Eigen::Vector3d p_r_ = Eigen::Vector3d::Zero(), v_r_ = Eigen::Vector3d::Zero(), a_r_ = Eigen::Vector3d::Zero();
     double psi_r_ = 0.0;
     bool have_odom_ = false, have_ref_ = false, accel_fresh_ = false, active_ = false, airborne_ = false;
+    unified::Act last_pub_ = unified::Act::Zero();
+    size_t fdi_reported_ = 0;
     double z_engage_ = 0.0;
     uint64_t odo_sample_us_ = 0;
     bool measured_delay_ = true;

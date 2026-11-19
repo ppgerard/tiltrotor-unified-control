@@ -53,6 +53,33 @@ struct FaultDetectorConfig {
     double min_loss = 0.25;       // smallest thrust fraction lost that counts
     double min_dev = 0.05;        // smallest |c - x| that counts for a stuck tilt/surface [rad]
     double warmup = 5.0;          // no decision before the variance has settled [s]
+    // Consistency: the parameter fitted on the first and on the second half of the post-onset window must
+    // agree. A real fault's parameter is constant; a wrong hypothesis absorbing a GROWING mismatch drifts
+    // (a jammed nacelle whose modelled angle the controller winds to 90 deg read as a rotor loss of 41 % rising
+    // to 68 %).
+    double consist_loss = 0.2;    // [fraction of thrust]
+    double consist_stuck = 0.1;   // [rad]
+    // Isolation is decided on the EARLY part of the post-onset window (before the controller's reaction --
+    // e.g. winding a jammed nacelle's modelled angle to 90 deg -- makes a wrong hypothesis fit as well): only
+    // the hypothesis that led there, by `isolation`, can be declared.
+    double early = 0.3;           // [s]
+    // A further fault right after a declaration needs more evidence: two simultaneous actuator faults are rare,
+    // while the upset the first one caused leaves residuals a wrong second hypothesis can fit (a tail-rotor
+    // loss followed 0.4 s later by a "front-rotor loss" that was not there).
+    double second_factor = 3.0;
+    double second_hold = 5.0;     // [s]
+    // Evidence each hypothesis needs, as a factor on the threshold: a missed elevator or rudder jam costs
+    // nothing (flown passively, neither ever departed), a wrong declaration does (at speed a rudder jam and a
+    // weak front rotor both mainly yaw the aircraft, and each was read as the other).
+    std::array<double, 8> factor{{1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 3.0, 3.0}};
+    // Decisive evidence (statistic this many thresholds, and `decisive_ratio` times the runner-up) skips the
+    // consistency test: a nacelle run to its 90 deg stop sits at the end of the grid, where the estimate
+    // jumped between 1.35 and 1.57 rad and held a 280x-threshold declaration back for half a second.
+    double decisive = 10.0;
+    double decisive_ratio = 2.5;
+    // After a declaration the observers' filters still hold the pre-reconfiguration mismatch for a few time
+    // constants; it fitted a spurious aileron jam 0.1 s after a nacelle hard-over. No decision for this long.
+    double blank = 0.5;           // [s]
 };
 
 struct FaultHypothesis {
@@ -74,7 +101,9 @@ public:
     void setLimits(const Act &lo, const Act &hi) { lo_ = lo; hi_ = hi; }
     void reset() {
         init_ = false; t_ = 0.0; buf_.clear(); held_ = 0.0; last_best_ = -1; onset_ = -1.0; filt_init_ = false;
-        result_ = FaultHypothesis(); var_.setConstant(1.0); stats_.fill(0.0); theta_.fill(0.0);
+        result_ = FaultHypothesis(); stats_.fill(0.0); theta_.fill(0.0);
+        var_ << cfg_.var_floor_f, cfg_.var_floor_f, cfg_.var_floor_f, cfg_.var_floor_m, cfg_.var_floor_m, cfg_.var_floor_m;
+        var_n_ = 0;
     }
     void exclude(int h) { if (h >= 0 && h < kH) { excluded_[h] = true; } }
     static std::string name(int h) {
@@ -87,16 +116,20 @@ public:
         return a[h];
     }
 
-    // One cycle. r: body residual [F (N); M (N m)] (measured - modelled), x: the modelled actuator state the
-    // residual was formed with, v_air_b, omega: as in the model evaluation; a_f, a_m: the observers' filter
-    // coefficients per cycle (force, moment). Returns true on the cycle a fault is declared (result()).
-    bool update(const Vec6 &r, const Act &x, const Vec3 &v_air_b, const Vec3 &omega, double dt, bool airborne,
-                double a_f, double a_m) {
+    // One cycle. r: residual [F (N, WORLD axes); M (N m, body axes)] (measured - modelled) -- the frames the
+    // observers filter them in, so the predictions are filtered in the same frames (filtering the force in
+    // body axes and rotating afterwards is a different filter while the aircraft rotates, and mismatched a
+    // jammed nacelle's residual by 15 N). R: body to world. x: the modelled actuator state the residual was
+    // formed with, v_air_b, omega: as in the model evaluation; a_f, a_m: the observers' filter coefficients
+    // per cycle (force, moment). Returns true on the cycle a fault is declared (result()).
+    bool update(const Vec6 &r, const Act &x, const Vec3 &v_air_b, const Vec3 &omega, const Mat3 &R, double dt,
+                bool airborne, double a_f, double a_m) {
         t_ += dt;
         if (!airborne) { init_ = false; filt_init_ = false; buf_.clear(); return false; }
         if (!init_) { base_ = r; init_ = true; }
         const Vec6 dr = r - base_;
-        // raw signatures at the current state
+        // raw signatures at the current state (force in world axes)
+        auto pack = [&R](const Wrench &w) { Vec6 v; v << R * w.F, w.M; return v; };
         const Vec6 w0 = pack(totalWrench(m_, x, v_air_b, omega));
         std::array<Vec6, 3> loss_raw;
         for (int i = 0; i < 3; ++i) {
@@ -148,7 +181,11 @@ public:
         if (quiet) { onset_ = -1.0; } else if (onset_ < 0.0) { onset_ = t_; }
         if (quiet) {   // baseline and variance follow only while nothing is suspected
             base_ += (1.0 - std::exp(-dt / cfg_.baseline_tau)) * (r - base_);
-            const double av = 1.0 - std::exp(-dt / cfg_.var_tau);
+            // a plain running mean until it has seen var_tau worth of samples (an exponential filter started
+            // from an arbitrary value takes several var_tau to forget it: from 1.0 it still read 0.67 N m at
+            // 15 s, which down-weighted the moment channels ~30x), then exponential
+            ++var_n_;
+            const double av = std::max(1.0 / var_n_, 1.0 - std::exp(-dt / cfg_.var_tau));
             Vec6 fl;
             fl << cfg_.var_floor_f, cfg_.var_floor_f, cfg_.var_floor_f, cfg_.var_floor_m, cfg_.var_floor_m, cfg_.var_floor_m;
             var_ += av * (dr.cwiseProduct(dr) - var_);
@@ -156,10 +193,40 @@ public:
         }
         best_ = ib; best_stat_ = best;
         if (t_ < cfg_.warmup || ib < 0 || result_.kind != FaultHypothesis::kNone) { held_ = 0.0; return false; }
+        if (t_ - t_declared_ < cfg_.blank) {   // just reconfigured: let the filters forget the old mismatch
+            buf_.clear(); onset_ = -1.0; held_ = 0.0; filt_init_ = false;
+            return false;
+        }
         bool plausible = false;
         if (ib < 3) { plausible = theta_[ib] >= cfg_.min_loss; }
         else { plausible = std::abs(theta_[ib] - buf_.back().x[ib - 3]) >= cfg_.min_dev; }
-        const bool cand = best > cfg_.threshold && best > cfg_.isolation * std::max(second, 1e-9) && plausible;
+        const bool decisive = best > cfg_.decisive * cfg_.threshold && best > cfg_.decisive_ratio * std::max(second, 1e-9);
+        if (plausible && n_use >= 10 && !decisive) {   // the two halves of the post-onset window must agree
+            const double p_late = fit(ib, n_use / 2, wsc).second;
+            const double p_early = fitRange(ib, n_use, n_use / 2, wsc).second;
+            consistent_ = std::abs(p_late - p_early) <= (ib < 3 ? cfg_.consist_loss : cfg_.consist_stuck);
+            plausible = consistent_;
+        }
+        // the early leader (over the first `early` seconds after the onset)
+        bool early_ok = true;
+        if (onset_ >= 0.0) {
+            const size_t n_early = static_cast<size_t>(std::round(cfg_.early / dt));
+            const size_t n_since = std::min(buf_.size(), static_cast<size_t>(std::round((t_ - onset_) / dt)) + 1);
+            if (n_since >= 10) {
+                const size_t n_end = n_since > n_early ? n_since - n_early : 0;
+                double eb = 0.0, es = 0.0; int ie = -1;
+                for (int h = 0; h < kH; ++h) {
+                    if (excluded_[h]) { continue; }
+                    const double L = fitRange(h, n_since, n_end, wsc).first;
+                    if (L > eb) { es = eb; eb = L; ie = h; } else if (L > es) { es = L; }
+                }
+                early_ok = (ie == ib) && eb > cfg_.isolation * std::max(es, 1e-9);
+                early_leader_ = ie;
+            }
+        }
+        const double thr = cfg_.factor[ib] * cfg_.threshold *
+                           ((t_ - t_declared_ < cfg_.second_hold) ? cfg_.second_factor : 1.0);
+        const bool cand = best > thr && early_ok && plausible;
         if (cand && ib == last_best_) { held_ += dt; } else { held_ = cand ? dt : 0.0; }
         last_best_ = cand ? ib : -1;
         if (held_ >= cfg_.confirm) {
@@ -168,6 +235,7 @@ public:
             result_.value = (ib < 3) ? (1.0 - theta_[ib] > 0.15 ? 1.0 - theta_[ib] : 0.0) : theta_[ib];
             result_.stat = best;
             declared_h_ = ib;
+            t_declared_ = t_;
             return true;
         }
         return false;
@@ -178,11 +246,12 @@ public:
         if (declared_h_ >= 0) { exclude(declared_h_); }
         result_ = FaultHypothesis(); held_ = 0.0; last_best_ = -1; buf_.clear(); onset_ = -1.0; filt_init_ = false;
     }
-    // Refined estimate of a rotor's remaining thrust fraction RELATIVE TO THE CURRENT MODEL, over the window.
+    // Refined estimate of a rotor's remaining thrust fraction RELATIVE TO THE CURRENT MODEL, over the window,
+    // allowed up to max_rel (> 1: the rotor gives MORE than the model now says -- a declaration to revise).
     // NaN until the window has refilled.
-    double lossRefit(int rotor, double dt) const {
+    double lossRefit(int rotor, double dt, double max_rel = 1.0) const {
         if (buf_.size() < static_cast<size_t>(std::round(cfg_.window / dt)) || rotor < 0 || rotor > 2) { return std::nan(""); }
-        return 1.0 - fit(rotor, buf_.size(), var_.cwiseSqrt().cwiseInverse()).second;
+        return 1.0 - fit(rotor, buf_.size(), var_.cwiseSqrt().cwiseInverse(), 1.0 - max_rel).second;
     }
     const FaultHypothesis &result() const { return result_; }
     int best() const { return best_; }
@@ -192,6 +261,17 @@ public:
     size_t windowSamples() const { return buf_.size(); }
     double onset() const { return onset_; }
     const Vec6 &variance() const { return var_; }
+    // Debug: the newest residual change, the loss signature of rotor i, and the stuck prediction of
+    // hypothesis h at the grid point nearest c.
+    Vec6 lastResidual() const { return buf_.empty() ? Vec6::Zero() : buf_.back().dr; }
+    Vec6 lastLossSig(int i) const { return buf_.empty() ? Vec6::Zero() : buf_.back().loss[i]; }
+    Vec6 lastStuckPred(int h, double c) const {
+        if (buf_.empty() || h < 3) { return Vec6::Zero(); }
+        const int j = actuatorOf(h);
+        int qb = 0; double db = 1e9;
+        for (int q = 0; q < kQ; ++q) { const double d = std::abs(gridValue(j, q) - c); if (d < db) { db = d; qb = q; } }
+        return buf_.back().stuck[h - 3][qb];
+    }
 
 private:
     struct Sample {
@@ -200,24 +280,28 @@ private:
         std::array<std::array<Vec6, kQ>, 5> stuck;
         std::array<double, 5> x{};
     };
-    static Vec6 pack(const Wrench &w) { Vec6 v; v << w.F, w.M; return v; }
     double gridValue(int j, int q) const {
         const double lo = std::max(lo_(j), -2.0), hi = std::min(hi_(j), 2.0);
         return lo + (hi - lo) * q / (kQ - 1);
     }
     // statistic and parameter of hypothesis h over the last n samples
-    std::pair<double, double> fit(int h, size_t n_last, const Vec6 &wsc) const {
+    std::pair<double, double> fit(int h, size_t n_last, const Vec6 &wsc, double th_min = 0.0) const {
+        return fitRange(h, n_last, 0, wsc, th_min);
+    }
+    // ... over the samples from n_last back to n_end back (excluded) from the newest
+    std::pair<double, double> fitRange(int h, size_t n_last, size_t n_end, const Vec6 &wsc, double th_min = 0.0) const {
         const size_t n0 = buf_.size() > n_last ? buf_.size() - n_last : 0;
+        const size_t n1 = buf_.size() > n_end ? buf_.size() - n_end : 0;
         double srr = 0.0;
-        for (size_t k = n0; k < buf_.size(); ++k) { srr += buf_[k].dr.cwiseProduct(wsc).squaredNorm(); }
+        for (size_t k = n0; k < n1; ++k) { srr += buf_[k].dr.cwiseProduct(wsc).squaredNorm(); }
         if (h < 3) {   // dr = -th * s: least squares in th, th in [0, 1]
             double sgg = 0.0, sgy = 0.0;
-            for (size_t k = n0; k < buf_.size(); ++k) {
+            for (size_t k = n0; k < n1; ++k) {
                 const Vec6 g = buf_[k].loss[h].cwiseProduct(wsc);
                 sgg += g.squaredNorm(); sgy -= g.dot(buf_[k].dr.cwiseProduct(wsc));
             }
             if (sgg <= 1e-12) { return {0.0, 0.0}; }
-            const double th = std::clamp(sgy / sgg, 0.0, 1.0);
+            const double th = std::clamp(sgy / sgg, th_min, 1.0);
             return {2.0 * th * sgy - th * th * sgg, th};
         }
         // dr = pred(c): the best grid value, refined by a parabola through its neighbours
@@ -225,7 +309,7 @@ private:
         std::array<double, kQ> J{};
         for (int q = 0; q < kQ; ++q) {
             double e = 0.0;
-            for (size_t k = n0; k < buf_.size(); ++k) {
+            for (size_t k = n0; k < n1; ++k) {
                 e += (buf_[k].dr - buf_[k].stuck[k5][q]).cwiseProduct(wsc).squaredNorm();
             }
             J[q] = e;
@@ -252,6 +336,10 @@ private:
     std::array<std::array<Vec6, kQ>, 5> stuck_f_;
     bool init_ = false, filt_init_ = false;
     double t_ = 0.0, held_ = 0.0, best_stat_ = 0.0, onset_ = -1.0;
+    long var_n_ = 0;
+    double t_declared_ = -1e9;
+    bool consistent_ = false;
+    int early_leader_ = -1;
     int last_best_ = -1, best_ = -1, declared_h_ = -1;
     std::array<double, kH> stats_{}, theta_{};
     std::array<bool, kH> excluded_{};

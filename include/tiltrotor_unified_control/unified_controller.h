@@ -31,6 +31,7 @@
 
 #include "contact_mode.h"
 #include <algorithm>
+#include <array>
 #include <complex>
 #include <cmath>
 #include <vector>
@@ -526,10 +527,10 @@ public:
         }
         t_mod_lp_ += at * (m_in - t_mod_lp_);
         Vec3 F_d = f_meas_lp_ - f_mod_lp_;
-        if (g.fdi_enable) {   // the unclamped residuals, body axes
+        if (g.fdi_enable) {   // the unclamped residuals, in the frames the observers filter them in
             FaultDetector::Vec6 rr;
-            rr << R_.transpose() * F_d, t_meas_lp_ - t_mod_lp_;
-            if (fdi_.update(rr, x_act, v_air_b, omega_, dt, !grounded_ && !contact_, af, at)) { fdi_pending_ = true; }
+            rr << F_d, t_meas_lp_ - t_mod_lp_;
+            if (fdi_.update(rr, x_act, v_air_b, omega_, R_, dt, !grounded_ && !contact_, af, at)) { fdi_pending_ = true; }
         }
         if (g.contact_mode) {
             contact_ = cmode_.update(g.contact, t_meas_lp_ - t_mod_lp_, ContactMode::hullClearance(g.contact, R_, h_ag_),
@@ -1028,28 +1029,38 @@ public:
         alloc_.setWeights(aw);
         const Act &cmd = alloc_.step(target, v_air_b, omega_);
         diag_.alloc_saturated = alloc_.saturated();
-        if (refine_rotor_ >= 0) {   // a declared rotor loss is re-estimated for a few seconds
+        if (refine_t_ >= 0.0) {   // declared rotor losses are re-estimated for a few seconds after any declaration
             refine_t_ += dt;
             if (refine_t_ > g.fdi.window && std::fmod(refine_t_, 0.5) < dt) {
-                const double keep_rel = fdi_.lossRefit(refine_rotor_, dt);   // relative to the current model
-                if (!std::isnan(keep_rel) && keep_rel < 0.9) {
-                    double keep = refine_keep_ * keep_rel;
+                bool changed = false;
+                for (int i = 0; i < 3; ++i) {
+                    if (declared_keep_[i] >= 1.0) { continue; }
+                    // relative to the current model, up to giving the rotor back its nominal thrust
+                    const double k0 = declared_keep_[i];
+                    const double rel = fdi_.lossRefit(i, dt, k0 > 0.0 ? 1.0 / k0 : 1.0);
+                    if (std::isnan(rel)) { continue; }
+                    double keep = (k0 > 0.0) ? k0 * rel : 0.0;
                     if (keep < 0.15) { keep = 0.0; }
-                    refine_keep_ = keep;
-                    setRotorEffectiveness(refine_rotor_, keep);
-                    fdi_.setModel(cfg_.model);
-                    fdi_.rearm();
+                    if (keep > 0.9) { keep = 1.0; }   // a declaration revised away
+                    if (std::abs(keep - k0) > 0.1) {
+                        declared_keep_[i] = keep;
+                        setRotorEffectiveness(i, keep);
+                        revisions_.push_back({i, keep});
+                        changed = true;
+                    }
                 }
+                if (changed) { fdi_.setModel(cfg_.model); fdi_.rearm(); }
             }
-            if (refine_t_ > 5.0 || refine_keep_ <= 0.0) { refine_rotor_ = -1; }
+            if (refine_t_ > 5.0) { refine_t_ = -1.0; }
         }
         if (fdi_pending_) {   // a declared fault reconfigures the controller from the next cycle
             fdi_pending_ = false;
             const FaultHypothesis h = fdi_.result();
             declared_.push_back(h);
+            refine_t_ = 0.0;   // every declaration reopens the refit of the declared losses
             if (h.kind == FaultHypothesis::kLoss) {
                 setRotorEffectiveness(h.act, h.value);
-                refine_rotor_ = h.act; refine_keep_ = h.value; refine_t_ = 0.0;
+                declared_keep_[h.act] = h.value;
             } else {
                 setActuatorStuck(h.act, h.value);
                 if (h.act == AIL_L) { setActuatorStuck(AIL_R, -h.value); }
@@ -1061,6 +1072,7 @@ public:
     }
     const FaultDetector &faultDetector() const { return fdi_; }
     const std::vector<FaultHypothesis> &declaredFaults() const { return declared_; }
+    const std::vector<std::pair<int, double>> &lossRevisions() const { return revisions_; }
 
     const UnifiedDiagnostics &diagnostics() const { return diag_; }
     const ConfigDiagnostics &configDiagnostics() const { return solver_.diagnostics(); }
@@ -1077,8 +1089,9 @@ private:
     SurvivableBand band_;   // survivable airspeed band after a fault
     FaultDetector fdi_;
     bool fdi_pending_ = false;
-    int refine_rotor_ = -1;
-    double refine_keep_ = 1.0, refine_t_ = 0.0;
+    double refine_t_ = -1.0;
+    std::array<double, 3> declared_keep_{{1.0, 1.0, 1.0}};
+    std::vector<std::pair<int, double>> revisions_;   // (rotor, keep) after each refit that changed it
     std::vector<FaultHypothesis> declared_;
     void enterFaultMode() {
         band_.clear();   // (re)build the map, also after a further fault
