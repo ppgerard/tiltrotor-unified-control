@@ -32,6 +32,8 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <sstream>
+#include <vector>
 #include <random>
 #include <string>
 
@@ -110,6 +112,7 @@ struct Options {
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
     int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1; int hscore = -1; double tbud = -1, wtrust = -1, hrate = -1;   // calibrated headroom (headroom.h)
     std::string csv;
+    std::string fault;   // plant-side faults, see parseFaults()
     std::string imudump;   // the 100 Hz measurement stream as the controller sees it (noise fitting)
 };
 
@@ -153,6 +156,7 @@ Options parse(int argc, char **argv) {
         else if (k == "sigma_known") { o.sigma_known = std::stoi(v) != 0; }
         else if (k == "heading_w") { o.heading_w = std::stod(v); }
         else if (k == "csv") { o.csv = v; }
+        else if (k == "fault") { o.fault = v; }
         else if (k == "imudump") { o.imudump = v; }
         else if (k == "cdax") { o.cdax = std::stod(v); }
         else if (k == "ail_coupled") { o.ail_coupled = std::stoi(v); }
@@ -377,6 +381,49 @@ VehicleModel perturbedPlant(unsigned seed, ActuatorDynamics *dyn, double cdax) {
     return m;
 }
 
+// ---- Plant-side faults (the controller is not told) -----------------------------
+//   fault=<kind>:<actuator>:<t>[:<value>][;...]
+//     loss  : a rotor (w0|w1|w2) keeps <value> of its thrust constant (default 0 = lost)
+//     stuck : any actuator frozen at <value> (rotors rad/s, tilts and surfaces deg),
+//             or at its value at time t when no value is given
+//   Actuators: w0 (right front), w1 (left front), w2 (tail), chi0, chi1, ail_l, ail_r,
+//   elev, rud, or their index 0..8.
+struct FaultSpec {
+    std::string kind;
+    int act = -1;
+    double t = 0.0, value = 0.0;
+    bool has_value = false, applied = false;
+};
+
+int actuatorIndex(const std::string &a) {
+    static const char *names[] = {"w0", "w1", "w2", "chi0", "chi1", "ail_l", "ail_r", "elev", "rud"};
+    for (int i = 0; i < 9; ++i) { if (a == names[i]) { return i; } }
+    return std::stoi(a);
+}
+
+std::vector<FaultSpec> parseFaults(const std::string &spec) {
+    std::vector<FaultSpec> out;
+    std::stringstream ss(spec);
+    std::string item;
+    while (std::getline(ss, item, ';')) {
+        if (item.empty()) { continue; }
+        std::vector<std::string> f;
+        std::stringstream is(item);
+        std::string tok;
+        while (std::getline(is, tok, ':')) { f.push_back(tok); }
+        if (f.size() < 3) { std::fprintf(stderr, "bad fault spec '%s'\n", item.c_str()); std::exit(1); }
+        FaultSpec fs;
+        fs.kind = f[0];
+        fs.act = actuatorIndex(f[1]);
+        fs.t = std::stod(f[2]);
+        if (f.size() > 3) { fs.value = std::stod(f[3]); fs.has_value = true; }
+        if (fs.kind != "loss" && fs.kind != "stuck") { std::fprintf(stderr, "unknown fault '%s'\n", fs.kind.c_str()); std::exit(1); }
+        if (fs.kind == "loss" && fs.act > 2) { std::fprintf(stderr, "loss applies to rotors only\n"); std::exit(1); }
+        out.push_back(fs);
+    }
+    return out;
+}
+
 struct Plant {
     VehicleModel m;
     ActuatorDynamics dyn;
@@ -390,6 +437,7 @@ struct Plant {
     std::mt19937 rng;
     std::normal_distribution<double> N{0.0, 1.0};
     Eigen::Vector2d tilt_rate = Eigen::Vector2d::Zero();
+    std::vector<std::pair<int, double>> stuck;   // actuator index, frozen value
 
     Vec3 wind() const {
         Vec3 u(1, 0, 0);
@@ -401,6 +449,7 @@ struct Plant {
     void step(const Act &cmd, double dt) {
         const Act x_prev = x;
         x = dyn.step(x, cmd, dt);
+        for (const auto &f : stuck) { x(f.first) = f.second; }
         tilt_rate = Eigen::Vector2d((x(CHI0) - x_prev(CHI0)) / dt, (x(CHI1) - x_prev(CHI1)) / dt);
         // Turbulence.
         const double airspeed = std::max((v - wind()).norm(), 3.0);
@@ -684,11 +733,26 @@ int main(int argc, char **argv) {
     Act x_last = P.x;
     bool failed = false;
     double fail_t = -1;
+    std::vector<FaultSpec> faults = parseFaults(o.fault);
+    double t_fault = 1e9, pf_e2 = 0.0, pf_emax = 0.0; int pf_n = 0;
+    for (const auto &f : faults) { t_fault = std::min(t_fault, f.t); }
     int k_ctl = 0;
     for (double t = 0.0; t < T_end; t += dt_sim) {
         if (o.gov && G.tau() >= T - 1e-9) { t_done = t; break; }
         cmd_hist.push_back(cmd);
         while (cmd_hist.size() > static_cast<size_t>(std::lround(o.adelay * 1e-3 / dt_sim)) + 1) { cmd_hist.pop_front(); }
+        for (auto &f : faults) {
+            if (f.applied || t < f.t) { continue; }
+            f.applied = true;
+            if (f.kind == "loss") {
+                P.m.rotors[f.act].k *= f.has_value ? f.value : 0.0;
+            } else {
+                const double v = !f.has_value ? P.x(f.act) : (f.act <= W2 ? f.value : f.value * M_PI / 180.0);
+                P.stuck.push_back({f.act, v});
+            }
+            std::printf("  fault: %s on actuator %d at t=%.2f s%s\n", f.kind.c_str(), f.act, t,
+                        (f.kind == "stuck" && !f.has_value) ? " (at its current value)" : "");
+        }
         P.step(cmd_hist.front(), dt_sim);
         // PX4-style angular acceleration: differentiate the gyro, 2x 30 Hz low-pass.
         const Vec3 gyro = P.omega + n3(0.003 * o.noise * o.nz_gyro);
@@ -849,6 +913,7 @@ int main(int argc, char **argv) {
         {
             const double pe = pathError(P.p, G.tau());
             path_e2 += pe * pe; path_emax = std::max(path_emax, pe); ++path_n;
+            if (t >= t_fault) { pf_e2 += pe * pe; pf_emax = std::max(pf_emax, pe); ++pf_n; }
         }
         if (!P.p.allFinite() || e.norm() > 25.0) { failed = true; fail_t = t; break; }
     }
@@ -880,6 +945,11 @@ int main(int argc, char **argv) {
                 100 * std::sqrt(e2 / std::max(1, n)), 100 * emax, tvs / Ttot * 180 / M_PI, tvt / Ttot * 180 / M_PI,
                 tvr / Ttot, failed ? "  ** FAILED **" : "");
     if (failed) { std::printf("  failed at t=%.1f\n", fail_t); }
+    if (!faults.empty()) {
+        std::printf("  AFTER FAULT (t >= %.1f s): path rms %.1f cm, max %.1f cm over %.1f s%s\n", t_fault,
+                    100 * std::sqrt(pf_e2 / std::max(1, pf_n)), 100 * pf_emax, pf_n * 0.01,
+                    failed ? ", FAILED" : "");
+    }
     double energy = 0.0;
     for (auto &kv : stats) { energy += kv.second.power * 0.01; }
     std::printf("  ENERGY %.0f J, mean power %.1f W\n", energy, energy / Ttot);

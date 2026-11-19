@@ -29,12 +29,15 @@ add_executable(envelope_trajectory_node src/envelope_trajectory_node.cpp)
 ament_target_dependencies(envelope_trajectory_node
   rclcpp px4_msgs std_msgs trajectory_msgs geometry_msgs Eigen3)
 
-# Offline tools, ROS-free: the 6-DOF simulator (unified_sim) and the conversion
-# corridor (unified_corridor). Run them from the build directory.
+# Offline tools, ROS-free: the 6-DOF simulator (unified_sim), the conversion
+# corridor (unified_corridor) and the survivability map after actuator faults
+# (unified_fault_envelope). Run them from the build directory.
 add_executable(unified_sim test/unified_sim.cpp)
 target_link_libraries(unified_sim Eigen3::Eigen)
 add_executable(unified_corridor test/unified_corridor.cpp)
 target_link_libraries(unified_corridor Eigen3::Eigen)
+add_executable(unified_fault_envelope test/unified_fault_envelope.cpp)
+target_link_libraries(unified_fault_envelope Eigen3::Eigen)
 
 install(TARGETS
   unified_controller_node
