@@ -197,6 +197,10 @@ public:
     // Actuator limits narrower than the model's (a frozen actuator has lo = hi);
     // used by the joint solve.
     void setActuatorLimits(const Act &lo, const Act &hi) { lim_lo_ = lo; lim_hi_ = hi; lim_set_ = true; }
+    // Band of propulsive directions (angle from body z toward body x) the actuators can make, replacing the
+    // backward stop (and its yaw margin) and adding a forward bound. NaN leaves either as nominal. Set after
+    // a nacelle is stuck: yaw balance then pins the front pair's mean tilt near the stuck angle.
+    void setTiltBand(double back, double fwd) { band_back_ = back; band_fwd_ = fwd; }
     const ConfigSolverConfig &config() const { return cfg_; }
     ConfigSolverConfig &mutableConfig() { return cfg_; }
 
@@ -252,7 +256,10 @@ public:
     // calibrated margins arrive already scaled through setMargins. 1 = unchanged.
     void setLiftReserveScale(double f) { lift_scale_ = std::clamp(f, 0.0, 1.0); }
     // The backward-stop angle in force this cycle (stop + yaw differential) [rad].
-    double backAngle() const { return cfg_.tilt_back + yaw_margin_; }
+    double backAngle() const { return std::isnan(band_back_) ? cfg_.tilt_back + yaw_margin_ : band_back_; }
+    // Forward bound on the propulsive direction (NaN: none -- the nominal aircraft can point its thrust
+    // fully forward).
+    double fwdAngle() const { return band_fwd_; }
     double thrustMax() const { return cfg_.thrust_max; }
 
     // F_req_W: total force the position loop needs (world, including weight).
@@ -409,7 +416,7 @@ public:
     // F_p minus its projection on the tightened envelope (body x-z; the side
     // force is the configuration's own residual and is not counted here).
     Vec3 infeasiblePart(const Vec3 &Fp) const {
-        const double b = cfg_.tilt_back + yaw_margin_;
+        const double b = backAngle();
         const double m_up = use_margins_ ? m_up_ : reserve_z_;
         const double m_back = use_margins_ ? m_back_ : reserve_x_ * std::cos(b);
         const double m_max = use_margins_ ? m_max_ : std::max(reserve_x_, reserve_z_);
@@ -418,6 +425,11 @@ public:
         for (int pass = 0; pass < 3; ++pass) {   // alternating projections on the three convex pieces
             const double db = nb.dot(f) - m_back;
             if (db < 0.0) { f -= db * nb; }
+            if (!std::isnan(band_fwd_)) {
+                const Eigen::Vector2d nf(std::cos(band_fwd_), -std::sin(band_fwd_));
+                const double df = nf.dot(f);
+                if (df > 0.0) { f -= df * nf; }
+            }
             if (f.y() < m_up) { f.y() = m_up; }
             const double r = std::max(cfg_.thrust_max - m_max, 0.0);
             if (f.norm() > r) { f *= r / f.norm(); }
@@ -536,9 +548,9 @@ private:
         for (int i = 0; i < 3; ++i) { Fp += rs[i].thrust * rs[i].axis; }
         const Vec3 v_b = R.transpose() * v_air_W;
         const double V = v_air_W.norm();
-        const double back = std::tan(cfg_.tilt_back + yaw_margin_);
+        const double back = std::tan(backAngle());
         const double v_up = over(reserve_z_ - Fp.z());
-        const double v_back = over(back * std::max(Fp.z(), 0.0) + reserve_x_ - Fp.x());
+        const double v_back = over(back * std::max(Fp.z(), 0.0) + reserve_x_ - Fp.x()) + fwdViolation(Fp);
         const double v_max = over(Fp.norm() + std::max(reserve_x_, reserve_z_) - cfg_.thrust_max);
         double alpha = 0.0, ex_alpha = 0.0;
         if (w_alpha_ > 0.0 && v_b.x() > 0.5 * V) {
@@ -673,19 +685,19 @@ private:
         // the thrust bound.
         double v_up, v_back, v_max;
         if (margins_off_) {   // shadow: the physical envelope only
-            const double b = cfg_.tilt_back + yaw_margin_;
+            const double b = backAngle();
             v_up = over(-Fp.z());
-            v_back = over(-(std::cos(b) * Fp.x() - std::sin(b) * Fp.z()));
+            v_back = over(-(std::cos(b) * Fp.x() - std::sin(b) * Fp.z())) + fwdViolation(Fp);
             v_max = over(Fp.norm() - cfg_.thrust_max);
         } else if (use_margins_) {
-            const double b = cfg_.tilt_back + yaw_margin_;
+            const double b = backAngle();
             v_up = over(m_up_ - Fp.z());
-            v_back = over(m_back_ - (std::cos(b) * Fp.x() - std::sin(b) * Fp.z()));
+            v_back = over(m_back_ - (std::cos(b) * Fp.x() - std::sin(b) * Fp.z())) + fwdViolation(Fp);
             v_max = over(Fp.norm() + m_max_ - cfg_.thrust_max);
         } else {
-            const double back = std::tan(cfg_.tilt_back + yaw_margin_);
+            const double back = std::tan(backAngle());
             v_up = over(reserve_z_ - Fp.z());
-            v_back = over(back * std::max(Fp.z(), 0.0) + reserve_x_ - Fp.x());
+            v_back = over(back * std::max(Fp.z(), 0.0) + reserve_x_ - Fp.x()) + fwdViolation(Fp);
             v_max = over(Fp.norm() + std::max(reserve_x_, reserve_z_) - cfg_.thrust_max);
         }
         // Wing angle of attack (only meaningful with airflow).
@@ -768,6 +780,12 @@ private:
     Act lim_lo_ = Act::Zero(), lim_hi_ = Act::Zero();
     bool lim_set_ = false;
     bool fault_ = false;
+    double band_back_ = std::nan(""), band_fwd_ = std::nan("");
+    // Violation of the forward bound on the propulsive direction (0 when there is none).
+    double fwdViolation(const Vec3 &Fp) const {
+        if (std::isnan(band_fwd_)) { return 0.0; }
+        return over(std::cos(band_fwd_) * Fp.x() - std::sin(band_fwd_) * Fp.z());
+    }
     Act uj_ = Act::Zero(), uj_prev_ = Act::Zero();
     Vec3 tau_bias_ = Vec3::Zero();
     bool uj_init_ = false;

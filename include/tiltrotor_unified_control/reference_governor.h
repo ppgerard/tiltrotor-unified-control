@@ -27,6 +27,14 @@
 // kappa follows its target through a critically damped second-order filter, so
 // kappa_dot is continuous and the acceleration feedforward has no steps.
 //
+// Underspeed (energy) protection: with an airspeed floor set, an aircraft below
+// it is given height to trade for speed. The reference altitude yields (sinks)
+// in proportion to the airspeed deficit, up to a sink rate and a height budget,
+// and climbs back slowly once the airspeed is restored -- the airspeed-over-
+// altitude priority of TECS's underspeed protection. Holding altitude instead,
+// the aircraft pitches up, loses more speed and stalls (seen after a front-rotor
+// loss on the downwind leg of a turn: 11.7 m/s against a 10 m/s trim limit).
+//
 // Disabled (the default), r(t) is returned unchanged. ROS-free, header-only.
 
 #include <algorithm>
@@ -45,21 +53,34 @@ struct GovernorConfig {
     double kappa_min = 0.3;
     double kappa_max = 1.5;
     double v_air_max = 0.0;    // along-track airspeed cap [m/s]; 0: off
+    double v_air_min = 0.0;    // along-track airspeed floor [m/s]; 0: off. Wins over every other term.
     double v_min_dir = 1.0;    // below this planned speed there is no along-track direction [m/s]
     double omega = 1.0;        // kappa filter bandwidth [rad/s]
     double kappa_dot_max = 0.3;   // [1/s]
     double feas_tau = 0.0;     // feasibility integral time constant [s]; 0: off
     double feas_leak = 3.0;    // ... its leak [s]
     double feas_c_max = 4.0;   // bound on the removed along-track acceleration [m/s^2]
+    // Underspeed protection (acts only while an airspeed floor is set).
+    double yield_gain = 1.5;      // reference sink rate per m/s below the floor [1]
+    double yield_sink_max = 3.0;  // [m/s]
+    double yield_climb = 0.5;     // climb-back rate once above the floor [m/s]
+    double yield_hyst = 0.5;      // airspeed above the floor before climbing back [m/s]
+    double yield_max = 15.0;      // height budget [m]
+    double yield_tau = 0.5;       // sink-rate filter [s]
 };
 
 class ReferenceGovernor {
 public:
     void configure(const GovernorConfig &c) { cfg_ = c; reset(); }
-    void reset() { tau_ = 0.0; kappa_ = 1.0; kappa_dot_ = 0.0; c_ = 0.0; a_inf_.setZero(); }
+    void reset() { tau_ = 0.0; kappa_ = 1.0; kappa_dot_ = 0.0; c_ = 0.0; a_inf_.setZero(); dz_ = dz_rate_ = 0.0; }
     // The plan's infeasible propulsive force divided by the mass, world [m/s^2].
     void setInfeasibleAccel(const Eigen::Vector3d &a) { a_inf_ = a; }
     double feasibilityCorrection() const { return c_; }
+    // Run-time airspeed band (after an actuator fault); 0 leaves the configured value.
+    void setAirspeedBand(double v_min, double v_max) { band_min_ = v_min; band_max_ = v_max; }
+    // The vehicle's estimated airspeed (magnitude), for the underspeed protection.
+    void setAirspeed(double v) { v_air_ = v; }
+    double heightYield() const { return dz_; }
     const GovernorConfig &config() const { return cfg_; }
     double tau() const { return tau_; }
     double kappa() const { return kappa_; }
@@ -87,11 +108,15 @@ public:
                 k = 1.0 + (e - std::copysign(cfg_.deadband, e)) / cfg_.span;
             }
             target = k;
-            if (cfg_.v_air_max > 0.0) {
+            double vmax = cfg_.v_air_max;
+            if (band_max_ > 0.0) { vmax = (vmax > 0.0) ? std::min(vmax, band_max_) : band_max_; }
+            if (vmax > 0.0) {
                 // along-track airspeed = kappa * speed - wind . u
-                const double k_air = (cfg_.v_air_max + wind.dot(u)) / speed;
+                const double k_air = (vmax + wind.dot(u)) / speed;
                 target = std::min(target, k_air);
             }
+            const double vmin = std::max(cfg_.v_air_min, band_min_);
+            if (vmin > 0.0) { target = std::max(target, (vmin + wind.dot(u)) / speed); }
         }
         target = std::clamp(target, cfg_.kappa_min, cfg_.kappa_max);
         const double w = cfg_.omega;
@@ -109,12 +134,32 @@ public:
         r.a = kappa_ * kappa_ * r.a + kd * r.v;
         r.v = kappa_ * r.v;
         r.speed *= kappa_;
+        // Underspeed protection: the reference altitude yields while below the floor.
+        const double vmin_e = std::max(cfg_.v_air_min, band_min_);
+        double rate_t = 0.0;
+        if (vmin_e > 0.0 && v_air_ >= 0.0 && v_air_ < vmin_e) {
+            rate_t = (dz_ > -cfg_.yield_max) ? -std::min(cfg_.yield_gain * (vmin_e - v_air_), cfg_.yield_sink_max) : 0.0;
+        } else if (dz_ < 0.0 && (vmin_e <= 0.0 || v_air_ > vmin_e + cfg_.yield_hyst)) {
+            rate_t = cfg_.yield_climb;
+        }
+        const double ay = 1.0 - std::exp(-dt / std::max(cfg_.yield_tau, 1e-3));
+        const double rate_prev = dz_rate_;
+        dz_rate_ += ay * (rate_t - dz_rate_);
+        dz_ += dz_rate_ * dt;
+        if (dz_ >= 0.0) { dz_ = 0.0; dz_rate_ = std::min(dz_rate_, 0.0); }
+        if (dz_ != 0.0 || dz_rate_ != 0.0) {
+            r.p.z() += dz_;
+            r.v.z() += dz_rate_;
+            r.a.z() += (dz_rate_ - rate_prev) / dt;
+        }
         return r;
     }
 
 private:
     GovernorConfig cfg_;
     double tau_ = 0.0, kappa_ = 1.0, kappa_dot_ = 0.0, c_ = 0.0;
+    double band_min_ = 0.0, band_max_ = 0.0;
+    double v_air_ = -1.0, dz_ = 0.0, dz_rate_ = 0.0;
     Eigen::Vector3d a_inf_ = Eigen::Vector3d::Zero();
 };
 

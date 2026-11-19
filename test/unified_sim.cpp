@@ -118,6 +118,10 @@ struct Options {
     int fjoint = 0;      // fault mode plans jointly (gains.fault_joint)
     double freg = -1.0;  // gains.fault_rotor_reg override
     double ftreg = -1.0; // gains.fault_tilt_reg override
+    int fparts = -1;     // gains.fault_parts override (ablation bitmask)
+    int fgov = 1;        // the governor takes the survivable airspeed band after a fault
+    int fyield = 1;      // ... and yields height below its floor (underspeed protection)
+    int fband = 1;       // gains.fault_tilt_band
     std::string imudump;   // the 100 Hz measurement stream as the controller sees it (noise fitting)
 };
 
@@ -167,6 +171,10 @@ Options parse(int argc, char **argv) {
         else if (k == "fjoint") { o.fjoint = std::stoi(v); }
         else if (k == "freg") { o.freg = std::stod(v); }
         else if (k == "ftreg") { o.ftreg = std::stod(v); }
+        else if (k == "fparts") { o.fparts = std::stoi(v); }
+        else if (k == "fgov") { o.fgov = std::stoi(v); }
+        else if (k == "fyield") { o.fyield = std::stoi(v); }
+        else if (k == "fband") { o.fband = std::stoi(v); }
         else if (k == "imudump") { o.imudump = v; }
         else if (k == "cdax") { o.cdax = std::stod(v); }
         else if (k == "ail_coupled") { o.ail_coupled = std::stoi(v); }
@@ -528,6 +536,8 @@ int main(int argc, char **argv) {
     cfg.gains.fault_joint = o.fjoint != 0;
     if (o.freg >= 0.0) { cfg.gains.fault_rotor_reg = o.freg; }
     if (o.ftreg >= 0.0) { cfg.gains.fault_tilt_reg = o.ftreg; }
+    if (o.fparts >= 0) { cfg.gains.fault_parts = o.fparts; }
+    cfg.gains.fault_tilt_band = o.fband != 0;
     cfg.gains.dither_amp *= g_dith;
     if (g_ltau > 0) { cfg.gains.lockin_tau = g_ltau; }
     cfg.gains.dob_alpha_max *= g_dobsc; cfg.gains.dob_force_max *= g_dobsc;
@@ -712,6 +722,20 @@ int main(int argc, char **argv) {
         }
         return std::sqrt(best);
     };
+    auto pathErrorH = [&](const Vec3 &q, double tau) {   // horizontal distance to the path
+        const int c = static_cast<int>(tau / 0.02);
+        const int lo = std::max(0, c - 500), hi = std::min(static_cast<int>(path.size()) - 1, c + 500);
+        double best = 1e18;
+        const Eigen::Vector2d q2 = q.head<2>();
+        for (int i = lo; i < hi; ++i) {
+            const Eigen::Vector2d a = path[i].head<2>(), ab = path[i + 1].head<2>() - a;
+            const double L2 = ab.squaredNorm();
+            const double x = L2 > 1e-12 ? std::clamp((q2 - a).dot(ab) / L2, 0.0, 1.0) : 0.0;
+            best = std::min(best, (a + x * ab - q2).squaredNorm());
+        }
+        return std::sqrt(best);
+    };
+    double pf_h2 = 0.0, pf_hmax = 0.0, yield_max = 0.0;
     const double T_end = o.gov ? 2.5 * T : T;
     double t_done = T;
 
@@ -751,6 +775,7 @@ int main(int argc, char **argv) {
     double t_fault = 1e9, pf_e2 = 0.0, pf_emax = 0.0; int pf_n = 0;
     for (const auto &f : faults) { t_fault = std::min(t_fault, f.t); }
     int k_ctl = 0;
+    bool map_printed = false;
     for (double t = 0.0; t < T_end; t += dt_sim) {
         if (o.gov && G.tau() >= T - 1e-9) { t_done = t; break; }
         cmd_hist.push_back(cmd);
@@ -835,6 +860,17 @@ int main(int argc, char **argv) {
                          d.a_spf.x(), d.a_spf.y(), d.a_spf.z(), d.v.x(), d.v.y(), d.v.z(), d.p.x(), d.p.y(), d.p.z());
         }
 
+        if (o.law != 1 && C.faultMapReady() && !map_printed) {
+            map_printed = true;
+            std::string ms;
+            for (char c : C.faultMap()) { ms += (c == 2) ? 'o' : (c == 1 ? 's' : 'x'); }
+            std::printf("  fault map 0..%.0f m/s: %s  floor %.1f m/s, ceiling %.1f m/s (t=%.2f s)\n",
+                        cfg.gains.fault_map_vmax, ms.c_str(), C.faultAirspeedFloor(), C.faultAirspeedCeiling(), t);
+        }
+        if (o.fgov && o.law != 1 && C.faultMapReady()) {
+            G.setAirspeedBand(C.faultAirspeedFloor(), C.faultAirspeedCeiling());
+            G.setAirspeed(o.fyield ? C.diagnostics().v_air_b.norm() : -1.0);
+        }
         G.setInfeasibleAccel((o.law == 1 ? Vec3::Zero() : Vec3(C.diagnostics().F_infeasible_W)) / cfg.model.mass);
         const RefPoint r = G.step(traj, t, dt_ctl, d.p, windEst());
         kappa_min_seen = std::min(kappa_min_seen, G.kappa());
@@ -946,7 +982,12 @@ int main(int argc, char **argv) {
         {
             const double pe = pathError(P.p, G.tau());
             path_e2 += pe * pe; path_emax = std::max(path_emax, pe); ++path_n;
-            if (t >= t_fault && t < t_fault + o.fwin) { pf_e2 += pe * pe; pf_emax = std::max(pf_emax, pe); ++pf_n; }
+            if (t >= t_fault && t < t_fault + o.fwin) {
+                pf_e2 += pe * pe; pf_emax = std::max(pf_emax, pe); ++pf_n;
+                const double ph = pathErrorH(P.p, G.tau());
+                pf_h2 += ph * ph; pf_hmax = std::max(pf_hmax, ph);
+                yield_max = std::max(yield_max, -G.heightYield());
+            }
         }
         if (!P.p.allFinite() || e.norm() > 25.0) { failed = true; fail_t = t; break; }
     }
@@ -982,6 +1023,8 @@ int main(int argc, char **argv) {
         std::printf("  AFTER FAULT (%.1f s on): path rms %.1f cm, max %.1f cm over %.1f s%s\n", t_fault,
                     100 * std::sqrt(pf_e2 / std::max(1, pf_n)), 100 * pf_emax, pf_n * 0.01,
                     (failed && fail_t < t_fault + o.fwin) ? ", FAILED" : "");
+        std::printf("  AFTER FAULT horizontal: rms %.1f cm, max %.1f cm; height yielded max %.2f m\n",
+                    100 * std::sqrt(pf_h2 / std::max(1, pf_n)), 100 * pf_hmax, yield_max);
     }
     double energy = 0.0;
     for (auto &kv : stats) { energy += kv.second.power * 0.01; }

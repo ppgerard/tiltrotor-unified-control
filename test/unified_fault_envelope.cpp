@@ -13,8 +13,8 @@
 //   unified_fault_envelope [vmax=22] [dv=2] [starts=12] [plant=v3|thesis]
 //
 // Output, one line per fault: per airspeed,
-//   o  trim found, every rotor below 95 % of its maximum speed
-//   s  trim found, but some rotor at 95 % or more (no thrust left for control)
+//   o  trim found, every rotor below 85 % of its maximum speed (~28 % of the thrust left for control)
+//   s  trim found, but some rotor at 85 % or more
 //   x  no trim (residual reported in the summary)
 
 #include <cmath>
@@ -80,12 +80,13 @@ int main(int argc, char **argv) {
         {"chi0 stuck -7 deg", -1, 1, CHI0, -7 * d2r}, {"chi0 stuck 0", -1, 1, CHI0, 0.0},
         {"chi0 stuck 30 deg", -1, 1, CHI0, 30 * d2r}, {"chi0 stuck 60 deg", -1, 1, CHI0, 60 * d2r},
         {"chi0 stuck 90 deg", -1, 1, CHI0, 90 * d2r},
-        {"aileron stuck 0", -1, 1, AIL_L, 0.0}, {"aileron stuck 10 deg", -1, 1, AIL_L, 10 * d2r},
+        {"aileron stuck 0", -1, 1, AIL_L, 0.0}, {"aileron stuck 3 deg", -1, 1, AIL_L, 3 * d2r},
+        {"aileron stuck 10 deg", -1, 1, AIL_L, 10 * d2r},
         {"elevator stuck 0", -1, 1, ELEV, 0.0}, {"elevator stuck 10 deg", -1, 1, ELEV, 10 * d2r},
         {"elevator stuck -10 deg", -1, 1, ELEV, -10 * d2r},
         {"rudder stuck 0", -1, 1, RUD, 0.0}, {"rudder stuck 10 deg", -1, 1, RUD, 10 * d2r},
     };
-    std::printf("plant %s, still air, level flight; o = trim with rotor margin, s = trim with a rotor >= 95%%, x = none\n",
+    std::printf("plant %s, still air, level flight; o = trim with rotor margin, s = trim with a rotor >= 85%%, x = none\n",
                 plant.c_str());
     std::printf("%-24s", "fault \\ V [m/s]");
     for (double V = 0; V <= vmax + 1e-9; V += dv) { std::printf("%4.0f", V); }
@@ -100,7 +101,7 @@ int main(int argc, char **argv) {
                 bool sat = false;
                 VehicleModel mf = m;
                 if (f.rotor >= 0) { mf.rotors[f.rotor].k *= f.keep; }
-                for (int i = 0; i < 3; ++i) { sat = sat || (mf.rotors[i].k > 0.0 && t.z(i) >= 0.95 * mf.rotors[i].w_max); }
+                for (int i = 0; i < 3; ++i) { sat = sat || (mf.rotors[i].k > 0.0 && t.z(i) >= 0.85 * mf.rotors[i].w_max); }
                 c = sat ? 's' : 'o';
             } else {
                 char buf[64];

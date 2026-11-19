@@ -30,6 +30,7 @@ struct FaultTrim {
     using Vec6 = Eigen::Matrix<double, 6, 1>;
     using Vec9 = Eigen::Matrix<double, 9, 1>;
     enum Var { W0V = 0, W1V, W2V, CHI0V, CHI1V, AILV, ELEVV, RUDV, ROLLV, PITCHV, SLIPV };
+    static constexpr double kMarginStart = 0.80;   // rotor speed fraction above which margin is preferred
 
     struct Result {
         bool ok = false;
@@ -55,8 +56,8 @@ struct FaultTrim {
     }
     // Scaled residual: forces in N, moments in units of 0.1 N m (rows 0-5, the
     // equilibrium); then a soft preference for rotor margin (rows 6-8: speed above
-    // 85 % of the maximum, in units of 2 % of it), so that of the many trims the
-    // one with thrust left for control is returned.
+    // kMarginStart of the maximum), so that of the many trims the one with thrust
+    // left for control is returned.
     static Vec9 residual(const VehicleModel &m, const VecN &z, double V) {
         const Mat3 R = attitude(z);
         const Vec3 v_air_b = R.transpose() * Vec3(V, 0.0, 0.0);
@@ -66,7 +67,7 @@ struct FaultTrim {
         r.segment<3>(3) = w.M / 0.1;
         for (int i = 0; i < 3; ++i) {
             const double wm = m.rotors[i].w_max;
-            r(6 + i) = (m.rotors[i].k > 0.0) ? std::max(0.0, z(i) - 0.85 * wm) / (0.02 * wm) * 0.02 : 0.0;
+            r(6 + i) = (m.rotors[i].k > 0.0) ? std::max(0.0, z(i) - kMarginStart * wm) / wm : 0.0;
         }
         return r;
     }
@@ -166,7 +167,7 @@ struct FaultTrim {
             const bool better = t.ok ? (!best.ok || peak < best_peak - 1e-3)
                                      : (!best.ok && t.fres + 10 * t.mres < best.fres + 10 * best.mres);
             if (better) { best = t; best_peak = peak; }
-            if (best.ok && best_peak < 0.85) { break; }
+            if (best.ok && best_peak < kMarginStart) { break; }
         }
         return best;
     }
