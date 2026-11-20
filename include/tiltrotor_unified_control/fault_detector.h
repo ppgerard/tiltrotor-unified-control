@@ -119,6 +119,17 @@ struct FaultDetectorConfig {
     // along the rate of the synchronised model path (0: off) [s].
     double latency_sigma = 0.005;
     double aero_nuisance = 1.0;   // k
+    // A slow effectiveness estimate under the fast test (0/false: off, the constant baseline of baseline_tau): the
+    // residual's persistent part is modelled as b + sum_p d_p J_p, J_p the model's sensitivity at the sample's state to
+    // p = the three rotors' thrust scales, the aileron channel's, elevator's and rudder's effectiveness, the lift slope
+    // (relative) and the stall angle; d by recursive least squares with a memory of eff_tau and a prior at the nominal
+    // model, updated only while no test is open; b then follows the rest over eff_base_tau. A persistent effect the
+    // test could not declare (a rudder seized near trim) keeps being predicted as the flight condition changes, instead
+    // of being frozen into a constant at one condition.
+    bool effectiveness = false;
+    double eff_tau = 30.0;        // [s]
+    double eff_base_tau = 30.0;   // [s]
+    std::array<double, 8> eff_sigma{{0.15, 0.15, 0.15, 0.3, 0.3, 0.3, 0.10, 2.0 * M_PI / 180.0}};
     double sigma_cla = 0.10;      // [1]
     double sigma_stall = 2.0 * M_PI / 180.0;   // [rad]
 };
@@ -171,7 +182,7 @@ public:
     bool update(const Vec6 &r_obs, const Act &x, const Vec3 &v_air_b, const Vec3 &omega, const Mat3 &R, double dt,
                 bool airborne, double a_f, double a_m) {
         t_ += dt;
-        if (!airborne) { init_ = false; filt_init_ = false; sync_init_ = false; clearEvidence(); return false; }
+        if (!airborne) { init_ = false; filt_init_ = false; sync_init_ = false; eff_init_ = false; clearEvidence(); return false; }
         auto pack = [&R](const Wrench &w) { Vec6 v; v << R * w.F, w.M; return v; };
         const Vec6 w0 = pack(totalWrench(m_, x, v_air_b, omega));
         // The measured path's sensor stages per cycle, and the residual with its model path synchronised: the
@@ -189,8 +200,6 @@ public:
         smp.r = r;
         Shapes3 lraw;
         ShapesQ sraw;
-        const Vec6 dr = r - base_;
-        last_dr_ = dr;
         // raw shapes at the current state
         for (int i = 0; i < 3; ++i) {
             VehicleModel mi = m_;
@@ -223,8 +232,8 @@ public:
             S += cfg_.wind_nuisance * J * wind_cov_ * J.transpose();
         }
         if (cfg_.latency_sigma > 0.0) { S += (cfg_.latency_sigma * cfg_.latency_sigma) * w_rate * w_rate.transpose(); }
-        if (cfg_.aero_nuisance > 0.0) {   // the model's own aerodynamic uncertainty, by central differences
-            Eigen::Matrix<double, 6, 2> Jp;
+        Eigen::Matrix<double, 6, 2> Jp = Eigen::Matrix<double, 6, 2>::Zero();
+        if (cfg_.aero_nuisance > 0.0 || cfg_.effectiveness) {   // the model's aerodynamic sensitivities, by central differences
             const double hp[2] = {0.05, 1.0 * M_PI / 180.0};
             for (int p = 0; p < 2; ++p) {
                 VehicleModel mp = m_, mn = m_;
@@ -235,8 +244,27 @@ public:
                 Jp.col(p) = (pack(totalWrench(mp, x, v_air_b, omega)) - pack(totalWrench(mn, x, v_air_b, omega))) / (2.0 * hp[p]);
             }
             const Eigen::Vector2d sp(cfg_.sigma_cla * cfg_.sigma_cla, cfg_.sigma_stall * cfg_.sigma_stall);
-            S += cfg_.aero_nuisance * Jp * sp.asDiagonal() * Jp.transpose();
+            if (cfg_.aero_nuisance > 0.0) { S += cfg_.aero_nuisance * Jp * sp.asDiagonal() * Jp.transpose(); }
         }
+        // The effectiveness sensitivities through the measured path (steady: the estimate is slow), and the
+        // parametric baseline at this sample.
+        Vec6 pdel = Vec6::Zero();
+        if (cfg_.effectiveness) {
+            EffJ Jr;
+            for (int i = 0; i < 3; ++i) { Jr.col(i) = lraw[i]; }
+            for (int k = 2; k < 5; ++k) { Jr.col(1 + k) = -interpolate(sraw[k], k, 0.0); }   // surface: its deflection's effect
+            Jr.col(6) = Jp.col(0); Jr.col(7) = Jp.col(1);
+            if (!eff_init_) { es1_ = es2_ = ef_ = Jr; eff_init_ = true; }
+            for (int pcol = 0; pcol < kP; ++pcol) {
+                Vec6 a1 = es1_.col(pcol), a2 = es2_.col(pcol), a3 = ef_.col(pcol);
+                lpf(a1, Jr.col(pcol), sf, sm); lpf(a2, a1, sf, sm); lpf(a3, a2, a_f, a_m);
+                es1_.col(pcol) = a1; es2_.col(pcol) = a2; ef_.col(pcol) = a3;
+            }
+            pdel = ef_ * eff_d_;
+        }
+        const Vec6 dr = r - base_ - pdel;
+        last_dr_ = dr;
+        smp.rp = r - pdel;
         const Mat6 W = Eigen::LLT<Mat6>(S).matrixL().solve(Mat6::Identity());
         smp.e = evidence(W * dr, W, loss_f_, stuck_f_);   // with the steady shapes (refits)
         for (int k = 0; k < 5; ++k) { x_[k] = x(actuatorOf(3 + k)); }
@@ -244,7 +272,7 @@ public:
         const size_t n_win = static_cast<size_t>(std::max(1.0, std::round(cfg_.window / dt)));
         {
             Candidate c;
-            c.tau = t_; c.base = base_;
+            c.tau = t_; c.base = base_; c.d = eff_d_;
             for (Path *pp : {&c.l, &c.l1, &c.l2, &c.lm}) { for (auto &v : *pp) { v.setZero(); } }
             for (PathQ *pp : {&c.sq, &c.sq1, &c.sq2, &c.sqm}) { for (auto &a : *pp) { for (auto &v : a) { v.setZero(); } } }
             cand_.push_back(std::move(c));
@@ -260,7 +288,7 @@ public:
             for (int k = 0; k < 5; ++k) {
                 for (int q = 0; q < kQ; ++q) { step(c.sq1[k][q], c.sq2[k][q], c.sq[k][q], c.sqm[k][q], sraw[k][q]); }
             }
-            c.e.add(evidence(W * (r - c.base), W, c.l, c.sq));
+            c.e.add(evidence(W * (r - c.base - (cfg_.effectiveness ? Vec6(ef_ * c.d) : Vec6::Zero())), W, c.l, c.sq));
             evaluate(c.e);
             c.stat = best_stat_;
         };
@@ -280,8 +308,8 @@ public:
                 testing_ = false;   // released
             } else if (t_ - test_.tau > cfg_.horizon) {   // truncated: not a modelled fault; the baseline absorbs it
                 Vec6 mean = Vec6::Zero();
-                for (const Sample &q : recent_) { mean += q.r; }
-                base_ = recent_.empty() ? r : Vec6(mean / static_cast<double>(recent_.size()));
+                for (const Sample &q : recent_) { mean += q.rp; }
+                base_ = recent_.empty() ? Vec6(r - pdel) : Vec6(mean / static_cast<double>(recent_.size()));
                 testing_ = false;
                 cand_.clear();
                 ++truncations_;
@@ -290,8 +318,23 @@ public:
         if (!testing_) { evaluate(cand_.empty() ? Evidence() : cand_[bw < static_cast<int>(cand_.size()) ? bw : 0].e); }
         recent_.push_back(std::move(smp));
         while (recent_.size() > n_win) { recent_.pop_front(); }
-        if (!testing_) {   // baseline and variance follow only while no test is open
-            base_ += (1.0 - std::exp(-dt / cfg_.baseline_tau)) * (r - base_);
+        if (!testing_) {   // baseline, effectiveness and variance follow only while no test is open
+            if (cfg_.effectiveness) {   // recursive least squares with forgetting and a prior at the nominal model
+                const EffA A = W * ef_;
+                const double lam = std::exp(-dt / cfg_.eff_tau);
+                eff_L_ = lam * eff_L_ + A.transpose() * A;
+                eff_eta_ = lam * eff_eta_ + A.transpose() * (W * (r - base_));
+                EffM Li = eff_L_;
+                for (int pcol = 0; pcol < kP; ++pcol) { Li(pcol, pcol) += 1.0 / (cfg_.eff_sigma[pcol] * cfg_.eff_sigma[pcol]); }
+                eff_d_ = Li.ldlt().solve(eff_eta_);
+                for (int pcol = 0; pcol < kP; ++pcol) {
+                    const double bnd = 3.0 * cfg_.eff_sigma[pcol];
+                    eff_d_(pcol) = std::clamp(eff_d_(pcol), -bnd, bnd);
+                }
+                base_ += (1.0 - std::exp(-dt / cfg_.eff_base_tau)) * (r - ef_ * eff_d_ - base_);
+            } else {
+                base_ += (1.0 - std::exp(-dt / cfg_.baseline_tau)) * (r - base_);
+            }
             // a plain running mean until it has seen var_tau worth of samples, then exponential
             ++var_n_;
             const double av = std::max(1.0 / var_n_, 1.0 - std::exp(-dt / cfg_.var_tau));
@@ -357,6 +400,9 @@ public:
     const Vec6 &variance() const { return var_; }
     double declarationLag() const { return decl_lag_; }   // onset to declaration [s]
     int truncations() const { return truncations_; }
+    // The effectiveness estimate: rotor thrust scales (3), aileron channel, elevator, rudder (deviations from 1), lift
+    // slope (relative) and stall angle [rad]. Zero when off.
+    Eigen::Matrix<double, 8, 1> effectiveness() const { return eff_d_; }
     Vec6 lastResidual() const { return last_dr_; }
     Vec6 lastLossSig(int i) const { return filt_init_ ? loss_f_[i] : Vec6::Zero(); }
     Vec6 lastStuckPred(int h, double c) const { return (filt_init_ && h >= 3) ? interpolate(stuck_f_[h - 3], h - 3, c) : Vec6::Zero(); }
@@ -378,7 +424,7 @@ private:
     };
     // One sample, kept over the last `window`: the residual (truncation) and its steady-shape evidence (refits).
     struct Sample {
-        Vec6 r = Vec6::Zero();
+        Vec6 r = Vec6::Zero(), rp = Vec6::Zero();   // the residual, and without its parametric part
         Evidence e;
     };
     // A candidate change time: the baseline as it was then, the step-response shapes since then through the
@@ -387,6 +433,7 @@ private:
     using PathQ = ShapesQ;
     struct Candidate {
         double tau = 0.0, stat = 0.0;
+        Eigen::Matrix<double, 8, 1> d = Eigen::Matrix<double, 8, 1>::Zero();   // the effectiveness estimate at tau
         Vec6 base = Vec6::Zero();
         Path l, l1, l2, lm;
         PathQ sq, sq1, sq2, sqm;
@@ -467,7 +514,15 @@ private:
     Shapes3 loss_f_;
     ShapesQ stuck_f_;
     std::array<double, 5> x_{};
-    bool init_ = false, filt_init_ = false, sync_init_ = false;
+    bool init_ = false, filt_init_ = false, sync_init_ = false, eff_init_ = false;
+    static constexpr int kP = 8;
+    using EffJ = Eigen::Matrix<double, 6, kP>;
+    using EffA = Eigen::Matrix<double, 6, kP>;
+    using EffM = Eigen::Matrix<double, kP, kP>;
+    using EffV = Eigen::Matrix<double, kP, 1>;
+    EffJ es1_ = EffJ::Zero(), es2_ = EffJ::Zero(), ef_ = EffJ::Zero();
+    EffM eff_L_ = EffM::Zero();
+    EffV eff_eta_ = EffV::Zero(), eff_d_ = EffV::Zero();
     Vec6 ms1_ = Vec6::Zero(), ms2_ = Vec6::Zero(), mso_ = Vec6::Zero(), mo_ = Vec6::Zero();   // synchronised model paths
     double t_ = 0.0, best_stat_ = 0.0, second_stat_ = 0.0;
     double t_declared_ = -1e9, decl_lag_ = 0.0;
