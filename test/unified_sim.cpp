@@ -567,7 +567,7 @@ int main(int argc, char **argv) {
     cfg.gains.fault_envelope = o.fband != 0;
     if (o.fenv_m > 0) { cfg.gains.envelope.m_tol = o.fenv_m; }
     cfg.gains.fdi_enable = o.fdi != 0;
-    if (o.fdi_thr > 0) { cfg.gains.fdi.threshold = o.fdi_thr; cfg.gains.fdi.suspect = 0.25 * o.fdi_thr; }
+    if (o.fdi_thr > 0) { cfg.gains.fdi.threshold = o.fdi_thr; }
     if (o.fdi_iso > 0) { cfg.gains.fdi.isolation = o.fdi_iso; }
     if (o.fdi_sus > 0) { cfg.gains.fdi.suspect = o.fdi_sus; }
     if (o.fdi_wn >= 0) { cfg.gains.fdi.wind_nuisance = o.fdi_wn; }

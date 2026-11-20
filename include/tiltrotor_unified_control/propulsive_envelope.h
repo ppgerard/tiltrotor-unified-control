@@ -15,7 +15,8 @@
 // extreme directions gamma for which some actuator state within the limits (a
 // stuck actuator's collapsed onto its value) makes
 //     F_p,xz = T (sin gamma, cos gamma)   with   |M_i| <= m_tol on every axis,
-// m_tol being the moment the attitude loop keeps for control. An attainable anchor
+// m_tol a balance tolerance (not a reserve: authority left for the attitude loop is
+// not asked for). An attainable anchor
 // is looked for first (the plan's direction, then the direction the actuators
 // make now, then a coarse grid between the stops: right after a fault the plan is
 // often the direction that has become unattainable); then bisection on gamma from
@@ -32,7 +33,7 @@
 namespace unified {
 
 struct PropulsiveEnvelopeConfig {
-    double m_tol = 0.3;       // moment left for control [N m]
+    double m_tol = 0.3;       // moment balance tolerance [N m]
     double f_tol = 0.05;      // force misfit that still counts as attained, fraction of T
     int bisect = 6;           // bisection steps per side
     int anchor_grid = 7;      // anchor candidates between the stops, after the plan's and the actuators' directions
