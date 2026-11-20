@@ -45,6 +45,7 @@
 #include "tiltrotor_unified_control/fault_trim.h"
 #include "tiltrotor_unified_control/survivable_band.h"
 #include "tiltrotor_unified_control/fault_detector.h"
+#include "tiltrotor_unified_control/propulsive_envelope.h"
 #include "tiltrotor_unified_control/headroom.h"
 #include "tiltrotor_unified_control/vehicle_model.h"
 #include "tiltrotor_unified_control/wrench_allocator.h"
@@ -52,18 +53,11 @@
 namespace unified {
 
 struct UnifiedGains {
-    // Fault mode: regularisation of each rotor toward the trim's speed (the split
-    // between the rotors is otherwise free and drifts back to symmetric).
-    double fault_rotor_reg = 0.02;
-    // Fault mode plans attitude and every actuator jointly (moments included),
-    // and the allocation prefers that plan's actuators.
-    bool fault_joint = false;
-    // Fault mode: tilt regularisation toward the trim's tilts (0 keeps the normal weights).
-    double fault_tilt_reg = 0.0;
-    // Which parts of fault mode act (ablation): 1 allocation drawn to the trim's
-    // actuators (rotor regularisation raised with it), 2 differential pulls off,
-    // 4 sideslip target from the trim, 8 coordinated pricing off.
-    int fault_parts = 4;
+    // Fault mode: the configuration layer flies the sideslip of a level trim with the remaining actuators
+    // (fault_trim.h, recomputed at 5 Hz): a jammed rudder or a lost tail rotor is flown with sideslip.
+    // (Measured and removed: drawing the allocation to the trim's actuators, dropping the differential
+    // pulls, uncoordinated pricing, and a joint attitude-and-actuator plan -- each worse.)
+    bool fault_sideslip = true;
     // Survivable airspeed band after a fault (trim map, see faultAirspeedFloor()):
     // the lowest trimmable airspeed times this factor is the floor (the 1.3 of an
     // approach speed over the stall speed), the highest times the second the ceiling.
@@ -76,15 +70,16 @@ struct UnifiedGains {
     // ceiling is taken on these; 0.85 of the speed is ~28 % of the thrust left for control).
     double fault_map_peak = 0.85;
     double fault_map_peak_hard = 0.95;
-    // A stuck nacelle narrows the propulsive directions the configuration may plan (see the band below).
-    bool fault_tilt_band = true;
-    // With the aileron channel jammed, roll comes from the front-rotor thrust split, which rolls less the
-    // further forward the nacelles point: the band's forward bound keeps the split able to cancel the
-    // jammed aileron's moment plus this allowance for turbulence [N m].
-    double fault_roll_allowance = 0.5;
-    // ... unless that would put the nacelles below this [rad]: the split cannot hold the jam then, and the
-    // reconfiguration itself unsettled the aircraft (a 10 deg hard-over at 15 m/s: 4 -> 8 of 9 departed).
-    double fault_roll_gamma_min = 30.0 * M_PI / 180.0;
+    // After a fault the configuration layer plans inside the propulsive sector the faulted model can reach with
+    // the moments balanced (propulsive_envelope.h); false keeps the nominal sector.
+    bool fault_envelope = true;
+    // ... evaluated at the steady trim's thrust and anchored on its direction when a trim exists at this airspeed
+    // (the plan's own thrust otherwise). The plan is constrained by the sector, so evaluating the sector at the
+    // plan's thrust closes a loop: after a tail-rotor loss the plan drifted to a backward-pointing 8 N, the sector
+    // computed there narrowed to 34-55 deg, and the aircraft never recovered (oracle-told set: tail-rotor losses
+    // 9 -> 5 departures, aileron jams 3 -> 1, 78 -> 77 overall).
+    bool fault_envelope_trim = true;
+    PropulsiveEnvelopeConfig envelope;
     // Fault detection and isolation from the observer residuals (fault_detector.h); a declared fault
     // reconfigures the controller as if it had been told.
     bool fdi_enable = false;
@@ -290,7 +285,6 @@ struct UnifiedDiagnostics {
     Vec3 omega_ref = Vec3::Zero();
     Vec3 v_air_b = Vec3::Zero();
     Eigen::Vector2d tilt_band = Eigen::Vector2d::Zero();   // fault mode: propulsive direction band [rad]
-    double roll_jam = 0.0;   // fault mode: the jammed aileron's roll moment [N m]
     bool alloc_saturated = false;
     double mz_demand = 0.0, yaw_margin = 0.0, heading_weight = 0.0, heading_offset = 0.0;
     Vec3 F_cfg = Vec3::Zero();
@@ -750,60 +744,21 @@ public:
                                headroom_.margin(Headroom::kBack, F2, bk), headroom_.margin(Headroom::kMax, F2, bk));
         }
         if (fault_mode_) { solver_.setActuatorLimits(alloc_.dynamics().lo, alloc_.dynamics().hi); }
-        if (fault_mode_ && g.fault_tilt_band) {
-            // Band of propulsive directions (from body z toward body x) the remaining actuators can make.
-            // The tail rotor's vertical share dilutes the front pair's direction in the total.
-            const ActuatorDynamics &dd = alloc_.dynamics();
-            const double V = v_air_b.norm();
-            const double share = 2.0 / 3.0 + std::min(1.0, V / 10.0) / 3.0;
-            double back = std::nan(""), fwd = std::nan("");
-            // (a) One nacelle stuck at c: yaw balance holds the free one within D of it in sin(tilt), D the yaw
-            // moment the rudder (with flow from ahead) and the rotor reaction-torque split can still make, over
-            // the arm times the front thrust. The pair's mean direction is then within D/2 of sin c (and inside
-            // what the free nacelle's stops allow). Without this the configuration plans forward force from
-            // tilt in hover, the allocator cannot make it, and the aircraft drifts downwind at the STA's limit
-            // (measured: 1 m/s in a 3 m/s wind).
-            const bool s0 = dd.lo(CHI0) >= dd.hi(CHI0), s1 = dd.lo(CHI1) >= dd.hi(CHI1);
-            if (s0 != s1) {
-                const double c = s0 ? dd.lo(CHI0) : dd.lo(CHI1);
-                double m_av = 0.1;
-                if (v_air_b.x() > 0.5 * V) { m_av += 0.5 * m.rho * V * V * 0.0185 * 4.75 * 0.6 * 0.6 * 0.62; }
-                const double T = std::max(0.5 * (rs_now[0].thrust + rs_now[1].thrust), 1.0);
-                const double d = m_av / (2.0 * 0.215 * T);
-                const double slo = std::max(std::sin(c) - d, 0.5 * (std::sin(m.tilt_min) + std::sin(c)));
-                const double shi = std::min(std::sin(c) + d, 0.5 * (std::sin(m.tilt_max) + std::sin(c)));
-                back = std::asin(std::clamp(share * slo, -1.0, 1.0));
-                fwd = (share * shi >= 0.999) ? std::nan("") : std::asin(std::clamp(share * shi, -1.0, 1.0));
+        if (fault_mode_ && g.fault_envelope) {
+            // the sector of propulsive directions the faulted actuators reach with the moments balanced, searched
+            // from the current plan's direction toward the tilt stops
+            Vec3 Fp = solver_.diagnostics().F_p;
+            if (g.fault_envelope_trim && trim_.ok) {   // the steady trim's propulsive force at this airspeed
+                const RotorStates rt = rotorStates(m, trim_.u(), Vec3(v_air_b.norm(), 0.0, 0.0), Vec3::Zero());
+                Fp.setZero();
+                for (int i = 0; i < 3; ++i) { Fp += rt[i].thrust * rt[i].axis; }
             }
-            // (b) Aileron channel jammed: roll from the front split, (0.215 cos(gamma) + km) per newton of split,
-            // must cover the jammed aileron's moment plus an allowance; that bounds gamma from above.
-            if (dd.lo(AIL_L) >= dd.hi(AIL_L) && m.rotors[0].k > 0.0 && m.rotors[1].k > 0.0) {
-                Act u0 = x_act;
-                for (int i = AIL_L; i <= RUD; ++i) { u0(i) = 0.0; }
-                Act u1 = u0;
-                u1(AIL_L) = dd.lo(AIL_L);
-                u1(AIL_R) = dd.lo(AIL_R);
-                const double m_jam = std::abs(totalWrench(m, u1, v_air_b, omega_).M.x() - totalWrench(m, u0, v_air_b, omega_).M.x());
-                const double m_req = m_jam + g.fault_roll_allowance;
-                double t_max = 1e9;
-                for (int i = 0; i < 2; ++i) {
-                    const double wi = std::max(x_act(i), 100.0);
-                    t_max = std::min(t_max, rs_now[i].thrust * (m.rotors[i].w_max / wi) * (m.rotors[i].w_max / wi));
-                }
-                const double tm = 0.5 * (rs_now[0].thrust + rs_now[1].thrust);
-                const double dT = std::max(2.0 * std::min(t_max - tm, tm), 0.1);
-                const double cg = (m_req / dT - m.rotors[0].km) / 0.215;
-                if (cg > 0.0 && std::acos(std::min(cg, 1.0)) >= g.fault_roll_gamma_min) {
-                    const double g_r = std::acos(std::min(cg, 1.0));
-                    const double f_r = std::asin(std::clamp(share * std::sin(g_r), -1.0, 1.0));
-                    fwd = std::isnan(fwd) ? f_r : std::min(fwd, f_r);
-                }
-                diag_.roll_jam = m_jam;
-            }
-            if (!std::isnan(back) || !std::isnan(fwd)) {
-                solver_.setTiltBand(back, fwd);
-                diag_.tilt_band = Eigen::Vector2d(std::isnan(back) ? solver_.backAngle() : back,
-                                                  std::isnan(fwd) ? M_PI / 2 : fwd);
+            envelope_.step(m, alloc_.dynamics().lo, alloc_.dynamics().hi, v_air_b, Fp.norm(),
+                           std::atan2(Fp.x(), std::max(Fp.z(), 1e-3)), m.tilt_min, m.tilt_max, x_act);
+            if (envelope_.ready()) {
+                solver_.setTiltBand(envelope_.back(), envelope_.fwd());
+                diag_.tilt_band = Eigen::Vector2d(std::isnan(envelope_.back()) ? solver_.backAngle() : envelope_.back(),
+                                                  std::isnan(envelope_.fwd()) ? M_PI / 2 : envelope_.fwd());
             }
         }
         const Mat3 R_d = solver_.solve(F_cfg_lp_, v_air_lp_, sigma, x_act, psi_r_ + heading_offset_, hw,
@@ -1005,29 +960,11 @@ public:
             }
             band_.step();
         }
-        if (fault_mode_ && cfg_.gains.fault_parts != 0) {
-            if (trim_tick_-- <= 0) {
-                trim_tick_ = 19;
-                trim_ = FaultTrim::solve(m, alloc_.dynamics().lo, alloc_.dynamics().hi, v_air_b.norm(),
-                                         trim_.ok ? &trim_ : nullptr, 0);
-                const int fp = cfg_.gains.fault_parts;
-                solver_.setSideslipTarget((trim_.ok && (fp & 4)) ? trim_.sideslip() : 0.0, (fp & 8) != 0);
-            }
-            solver_.setActuatorLimits(alloc_.dynamics().lo, alloc_.dynamics().hi);
-            if (cfg_.gains.fault_joint) {
-                alloc_.setPreferred(solver_.jointActuators());
-                aw.diff_tilt = 0.0;
-                aw.diff_thrust = 0.0;
-                aw.reg.head<3>().setConstant(cfg_.gains.fault_rotor_reg);
-            } else if (trim_.ok) {
-                const int fp = cfg_.gains.fault_parts;
-                if (fp & 1) {
-                    alloc_.setPreferred(trim_.u());
-                    aw.reg.head<3>().setConstant(cfg_.gains.fault_rotor_reg);
-                }
-                if (fp & 2) { aw.diff_tilt = 0.0; aw.diff_thrust = 0.0; }
-                if (cfg_.gains.fault_tilt_reg > 0.0) { aw.reg(CHI0) = aw.reg(CHI1) = cfg_.gains.fault_tilt_reg; }
-            }
+        if (fault_mode_ && cfg_.gains.fault_sideslip && trim_tick_-- <= 0) {
+            trim_tick_ = 19;
+            trim_ = FaultTrim::solve(m, alloc_.dynamics().lo, alloc_.dynamics().hi, v_air_b.norm(),
+                                     trim_.ok ? &trim_ : nullptr, 0);
+            solver_.setSideslipTarget(trim_.ok ? trim_.sideslip() : 0.0);
         }
         alloc_.setWeights(aw);
         const Act &cmd = alloc_.step(target, v_air_b, omega_);
@@ -1046,6 +983,8 @@ public:
                     if (keep < 0.15) { keep = 0.0; }
                     if (keep > 0.9) { keep = 1.0; }   // a declaration revised away
                     if (std::abs(keep - k0) > 0.1) {
+                        const FaultDetector::Vec6 c = fdi_.lossCorrection(i, k0 > 0.0 ? keep / k0 : 1.0);
+                        f_mod_lp_ += c.head<3>(); t_mod_lp_ += c.tail<3>();   // observers agree with the revised model
                         declared_keep_[i] = keep;
                         setRotorEffectiveness(i, keep);
                         revisions_.push_back({i, keep});
@@ -1060,6 +999,10 @@ public:
             fdi_pending_ = false;
             const FaultHypothesis h = fdi_.result();
             declared_.push_back(h);
+            // the observers' filtered model takes the declared fault at once (the residual and the disturbance
+            // estimates then agree with the new model, instead of after the filters' time constants)
+            f_mod_lp_ += fdi_.correction().head<3>();
+            t_mod_lp_ += fdi_.correction().tail<3>();
             refine_t_ = 0.0;   // every declaration reopens the refit of the declared losses
             if (h.kind == FaultHypothesis::kLoss) {
                 setRotorEffectiveness(h.act, h.value);
@@ -1090,6 +1033,7 @@ private:
     FaultTrim::Result trim_;
     int trim_tick_ = 0;
     SurvivableBand band_;   // survivable airspeed band after a fault
+    PropulsiveEnvelope envelope_;   // propulsive sector of the faulted actuators
     FaultDetector fdi_;
     bool fdi_pending_ = false;
     double refine_t_ = -1.0;
@@ -1098,9 +1042,9 @@ private:
     std::vector<FaultHypothesis> declared_;
     void enterFaultMode() {
         band_.clear();   // (re)build the map, also after a further fault
+        envelope_.configure(cfg_.gains.envelope);
         fault_mode_ = true;
         trim_tick_ = 0;
-        if (cfg_.gains.fault_joint) { solver_.mutableConfig().joint = true; cfg_.config.joint = true; }
     }
     double meas_age_ = std::nan("");
     WrenchAllocator alloc_;

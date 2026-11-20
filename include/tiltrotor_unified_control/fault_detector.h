@@ -4,33 +4,62 @@
 // Actuator fault detection and isolation from the wrench residual, with no
 // actuator feedback (the T2 has no RPM telemetry and no servo position).
 //
-// The controller's observers already form the residual r = measured - modelled
-// body wrench (force and moment, each through its own first-order filter). An
-// actuator fault adds a residual change of a KNOWN shape at the current state,
-// passed through the SAME filters (a signature at the instantaneous state lags
-// the filtered residual: right after a rotor loss the controller drives the dead
-// rotor's modelled speed up, and an unfiltered fit read a total loss as 63 %):
-//   rotor i loses a fraction th of its thrust: dr = -th * LPF(W(x) - W(x, rotor i off))  (linear in th)
-//   actuator j is stuck at c:                  dr = LPF(W(x, x_j = c) - W(x))            (c on a grid)
-// The stuck signature is evaluated EXACTLY on a grid of c over the actuator's
-// travel, not linearised: an incremental controller drives a stuck actuator's
-// modelled position far from c (a nacelle to 90 deg), where a linear signature
-// is meaningless and a rotor loss explained the residual better.
+// Residual. The controller's observers form r = measured - modelled wrench
+// (force in world axes, moment in body axes, each through its observer filter);
+// the detector passes the modelled wrench through the sensor's filters as well
+// (synchronisation), so a fast manoeuvre leaves no lag error in it.
+// dr = r - b, b a slow baseline of r (steady wind and model error), frozen from
+// the onset of a suspected fault.
 //
-// Each hypothesis has a generalised likelihood ratio over a sliding window of
-// whitened residual changes, L_h = sum|dr|^2 - min_theta sum|dr - model_h(theta)|^2,
-// computed over the samples since the onset (the statistic first exceeding
-// `suspect`) so a pre-fault stretch does not dilute the estimate. A fault is
-// declared when the best hypothesis exceeds the threshold, beats the runner-up
-// by a ratio, and its parameter is plausible, for a confirmation time.
+// Hypotheses. An actuator fault that starts at tau changes dr by the response
+// of the SAME filters as the residual's to a wrench that appears at tau:
+//   rotor i keeps 1 - th of its thrust:  dr = -th * LPF_tau(W(x) - W(x, rotor i off))   (linear in th)
+//   actuator j is stuck at c:            dr = LPF_tau(W(x, x_j = c) - W(x))             (c on a grid)
+// LPF_tau is the measured path's dynamics started from zero at tau -- the
+// sensor's own filters (the angular acceleration is a filtered derivative of the
+// gyro), then the observer's filter: a step response, not the filters' steady
+// output, since a test that decides within a few filter time constants of the
+// onset would otherwise fit a half-developed residual to a fully developed shape
+// and mis-size the fault. x is the modelled actuator state, so the
+// shapes include what the controller does after the fault (it drives a stuck
+// nacelle's modelled angle away from c). The stuck shape is evaluated exactly on
+// a grid over the travel.
 //
-// dr is the residual minus a slow baseline (wind, model error), frozen while a
-// fault is suspected and KEPT across a declaration, so whatever the corrected
-// model still leaves unexplained stays visible. Whitening is by a running
-// variance of dr, updated only while nothing is suspected, plus the wind treated
-// as a nuisance: the controller's wind uncertainty mapped into the residual
-// through the model's wind sensitivity at each sample's state (no pitot, so the
-// wind is an unmeasured input whose effect grows with airspeed). ROS-free.
+// Noise. Each sample is whitened by its covariance: a running variance of dr
+// learned while nothing is suspected, plus the wind as a nuisance -- without a
+// pitot the wind is an unmeasured input, and its effect on the residual grows
+// with airspeed, so the controller's wind uncertainty is mapped through the
+// model's wind sensitivity at that sample's state; the timing uncertainty
+// between measurement and model the same way, along the model wrench's rate;
+// and optionally the model's aerodynamic uncertainty (lift slope, stall angle).
+//
+// Test. A sequential generalised likelihood ratio test with an estimated change
+// time. Every sample within the last `window` is a candidate change time tau,
+// each keeping its own step-response shapes and its evidence against the
+// baseline as it was at tau, with ONE parameter per hypothesis fitted to all of it:
+//             L_h(tau) = sum |dr|^2 - min_theta sum |dr - shape_h(tau, theta)|^2 (whitened).
+//   test:     when the best candidate's evidence exceeds `suspect` it becomes the
+//             test, which keeps accumulating (beyond the window) while the baseline
+//             and the variance are frozen; a fresher candidate whose evidence
+//             overtakes the test's replaces it (a fault striking during an open
+//             suspicion gets its own change time). Short candidates are what make
+//             the change time sharp and keep a slow drift of the model error from
+//             building evidence over long spans.
+//   decision: the test's best hypothesis is declared when its evidence exceeds its
+//             threshold and exceeds every other hypothesis' by `isolation` times
+//             the threshold;
+//   release / truncation: a test whose evidence falls below `suspect` is released;
+//             one that has not led to a declaration within `horizon` of its change
+//             time is not one of the modelled faults, and the baseline absorbs it.
+// Thresholds per hypothesis scale with the cost of a wrong declaration and
+// with the prior of a second fault right after a first.
+//
+// After a declaration the controller updates its model; correction() is the
+// declared fault's step response through the MODEL path (the observer's filter
+// only) since tau -- what the observers' filtered model would hold had the model
+// included the fault from tau -- which the controller adds to its observers'
+// filtered model so the residual (and its disturbance estimates) agree with the
+// new model at once, instead of after the filters' time constants. ROS-free.
 
 #include <algorithm>
 #include <array>
@@ -38,7 +67,6 @@
 #include <deque>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include <Eigen/Dense>
 
@@ -47,68 +75,52 @@
 namespace unified {
 
 struct FaultDetectorConfig {
-    double window = 0.4;          // GLR window [s]
-    double baseline_tau = 3.0;    // slow baseline of the residual [s]
+    double window = 0.4;          // candidate change times over the last `window` (also the refits' span) [s]
+    double horizon = 3.0;         // a test's longest life before truncation [s]
+    double baseline_tau = 3.0;    // baseline of the residual [s]
     double var_tau = 20.0;        // running variance of the residual change [s]
     double var_floor_f = 0.05;    // variance floors: force [N^2], moment [(N m)^2]
     double var_floor_m = 0.0004;
-    double threshold = 1500.0;    // GLR statistic to declare
-    double suspect = 375.0;       // GLR statistic above which the baseline and variance freeze
-    double isolation = 1.5;       // best / runner-up (3 never declared a front-rotor loss at cruise: a nacelle jam explains half of it)
-    double confirm = 0.1;         // the same hypothesis held this long [s] (a rotor loss)
-    // ... a jam. Tried 0.6 s (jams tolerate 1-2 s of delay, and a longer post-onset window should separate a
-    // jammed rudder from a weak front rotor at speed): nacelle jams that were declared in 0.6-1.6 s and held
-    // then departed -- the jam's lead keeps being interrupted, so the real delay grew far beyond 0.6 s -- and
-    // the rudder/rotor confusion stayed. Kept equal to `confirm`.
-    double confirm_jam = 0.1;     // [s]
-    double min_loss = 0.25;       // smallest thrust fraction lost that counts
-    double min_dev = 0.05;        // smallest |c - x| that counts for a stuck tilt/surface [rad]
+    // The sensor's filters on the measured path, before the observer's: two first-order stages each on the force
+    // rows (the specific force) and the moment rows (the angular acceleration); <= 0 = none. PX4's angular
+    // acceleration is the gyro's derivative low-passed at IMU_DGYRO_CUTOFF (30 Hz), and the offline simulator
+    // reproduces it; its specific force is not low-passed.
+    double meas_f_hz = 0.0;
+    double meas_m_hz = 30.0;
+    double threshold = 1500.0;    // evidence against no fault, to declare
+    double suspect = 375.0;       // evidence that opens a test (baseline and variance frozen while one is open)
+    // Evidence margin over every other hypothesis, to declare, as a fraction of the threshold: both are in the same
+    // evidence units, which a calibration on another plant rescales (the fault-free statistic, hence the threshold,
+    // grows with the model's mismatch), so the margin must scale with it.
+    double isolation = 1.0 / 3.0;
+    double min_loss = 0.25;       // smallest thrust fraction lost that is a fault
+    double min_dev = 0.05;        // smallest |c - x| that is a stuck actuator [rad]
     double warmup = 5.0;          // no decision before the variance has settled [s]
-    // Consistency: the parameter fitted on the first and on the second half of the post-onset window must
-    // agree. A real fault's parameter is constant; a wrong hypothesis absorbing a GROWING mismatch drifts
-    // (a jammed nacelle whose modelled angle the controller winds to 90 deg read as a rotor loss of 41 % rising
-    // to 68 %).
-    double consist_loss = 0.2;    // [fraction of thrust]
-    double consist_stuck = 0.1;   // [rad]
-    // Isolation is decided on the EARLY part of the post-onset window (before the controller's reaction --
-    // e.g. winding a jammed nacelle's modelled angle to 90 deg -- makes a wrong hypothesis fit as well): only
-    // the hypothesis that led there, by `isolation`, can be declared.
-    double early = 0.3;           // [s]
-    // A further fault right after a declaration needs more evidence: two simultaneous actuator faults are rare,
-    // while the upset the first one caused leaves residuals a wrong second hypothesis can fit (a tail-rotor
-    // loss followed 0.4 s later by a "front-rotor loss" that was not there).
-    double second_factor = 10.0;   // = decisive: in Gazebo the upset after a front-rotor loss at cruise passed 3x and
-                                   // declared the healthy partner rotor lost 1.1 s later
-    double second_hold = 5.0;     // [s]
-    // Evidence each hypothesis needs, as a factor on the threshold: a missed elevator or rudder jam costs
-    // nothing (flown passively, neither ever departed), a wrong declaration does (at speed a rudder jam and a
-    // weak front rotor both mainly yaw the aircraft, and each was read as the other).
+    // Threshold factor per hypothesis (decision cost): a missed elevator or rudder jam costs nothing (flown
+    // passively neither ever departed), a wrong one does (at speed both mainly yaw, as a weak front rotor does).
     std::array<double, 8> factor{{1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 3.0, 3.0}};
-    // Decisive evidence (statistic this many thresholds, and `decisive_ratio` times the runner-up) skips the
-    // consistency test: a nacelle run to its 90 deg stop sits at the end of the grid, where the estimate
-    // jumped between 1.35 and 1.57 rad and held a 280x-threshold declaration back for half a second.
-    double decisive = 10.0;
-    double decisive_ratio = 2.5;
-    // After a declaration the observers' filters still hold the pre-reconfiguration mismatch for a few time
-    // constants; it fitted a spurious aileron jam 0.1 s after a nacelle hard-over. No decision for this long.
-    double blank = 0.5;           // [s]
-    // Wind as a nuisance. Without a pitot the wind is an unmeasured input: turbulence, and the air-data estimate
-    // re-converging after a hover, move the residual along the model's wind sensitivity J_w, by an amount that
-    // grows with airspeed -- in hover almost nothing, so a variance learned there is far too tight at speed
-    // (fault-free offline flights with the 25 m takeoff prefix: 14/64 false declarations with the estimated
-    // wind, 0/64 when the controller was handed the true instantaneous wind). The residual covariance of each
-    // sample is taken as diag(var) + k J_w Sigma_w J_w^T, Sigma_w the wind uncertainty the controller hands in
-    // (setWindCovariance). A soft decoupling: residual changes the wind alone explains carry little evidence,
-    // in proportion to how much the wind can move them at that airspeed. 0: off.
-    // Rejected on the way, both measured on the same sets: re-anchoring the baseline after a suspicion of more
-    // than 1-2 s (real faults are often suspected that long before they can be isolated: a nacelle hard-over
-    // has a median 1.1 s, p90 3.1 s, and the nacelle hard-over departures rose 10 -> 12-20); requiring the best
-    // hypothesis to leave only noise (real declarations leave as much unexplained as the false ones). k = 1:
-    // false declarations 14/64 -> 0/64 (prefix flights), wrong first declarations 13 -> 1 and departures 91 -> 91
-    // over the 756-run fault matrix, departures 55 -> 41 on the 12 perturbed plants.
+    // The factor scales the isolation margin instead of the threshold: the cost of a wrong elevator or rudder
+    // declaration is its CONFUSION with a weak front rotor at speed, which is what isolation measures; on the
+    // threshold it left a well-isolated rudder jam undeclared, absorbed into the baseline, and misattributed later.
+    bool factor_on_isolation = false;
+    // Threshold factor for a further fault within `second_hold` of a declaration (prior: two independent
+    // actuator faults seconds apart are rare).
+    double second_factor = 10.0;
+    double second_hold = 5.0;     // [s]
+    // Wind nuisance: covariance diag(var) + k J_w Sigma_w J_w^T per sample (0: per-channel variance only).
     double wind_nuisance = 1.0;   // k
     double wind_fd = 0.5;         // finite-difference step for J_w [m/s]
     bool wind_airdata = true;     // Sigma_w includes the air-data mean-wind covariance (read by the controller)
+    // Aerodynamic model uncertainty as a nuisance, the same way (0: off): the lift slope (relative) and the stall angle
+    // of every lifting surface, mapped through the model's sensitivity at the sample's state. Away from stall the
+    // stall-angle sensitivity vanishes, so the term acts where the model switches regimes.
+    // Timing uncertainty as a nuisance: the measurement and the modelled actuator state are synchronised only to within
+    // the delay model's accuracy, so a fast-changing wrench leaves an error of its rate times that offset; rank one
+    // along the rate of the synchronised model path (0: off) [s].
+    double latency_sigma = 0.005;
+    double aero_nuisance = 0.0;   // k
+    double sigma_cla = 0.10;      // [1]
+    double sigma_stall = 2.0 * M_PI / 180.0;   // [rad]
 };
 
 struct FaultHypothesis {
@@ -130,14 +142,13 @@ public:
     // The actuators' travel (the stuck-value grid spans it).
     void setLimits(const Act &lo, const Act &hi) { lo_ = lo; hi_ = hi; }
     void reset() {
-        init_ = false; t_ = 0.0; buf_.clear(); held_ = 0.0; last_best_ = -1; onset_ = -1.0; filt_init_ = false;
+        init_ = false; t_ = 0.0; filt_init_ = false; clearEvidence();
         result_ = FaultHypothesis(); stats_.fill(0.0); theta_.fill(0.0);
         var_ << cfg_.var_floor_f, cfg_.var_floor_f, cfg_.var_floor_f, cfg_.var_floor_m, cfg_.var_floor_m, cfg_.var_floor_m;
         var_n_ = 0;
     }
-    // The wind uncertainty (world axes, (m/s)^2) the nuisance term maps into the residual.
-    // Projected onto the positive semi-definite cone: the gust estimate is not always PSD, and an indefinite
-    // term broke the Cholesky factor (statistics of 1e10 on fault-free flights).
+    // The wind uncertainty (world axes, (m/s)^2), projected onto the positive semi-definite cone (the gust
+    // estimate is not always PSD).
     void setWindCovariance(const Mat3 &S) {
         const Eigen::SelfAdjointEigenSolver<Mat3> es(0.5 * (S + S.transpose()));
         if (es.info() != Eigen::Success || !es.eigenvalues().allFinite()) { wind_cov_.setZero(); return; }
@@ -154,47 +165,54 @@ public:
         return a[h];
     }
 
-    // One cycle. r: residual [F (N, WORLD axes); M (N m, body axes)] (measured - modelled) -- the frames the
-    // observers filter them in, so the predictions are filtered in the same frames (filtering the force in
-    // body axes and rotating afterwards is a different filter while the aircraft rotates, and mismatched a
-    // jammed nacelle's residual by 15 N). R: body to world. x: the modelled actuator state the residual was
-    // formed with, v_air_b, omega: as in the model evaluation; a_f, a_m: the observers' filter coefficients
-    // per cycle (force, moment). Returns true on the cycle a fault is declared (result()).
-    bool update(const Vec6 &r, const Act &x, const Vec3 &v_air_b, const Vec3 &omega, const Mat3 &R, double dt,
+    // One cycle. r_obs: the observers' residual [F (N, world axes); M (N m, body axes)]; R: body to world; x: the
+    // modelled actuator state the residual was formed with; v_air_b, omega: as in the model evaluation; a_f, a_m: the
+    // observers' filter coefficients per cycle (force, moment). Returns true on the cycle a fault is declared.
+    bool update(const Vec6 &r_obs, const Act &x, const Vec3 &v_air_b, const Vec3 &omega, const Mat3 &R, double dt,
                 bool airborne, double a_f, double a_m) {
         t_ += dt;
-        if (!airborne) { init_ = false; filt_init_ = false; buf_.clear(); return false; }
-        if (!init_) { base_ = r; init_ = true; }
-        const Vec6 dr = r - base_;
-        // raw signatures at the current state (force in world axes)
+        if (!airborne) { init_ = false; filt_init_ = false; sync_init_ = false; clearEvidence(); return false; }
         auto pack = [&R](const Wrench &w) { Vec6 v; v << R * w.F, w.M; return v; };
         const Vec6 w0 = pack(totalWrench(m_, x, v_air_b, omega));
-        std::array<Vec6, 3> loss_raw;
+        // The measured path's sensor stages per cycle, and the residual with its model path synchronised: the
+        // observers filter the model through their own filter only, while the measurement has also passed the
+        // sensor's; the difference is a lag error in every fast manoeuvre, which would read as evidence.
+        const double sf = cfg_.meas_f_hz > 0.0 ? 1.0 - std::exp(-dt * 2.0 * M_PI * cfg_.meas_f_hz) : 1.0;
+        const double sm = cfg_.meas_m_hz > 0.0 ? 1.0 - std::exp(-dt * 2.0 * M_PI * cfg_.meas_m_hz) : 1.0;
+        if (!sync_init_) { ms1_ = ms2_ = mso_ = mo_ = w0; sync_init_ = true; }
+        const Vec6 mso_prev = mso_;
+        lpf(ms1_, w0, sf, sm); lpf(ms2_, ms1_, sf, sm); lpf(mso_, ms2_, a_f, a_m); lpf(mo_, w0, a_f, a_m);
+        const Vec6 w_rate = (mso_ - mso_prev) / dt;   // the residual's model path's rate (timing nuisance)
+        const Vec6 r = r_obs + mo_ - mso_;
+        if (!init_) { base_ = r; init_ = true; }
+        Sample smp;
+        smp.r = r;
+        Shapes3 lraw;
+        ShapesQ sraw;
+        const Vec6 dr = r - base_;
+        last_dr_ = dr;
+        // raw shapes at the current state
         for (int i = 0; i < 3; ++i) {
             VehicleModel mi = m_;
             mi.rotors[i].k = 0.0; mi.rotors[i].drag_coef = 0.0; mi.rotors[i].roll_coef = 0.0;
-            loss_raw[i] = w0 - pack(totalWrench(mi, x, v_air_b, omega));
+            lraw[i] = w0 - pack(totalWrench(mi, x, v_air_b, omega));
         }
-        std::array<std::array<Vec6, kQ>, 5> stuck_raw;
         for (int k = 0; k < 5; ++k) {
             const int j = actuatorOf(3 + k);
             for (int q = 0; q < kQ; ++q) {
                 Act xq = x;
                 xq(j) = gridValue(j, q);
                 if (j == AIL_L) { xq(AIL_R) = -xq(AIL_L); }   // one aileron channel
-                stuck_raw[k][q] = pack(totalWrench(m_, xq, v_air_b, omega)) - w0;
+                sraw[k][q] = pack(totalWrench(m_, xq, v_air_b, omega)) - w0;
             }
         }
-        // ... through the observers' filters
-        auto lpf = [&](Vec6 &y, const Vec6 &u) {
-            y.head<3>() += a_f * (u.head<3>() - y.head<3>());
-            y.tail<3>() += a_m * (u.tail<3>() - y.tail<3>());
-        };
-        if (!filt_init_) { loss_f_ = loss_raw; stuck_f_ = stuck_raw; filt_init_ = true; }
-        for (int i = 0; i < 3; ++i) { lpf(loss_f_[i], loss_raw[i]); }
-        for (int k = 0; k < 5; ++k) { for (int q = 0; q < kQ; ++q) { lpf(stuck_f_[k][q], stuck_raw[k][q]); } }
-        Sample s;
-        s.dr = dr;
+        // the filters' steady shapes (the onset trigger, the refits after a declaration)
+        if (!filt_init_) { loss_f_ = lraw; stuck_f_ = sraw; filt_init_ = true; }
+        for (int i = 0; i < 3; ++i) { lpf(loss_f_[i], lraw[i], a_f, a_m); }
+        for (int k = 0; k < 5; ++k) { for (int q = 0; q < kQ; ++q) { lpf(stuck_f_[k][q], sraw[k][q], a_f, a_m); } }
+        // whitening of this sample
+        Mat6 S = Mat6::Zero();
+        S.diagonal() = var_;
         if (cfg_.wind_nuisance > 0.0) {   // J_w by central differences, the wind in world axes
             Eigen::Matrix<double, 6, 3> J;
             const double h = cfg_.wind_fd;
@@ -202,36 +220,79 @@ public:
                 const Vec3 dv = R.transpose() * Vec3::Unit(j) * h;   // a wind +h along world j lowers v_air by R^T e_j h
                 J.col(j) = (pack(totalWrench(m_, x, v_air_b - dv, omega)) - pack(totalWrench(m_, x, v_air_b + dv, omega))) / (2.0 * h);
             }
-            s.nuis = cfg_.wind_nuisance * J * wind_cov_ * J.transpose();
+            S += cfg_.wind_nuisance * J * wind_cov_ * J.transpose();
         }
-        s.loss = loss_f_;
-        s.stuck = stuck_f_;
-        for (int k = 0; k < 5; ++k) { s.x[k] = x(actuatorOf(3 + k)); }
-        buf_.push_back(s);
-        const size_t n = static_cast<size_t>(std::max(1.0, std::round(cfg_.window / dt)));
-        while (buf_.size() > n) { buf_.pop_front(); }
-        // GLR per hypothesis, over the samples since the onset (at least 0.1 s) within the window
-        const Vec6 wsc = var_.cwiseSqrt().cwiseInverse();
-        prepareWhitening();
-        const size_t n_on = onset_ < 0.0 ? buf_.size()
-                          : std::max<size_t>(static_cast<size_t>(std::round(0.1 / dt)),
-                                             static_cast<size_t>(std::round((t_ - onset_) / dt)));
-        const size_t n_use = std::min(n_on, buf_.size());
-        double best = 0.0, second = 0.0; int ib = -1;
-        for (int h = 0; h < kH; ++h) {
-            if (excluded_[h]) { stats_[h] = 0.0; continue; }
-            const auto f = fit(h, n_use, wsc);
-            stats_[h] = f.first;
-            theta_[h] = f.second;
-            if (f.first > best) { second = best; best = f.first; ib = h; } else if (f.first > second) { second = f.first; }
+        if (cfg_.latency_sigma > 0.0) { S += (cfg_.latency_sigma * cfg_.latency_sigma) * w_rate * w_rate.transpose(); }
+        if (cfg_.aero_nuisance > 0.0) {   // the model's own aerodynamic uncertainty, by central differences
+            Eigen::Matrix<double, 6, 2> Jp;
+            const double hp[2] = {0.05, 1.0 * M_PI / 180.0};
+            for (int p = 0; p < 2; ++p) {
+                VehicleModel mp = m_, mn = m_;
+                for (size_t i = 0; i < m_.surfaces.size(); ++i) {
+                    if (p == 0) { mp.surfaces[i].cla *= 1.0 + hp[0]; mn.surfaces[i].cla *= 1.0 - hp[0]; }
+                    else { mp.surfaces[i].alpha_stall += hp[1]; mn.surfaces[i].alpha_stall -= hp[1]; }
+                }
+                Jp.col(p) = (pack(totalWrench(mp, x, v_air_b, omega)) - pack(totalWrench(mn, x, v_air_b, omega))) / (2.0 * hp[p]);
+            }
+            const Eigen::Vector2d sp(cfg_.sigma_cla * cfg_.sigma_cla, cfg_.sigma_stall * cfg_.sigma_stall);
+            S += cfg_.aero_nuisance * Jp * sp.asDiagonal() * Jp.transpose();
         }
-        const bool quiet = best < cfg_.suspect;
-        if (quiet) { onset_ = -1.0; } else if (onset_ < 0.0) { onset_ = t_; }
-        if (quiet) {   // baseline and variance follow only while nothing is suspected
+        const Mat6 W = Eigen::LLT<Mat6>(S).matrixL().solve(Mat6::Identity());
+        smp.e = evidence(W * dr, W, loss_f_, stuck_f_);   // with the steady shapes (refits)
+        for (int k = 0; k < 5; ++k) { x_[k] = x(actuatorOf(3 + k)); }
+        // candidate change times: this sample, and every sample over the last `window`
+        const size_t n_win = static_cast<size_t>(std::max(1.0, std::round(cfg_.window / dt)));
+        {
+            Candidate c;
+            c.tau = t_; c.base = base_;
+            for (Path *pp : {&c.l, &c.l1, &c.l2, &c.lm}) { for (auto &v : *pp) { v.setZero(); } }
+            for (PathQ *pp : {&c.sq, &c.sq1, &c.sq2, &c.sqm}) { for (auto &a : *pp) { for (auto &v : a) { v.setZero(); } } }
+            cand_.push_back(std::move(c));
+        }
+        while (cand_.size() > n_win) { cand_.pop_front(); }
+        auto advance = [&](Candidate &c) {   // its step-response shapes advance, its evidence accumulates
+            auto step = [&](Vec6 &p1, Vec6 &p2, Vec6 &y, Vec6 &ym, const Vec6 &u) {
+                lpf(p1, u, sf, sm); lpf(p2, p1, sf, sm);   // sensor stages
+                lpf(y, p2, a_f, a_m);                      // observer: the measured path
+                lpf(ym, u, a_f, a_m);                      // observer alone: the model path
+            };
+            for (int i = 0; i < 3; ++i) { step(c.l1[i], c.l2[i], c.l[i], c.lm[i], lraw[i]); }
+            for (int k = 0; k < 5; ++k) {
+                for (int q = 0; q < kQ; ++q) { step(c.sq1[k][q], c.sq2[k][q], c.sq[k][q], c.sqm[k][q], sraw[k][q]); }
+            }
+            c.e.add(evidence(W * (r - c.base), W, c.l, c.sq));
+            evaluate(c.e);
+            c.stat = best_stat_;
+        };
+        int bw = -1;
+        for (size_t ci = 0; ci < cand_.size(); ++ci) {
+            advance(cand_[ci]);
+            if (bw < 0 || cand_[ci].stat > cand_[bw].stat) { bw = static_cast<int>(ci); }
+        }
+        if (testing_) { advance(test_); }
+        if (cand_[bw].stat >= cfg_.suspect && (!testing_ || cand_[bw].stat > test_.stat)) {   // a test opens or is replaced
+            test_ = cand_[bw];
+            testing_ = true;
+        }
+        if (testing_) {
+            evaluate(test_.e);
+            if (test_.stat < cfg_.suspect) {
+                testing_ = false;   // released
+            } else if (t_ - test_.tau > cfg_.horizon) {   // truncated: not a modelled fault; the baseline absorbs it
+                Vec6 mean = Vec6::Zero();
+                for (const Sample &q : recent_) { mean += q.r; }
+                base_ = recent_.empty() ? r : Vec6(mean / static_cast<double>(recent_.size()));
+                testing_ = false;
+                cand_.clear();
+                ++truncations_;
+            }
+        }
+        if (!testing_) { evaluate(cand_.empty() ? Evidence() : cand_[bw < static_cast<int>(cand_.size()) ? bw : 0].e); }
+        recent_.push_back(std::move(smp));
+        while (recent_.size() > n_win) { recent_.pop_front(); }
+        if (!testing_) {   // baseline and variance follow only while no test is open
             base_ += (1.0 - std::exp(-dt / cfg_.baseline_tau)) * (r - base_);
-            // a plain running mean until it has seen var_tau worth of samples (an exponential filter started
-            // from an arbitrary value takes several var_tau to forget it: from 1.0 it still read 0.67 N m at
-            // 15 s, which down-weighted the moment channels ~30x), then exponential
+            // a plain running mean until it has seen var_tau worth of samples, then exponential
             ++var_n_;
             const double av = std::max(1.0 / var_n_, 1.0 - std::exp(-dt / cfg_.var_tau));
             Vec6 fl;
@@ -239,177 +300,179 @@ public:
             var_ += av * (dr.cwiseProduct(dr) - var_);
             var_ = var_.cwiseMax(fl);
         }
-        best_ = ib; best_stat_ = best;
-        if (t_ < cfg_.warmup || ib < 0 || result_.kind != FaultHypothesis::kNone) { held_ = 0.0; return false; }
-        if (t_ - t_declared_ < cfg_.blank) {   // just reconfigured: let the filters forget the old mismatch
-            buf_.clear(); onset_ = -1.0; held_ = 0.0; filt_init_ = false;
-            return false;
-        }
-        bool plausible = false;
-        if (ib < 3) { plausible = theta_[ib] >= cfg_.min_loss; }
-        else { plausible = std::abs(theta_[ib] - buf_.back().x[ib - 3]) >= cfg_.min_dev; }
-        const bool decisive = best > cfg_.decisive * cfg_.threshold && best > cfg_.decisive_ratio * std::max(second, 1e-9);
-        if (plausible && n_use >= 10 && !decisive) {   // the two halves of the post-onset window must agree
-            const double p_late = fit(ib, n_use / 2, wsc).second;
-            const double p_early = fitRange(ib, n_use, n_use / 2, wsc).second;
-            consistent_ = std::abs(p_late - p_early) <= (ib < 3 ? cfg_.consist_loss : cfg_.consist_stuck);
-            plausible = consistent_;
-        }
-        // the early leader (over the first `early` seconds after the onset)
-        bool early_ok = true;
-        if (onset_ >= 0.0) {
-            const size_t n_early = static_cast<size_t>(std::round(cfg_.early / dt));
-            const size_t n_since = std::min(buf_.size(), static_cast<size_t>(std::round((t_ - onset_) / dt)) + 1);
-            if (n_since >= 10) {
-                const size_t n_end = n_since > n_early ? n_since - n_early : 0;
-                double eb = 0.0, es = 0.0; int ie = -1;
-                for (int h = 0; h < kH; ++h) {
-                    if (excluded_[h]) { continue; }
-                    const double L = fitRange(h, n_since, n_end, wsc).first;
-                    if (L > eb) { es = eb; eb = L; ie = h; } else if (L > es) { es = L; }
-                }
-                early_ok = (ie == ib) && eb > cfg_.isolation * std::max(es, 1e-9);
-                early_leader_ = ie;
-            }
-        }
-        const double thr = cfg_.factor[ib] * cfg_.threshold *
+        // decision
+        if (t_ < cfg_.warmup || !testing_ || best_ < 0 || result_.kind != FaultHypothesis::kNone) { return false; }
+        const int ib = best_;
+        const bool plausible = (ib < 3) ? theta_[ib] >= cfg_.min_loss : std::abs(theta_[ib] - x_[ib - 3]) >= cfg_.min_dev;
+        const double fh = cfg_.factor[ib];
+        const double thr = (cfg_.factor_on_isolation ? 1.0 : fh) * cfg_.threshold *
                            ((t_ - t_declared_ < cfg_.second_hold) ? cfg_.second_factor : 1.0);
-        const bool cand = best > thr && early_ok && plausible;
-        if (cand && ib == last_best_) { held_ += dt; } else { held_ = cand ? dt : 0.0; }
-        last_best_ = cand ? ib : -1;
-        if (held_ >= (ib < 3 ? cfg_.confirm : cfg_.confirm_jam)) {
-            result_.kind = (ib < 3) ? FaultHypothesis::kLoss : FaultHypothesis::kStuck;
-            result_.act = actuatorOf(ib);
-            result_.value = (ib < 3) ? (1.0 - theta_[ib] > 0.15 ? 1.0 - theta_[ib] : 0.0) : theta_[ib];
-            result_.stat = best;
-            decl_lag_ = onset_ >= 0.0 ? t_ - onset_ : 0.0;
-            declared_h_ = ib;
-            t_declared_ = t_;
-            return true;
-        }
-        return false;
+        const double iso = (cfg_.factor_on_isolation ? fh : 1.0) * cfg_.isolation * cfg_.threshold;
+        if (!plausible || best_stat_ < thr || best_stat_ - second_stat_ < iso) { return false; }
+        result_.kind = (ib < 3) ? FaultHypothesis::kLoss : FaultHypothesis::kStuck;
+        result_.act = actuatorOf(ib);
+        result_.value = (ib < 3) ? (1.0 - theta_[ib] > 0.15 ? 1.0 - theta_[ib] : 0.0) : theta_[ib];
+        result_.stat = best_stat_;
+        const Candidate &cb = test_;
+        // the declared fault through each path since its change time: the observers' model path gets the model
+        // path's (correction()), this detector's synchronised copies get theirs
+        auto shape = [&](const Path &l, const PathQ &sq) -> Vec6 {
+            return (ib < 3) ? Vec6(-(1.0 - result_.value) * l[ib]) : interpolate(sq[ib - 3], ib - 3, theta_[ib]);
+        };
+        correction_ = shape(cb.lm, cb.sqm);
+        mo_ += correction_; ms1_ += shape(cb.l1, cb.sq1); ms2_ += shape(cb.l2, cb.sq2); mso_ += shape(cb.l, cb.sq);
+        decl_lag_ = t_ - cb.tau;
+        declared_h_ = ib;
+        t_declared_ = t_;
+        return true;
     }
-    // After the controller has been told: look for a further fault against the updated model. The pre-fault
-    // baseline is KEPT: what the corrected model still leaves unexplained must stay visible.
+    // After the controller has been told: look for a further fault against the updated model. The baseline is
+    // KEPT: what the corrected model still leaves unexplained must stay visible.
     void rearm() {
         if (declared_h_ >= 0) { exclude(declared_h_); }
-        result_ = FaultHypothesis(); held_ = 0.0; last_best_ = -1; buf_.clear(); onset_ = -1.0; filt_init_ = false;
+        result_ = FaultHypothesis(); filt_init_ = false; clearEvidence();
     }
-    // Refined estimate of a rotor's remaining thrust fraction RELATIVE TO THE CURRENT MODEL, over the window,
-    // allowed up to max_rel (> 1: the rotor gives MORE than the model now says -- a declaration to revise).
-    // NaN until the window has refilled.
+    // The declared fault's step-response shape [F world; M body]: what the observers' filtered model must change by.
+    const Vec6 &correction() const { return correction_; }
+    // A rotor's thrust revised to `rel` times what the current model says: the observers' correction (the residual
+    // has long reached the filters' steady shape by then).
+    Vec6 lossCorrection(int rotor, double rel) const { return -(1.0 - rel) * loss_f_[rotor]; }
+    // Refined estimate of a rotor's remaining thrust fraction RELATIVE TO THE CURRENT MODEL, over the recent
+    // window, allowed up to max_rel (> 1: the rotor gives MORE than the model says). NaN until the window refilled.
     double lossRefit(int rotor, double dt, double max_rel = 1.0) const {
-        if (buf_.size() < static_cast<size_t>(std::round(cfg_.window / dt)) || rotor < 0 || rotor > 2) { return std::nan(""); }
-        prepareWhitening();
-        return 1.0 - fit(rotor, buf_.size(), var_.cwiseSqrt().cwiseInverse(), 1.0 - max_rel).second;
+        if (recent_.size() < static_cast<size_t>(std::round(cfg_.window / dt)) || rotor < 0 || rotor > 2) { return std::nan(""); }
+        Evidence s;
+        for (const Sample &q : recent_) { s.add(q.e); }
+        if (s.gg[rotor] <= 1e-12) { return std::nan(""); }
+        return 1.0 - std::clamp(s.gy[rotor] / s.gg[rotor], 1.0 - max_rel, 1.0);
     }
     const FaultHypothesis &result() const { return result_; }
-    // Time from the suspicion onset to the last declaration [s].
-    double declarationLag() const { return decl_lag_; }
     int best() const { return best_; }
     double bestStat() const { return best_stat_; }
     const std::array<double, kH> &stats() const { return stats_; }
     const std::array<double, kH> &thetas() const { return theta_; }
-    size_t windowSamples() const { return buf_.size(); }
-    double onset() const { return onset_; }
+    size_t windowSamples() const { return testing_ ? static_cast<size_t>(test_.e.n) : 0; }
+    // The open test's change time, else -1.
+    double onset() const { return testing_ ? test_.tau : -1.0; }
     const Vec6 &variance() const { return var_; }
-    // Debug: the newest residual change, the loss signature of rotor i, and the stuck prediction of
-    // hypothesis h at the grid point nearest c.
-    Vec6 lastResidual() const { return buf_.empty() ? Vec6::Zero() : buf_.back().dr; }
-    Vec6 lastLossSig(int i) const { return buf_.empty() ? Vec6::Zero() : buf_.back().loss[i]; }
-    Vec6 lastStuckPred(int h, double c) const {
-        if (buf_.empty() || h < 3) { return Vec6::Zero(); }
-        const int j = actuatorOf(h);
-        int qb = 0; double db = 1e9;
-        for (int q = 0; q < kQ; ++q) { const double d = std::abs(gridValue(j, q) - c); if (d < db) { db = d; qb = q; } }
-        return buf_.back().stuck[h - 3][qb];
-    }
+    double declarationLag() const { return decl_lag_; }   // onset to declaration [s]
+    int truncations() const { return truncations_; }
+    Vec6 lastResidual() const { return last_dr_; }
+    Vec6 lastLossSig(int i) const { return filt_init_ ? loss_f_[i] : Vec6::Zero(); }
+    Vec6 lastStuckPred(int h, double c) const { return (filt_init_ && h >= 3) ? interpolate(stuck_f_[h - 3], h - 3, c) : Vec6::Zero(); }
 
 private:
-    struct Sample {
-        Vec6 dr;
-        Mat6 nuis = Mat6::Zero();   // the wind's covariance in the residual (wind_nuisance)
-        std::array<Vec6, 3> loss;
-        std::array<std::array<Vec6, kQ>, 5> stuck;
-        std::array<double, 5> x{};
+    using Shapes3 = std::array<Vec6, 3>;
+    using ShapesQ = std::array<std::array<Vec6, kQ>, 5>;
+    // Sufficient statistics of the evidence: whitened |dr|^2, per rotor the loss shape's g.g and -g.dr, per
+    // stuck hypothesis and grid value the misfit |dr - shape|^2.
+    struct Evidence {
+        double n = 0.0, yy = 0.0;
+        std::array<double, 3> gg{}, gy{};
+        std::array<std::array<double, kQ>, 5> ee{};
+        void add(const Evidence &o) {
+            n += o.n; yy += o.yy;
+            for (int i = 0; i < 3; ++i) { gg[i] += o.gg[i]; gy[i] += o.gy[i]; }
+            for (int k = 0; k < 5; ++k) { for (int q = 0; q < kQ; ++q) { ee[k][q] += o.ee[k][q]; } }
+        }
     };
-    // Per-sample whitening when the wind nuisance is on: W_k = L_k^-1, L_k L_k^T = diag(var) + nuis_k.
-    void prepareWhitening() const {
-        if (cfg_.wind_nuisance <= 0.0) { return; }
-        wk_.resize(buf_.size());
-        for (size_t k = 0; k < buf_.size(); ++k) {
-            Mat6 S = buf_[k].nuis;
-            S.diagonal() += var_;
-            const Eigen::LLT<Mat6> llt(S);
-            wk_[k] = llt.matrixL().solve(Mat6::Identity());
+    // One sample, kept over the last `window`: the residual (truncation) and its steady-shape evidence (refits).
+    struct Sample {
+        Vec6 r = Vec6::Zero();
+        Evidence e;
+    };
+    // A candidate change time: the baseline as it was then, the step-response shapes since then through the
+    // measured path (sensor stages 1, 2, then the observer) and through the model path (observer only), the evidence.
+    using Path = Shapes3;
+    using PathQ = ShapesQ;
+    struct Candidate {
+        double tau = 0.0, stat = 0.0;
+        Vec6 base = Vec6::Zero();
+        Path l, l1, l2, lm;
+        PathQ sq, sq1, sq2, sqm;
+        Evidence e;
+    };
+    static void lpf(Vec6 &y, const Vec6 &u, double a_f, double a_m) {
+        y.head<3>() += a_f * (u.head<3>() - y.head<3>());
+        y.tail<3>() += a_m * (u.tail<3>() - y.tail<3>());
+    }
+    // One sample's contribution to every hypothesis' evidence, with the given shapes.
+    static Evidence evidence(const Vec6 &y, const Mat6 &W, const Shapes3 &l, const ShapesQ &sq) {
+        Evidence e;
+        e.n = 1; e.yy = y.squaredNorm();
+        for (int i = 0; i < 3; ++i) {
+            const Vec6 g = W * l[i];
+            e.gg[i] = g.squaredNorm(); e.gy[i] = -g.dot(y);
+        }
+        for (int k = 0; k < 5; ++k) { for (int q = 0; q < kQ; ++q) { e.ee[k][q] = (y - W * sq[k][q]).squaredNorm(); } }
+        return e;
+    }
+    void clearEvidence() {
+        recent_.clear(); cand_.clear(); testing_ = false;
+        best_ = -1; best_stat_ = second_stat_ = 0.0;
+    }
+    // Statistic and parameter of every hypothesis from the sufficient statistics.
+    void evaluate(const Evidence &s) {
+        best_ = -1; best_stat_ = 0.0; second_stat_ = 0.0;
+        for (int h = 0; h < kH; ++h) {
+            double L = 0.0, th = 0.0;
+            if (excluded_[h]) {
+            } else if (h < 3) {   // dr = -th * shape, th in [0, 1]
+                if (s.gg[h] > 1e-12) {
+                    th = std::clamp(s.gy[h] / s.gg[h], 0.0, 1.0);
+                    L = 2.0 * th * s.gy[h] - th * th * s.gg[h];
+                }
+            } else {   // dr = shape(c): best grid value, refined by a parabola through its neighbours
+                const auto &J = s.ee[h - 3];
+                const int qb = static_cast<int>(std::min_element(J.begin(), J.end()) - J.begin());
+                const int j = actuatorOf(h);
+                double Jmin = J[qb];
+                th = gridValue(j, qb);
+                if (qb > 0 && qb < kQ - 1) {
+                    const double den = J[qb - 1] - 2.0 * J[qb] + J[qb + 1];
+                    if (den > 1e-12) {
+                        const double off = std::clamp(0.5 * (J[qb - 1] - J[qb + 1]) / den, -0.5, 0.5);
+                        th += off * (gridValue(j, 1) - gridValue(j, 0));
+                        Jmin = J[qb] - 0.25 * (J[qb - 1] - J[qb + 1]) * off;
+                    }
+                }
+                L = s.yy - Jmin;
+            }
+            stats_[h] = L; theta_[h] = th;
+            if (L > best_stat_) { second_stat_ = best_stat_; best_stat_ = L; best_ = h; }
+            else if (L > second_stat_) { second_stat_ = L; }
         }
     }
-    Vec6 wh(size_t k, const Vec6 &v, const Vec6 &wsc) const {
-        return cfg_.wind_nuisance > 0.0 ? Vec6(wk_[k] * v) : Vec6(v.cwiseProduct(wsc));
+    // A stuck hypothesis' shape at value c, interpolated between grid values.
+    Vec6 interpolate(const std::array<Vec6, kQ> &g, int k, double c) const {
+        const int j = actuatorOf(3 + k);
+        const double u = std::clamp((c - gridValue(j, 0)) / (gridValue(j, 1) - gridValue(j, 0)), 0.0, kQ - 1.0);
+        const int q0 = std::min(static_cast<int>(u), kQ - 2);
+        const double f = u - q0;
+        return (1.0 - f) * g[q0] + f * g[q0 + 1];
     }
     double gridValue(int j, int q) const {
         const double lo = std::max(lo_(j), -2.0), hi = std::min(hi_(j), 2.0);
         return lo + (hi - lo) * q / (kQ - 1);
     }
-    // statistic and parameter of hypothesis h over the last n samples
-    std::pair<double, double> fit(int h, size_t n_last, const Vec6 &wsc, double th_min = 0.0) const {
-        return fitRange(h, n_last, 0, wsc, th_min);
-    }
-    // ... over the samples from n_last back to n_end back (excluded) from the newest
-    std::pair<double, double> fitRange(int h, size_t n_last, size_t n_end, const Vec6 &wsc, double th_min = 0.0) const {
-        const size_t n0 = buf_.size() > n_last ? buf_.size() - n_last : 0;
-        const size_t n1 = buf_.size() > n_end ? buf_.size() - n_end : 0;
-        double srr = 0.0;
-        for (size_t k = n0; k < n1; ++k) { srr += wh(k, buf_[k].dr, wsc).squaredNorm(); }
-        if (h < 3) {   // dr = -th * s: least squares in th, th in [0, 1]
-            double sgg = 0.0, sgy = 0.0;
-            for (size_t k = n0; k < n1; ++k) {
-                const Vec6 g = wh(k, buf_[k].loss[h], wsc);
-                sgg += g.squaredNorm(); sgy -= g.dot(wh(k, buf_[k].dr, wsc));
-            }
-            if (sgg <= 1e-12) { return {0.0, 0.0}; }
-            const double th = std::clamp(sgy / sgg, th_min, 1.0);
-            return {2.0 * th * sgy - th * th * sgg, th};
-        }
-        // dr = pred(c): the best grid value, refined by a parabola through its neighbours
-        const int k5 = h - 3;
-        std::array<double, kQ> J{};
-        for (int q = 0; q < kQ; ++q) {
-            double e = 0.0;
-            for (size_t k = n0; k < n1; ++k) {
-                e += wh(k, buf_[k].dr - buf_[k].stuck[k5][q], wsc).squaredNorm();
-            }
-            J[q] = e;
-        }
-        const int qb = static_cast<int>(std::min_element(J.begin(), J.end()) - J.begin());
-        const int j = actuatorOf(h);
-        double c = gridValue(j, qb), Jmin = J[qb];
-        if (qb > 0 && qb < kQ - 1) {
-            const double den = J[qb - 1] - 2.0 * J[qb] + J[qb + 1];
-            if (den > 1e-12) {
-                const double off = std::clamp(0.5 * (J[qb - 1] - J[qb + 1]) / den, -0.5, 0.5);
-                c += off * (gridValue(j, 1) - gridValue(j, 0));
-                Jmin = J[qb] - 0.25 * (J[qb - 1] - J[qb + 1]) * off;
-            }
-        }
-        return {srr - Jmin, c};
-    }
 
     FaultDetectorConfig cfg_;
     VehicleModel m_;
-    std::deque<Sample> buf_;
-    mutable std::vector<Mat6> wk_;   // per-sample whitening (recomputed before every use)
+    std::deque<Sample> recent_;
+    std::deque<Candidate> cand_;   // change times over the last window
+    Candidate test_;               // the open test
+    bool testing_ = false;
+    Vec6 base_ = Vec6::Zero(), var_ = Vec6::Ones(), last_dr_ = Vec6::Zero(), correction_ = Vec6::Zero();
     Mat3 wind_cov_ = Mat3::Zero();
-    Vec6 base_ = Vec6::Zero(), var_ = Vec6::Ones();
-    std::array<Vec6, 3> loss_f_;
-    std::array<std::array<Vec6, kQ>, 5> stuck_f_;
-    bool init_ = false, filt_init_ = false;
-    double t_ = 0.0, held_ = 0.0, best_stat_ = 0.0, onset_ = -1.0;
-    long var_n_ = 0;
+    Shapes3 loss_f_;
+    ShapesQ stuck_f_;
+    std::array<double, 5> x_{};
+    bool init_ = false, filt_init_ = false, sync_init_ = false;
+    Vec6 ms1_ = Vec6::Zero(), ms2_ = Vec6::Zero(), mso_ = Vec6::Zero(), mo_ = Vec6::Zero();   // synchronised model paths
+    double t_ = 0.0, best_stat_ = 0.0, second_stat_ = 0.0;
     double t_declared_ = -1e9, decl_lag_ = 0.0;
-    bool consistent_ = false;
-    int early_leader_ = -1;
-    int last_best_ = -1, best_ = -1, declared_h_ = -1;
+    long var_n_ = 0;
+    int best_ = -1, declared_h_ = -1, truncations_ = 0;
     std::array<double, kH> stats_{}, theta_{};
     std::array<bool, kH> excluded_{};
     Act lo_ = Act::Constant(-1.0), hi_ = Act::Constant(1.0);

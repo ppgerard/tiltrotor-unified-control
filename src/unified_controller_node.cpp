@@ -261,6 +261,15 @@ public:
         }
         // The wind as a nuisance in the detector's residual covariance (scale; 0 = per-channel variance only).
         cfg.gains.fdi.wind_nuisance = declare_parameter<double>("fdi_wind_nuisance", cfg.gains.fdi.wind_nuisance);
+        cfg.gains.fdi.aero_nuisance = declare_parameter<double>("fdi_aero_nuisance", cfg.gains.fdi.aero_nuisance);
+        // Timing uncertainty between measurement and model [s], a nuisance along the model wrench's rate.
+        cfg.gains.fdi.latency_sigma = declare_parameter<double>("fdi_latency_sigma", cfg.gains.fdi.latency_sigma);
+        // The sensor's filters on the measured path [Hz, two first-order stages; <= 0 none]: sensor_combined's
+        // specific force is not low-passed; xyz_derivative is low-passed at PX4's IMU_DGYRO_CUTOFF (30 Hz default).
+        cfg.gains.fdi.meas_f_hz = declare_parameter<double>("fdi_meas_f_hz", cfg.gains.fdi.meas_f_hz);
+        cfg.gains.fdi.meas_m_hz = declare_parameter<double>("fdi_meas_m_hz", cfg.gains.fdi.meas_m_hz);
+        // The elevator/rudder decision-cost factor on the isolation margin instead of the threshold.
+        cfg.gains.fdi.factor_on_isolation = declare_parameter<bool>("fdi_factor_on_isolation", cfg.gains.fdi.factor_on_isolation);
         // Design effectiveness of the classical increment: the increment is divided by it, so the loop gain is
         // (true / model effectiveness) / eff_theta. Sized to centre the effectiveness uncertainty set in the
         // increment's stable gain interval (RULE8). 1 = the model's own effectiveness.

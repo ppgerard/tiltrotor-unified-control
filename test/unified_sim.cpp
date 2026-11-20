@@ -115,18 +115,20 @@ struct Options {
     std::string fault;   // plant-side faults, see parseFaults()
     double ffdi = -1.0;  // tell the controller the true fault this long after it [s] (<0: never)
     double fwin = 1e9;   // score the fault over [t_fault, t_fault + fwin] only [s]
-    int fjoint = 0;      // fault mode plans jointly (gains.fault_joint)
-    double freg = -1.0;  // gains.fault_rotor_reg override
-    double ftreg = -1.0; // gains.fault_tilt_reg override
-    int fparts = -1;     // gains.fault_parts override (ablation bitmask)
+    int fslip = 1;       // gains.fault_sideslip
     int fgov = 1;        // the governor takes the survivable airspeed band after a fault
     int fyield = 1;      // ... and yields height below its floor (underspeed protection)
-    int fband = 1;       // gains.fault_tilt_band
+    int fband = 1;       // gains.fault_envelope
     int fprot = 1;       // governor envelope protection after a fault
     int fbl0 = 0;        // law=1: the baseline gets our fault-aware governor layer (band, yield, protection)
     int fdi = 0;         // our law detects and isolates the fault itself (fault_detector.h)
-    double fdi_thr = -1, fdi_iso = -1, fdi_win = -1, frgmin = -1, fdi_sus = -1, fdi_wn = -1;
+    double fdi_thr = -1, fdi_iso = -1, fdi_win = -1, fenv_m = -1, fdi_sus = -1, fdi_wn = -1;
     int fdi_wad = -1;
+    double fdi_an = -1;   // gains.fdi.aero_nuisance
+    double fdi_lat = -1;  // gains.fdi.latency_sigma [s]
+    int fenv_trim = -1;   // gains.fault_envelope_trim (-1: the default)
+    int fjam = 0;         // 1: a jam overrides the plant actuator's command (physical), 0: its state (earlier test bed)
+    int fdi_fiso = -1;    // gains.fdi.factor_on_isolation
     std::string imudump;   // the 100 Hz measurement stream as the controller sees it (noise fitting)
 };
 
@@ -173,10 +175,7 @@ Options parse(int argc, char **argv) {
         else if (k == "fault") { o.fault = v; }
         else if (k == "ffdi") { o.ffdi = std::stod(v); }
         else if (k == "fwin") { o.fwin = std::stod(v); }
-        else if (k == "fjoint") { o.fjoint = std::stoi(v); }
-        else if (k == "freg") { o.freg = std::stod(v); }
-        else if (k == "ftreg") { o.ftreg = std::stod(v); }
-        else if (k == "fparts") { o.fparts = std::stoi(v); }
+        else if (k == "fslip") { o.fslip = std::stoi(v); }
         else if (k == "fgov") { o.fgov = std::stoi(v); }
         else if (k == "fyield") { o.fyield = std::stoi(v); }
         else if (k == "fband") { o.fband = std::stoi(v); }
@@ -189,7 +188,12 @@ Options parse(int argc, char **argv) {
         else if (k == "fdi_sus") { o.fdi_sus = std::stod(v); }
         else if (k == "fdi_wn") { o.fdi_wn = std::stod(v); }
         else if (k == "fdi_wad") { o.fdi_wad = std::stoi(v); }
-        else if (k == "frgmin") { o.frgmin = std::stod(v); }
+        else if (k == "fdi_an") { o.fdi_an = std::stod(v); }
+        else if (k == "fdi_lat") { o.fdi_lat = std::stod(v); }
+        else if (k == "fenv_trim") { o.fenv_trim = std::stoi(v); }
+        else if (k == "fjam") { o.fjam = std::stoi(v); }
+        else if (k == "fdi_fiso") { o.fdi_fiso = std::stoi(v); }
+        else if (k == "fenv_m") { o.fenv_m = std::stod(v); }
         else if (k == "imudump") { o.imudump = v; }
         else if (k == "cdax") { o.cdax = std::stod(v); }
         else if (k == "ail_coupled") { o.ail_coupled = std::stoi(v); }
@@ -472,6 +476,10 @@ struct Plant {
     std::normal_distribution<double> N{0.0, 1.0};
     Eigen::Vector2d tilt_rate = Eigen::Vector2d::Zero();
     std::vector<std::pair<int, double>> stuck;   // actuator index, frozen value
+    // A jam overrides the actuator's COMMAND, so a runaway reaches its value through the servo's dynamics (600 deg/s
+    // for the tilts), as on the aircraft and in Gazebo; false (the earlier test bed) writes the value into the state at
+    // once, which for a nacelle hard-over makes a ~1500 rad/s tilt rate and an unphysical gyroscopic impulse.
+    bool jam_on_command = false;
 
     Vec3 wind() const {
         Vec3 u(1, 0, 0);
@@ -482,8 +490,14 @@ struct Plant {
 
     void step(const Act &cmd, double dt) {
         const Act x_prev = x;
-        x = dyn.step(x, cmd, dt);
-        for (const auto &f : stuck) { x(f.first) = f.second; }
+        if (jam_on_command) {
+            Act c = cmd;
+            for (const auto &f : stuck) { c(f.first) = f.second; }
+            x = dyn.step(x, c, dt);
+        } else {
+            x = dyn.step(x, cmd, dt);
+            for (const auto &f : stuck) { x(f.first) = f.second; }
+        }
         tilt_rate = Eigen::Vector2d((x(CHI0) - x_prev(CHI0)) / dt, (x(CHI1) - x_prev(CHI1)) / dt);
         // Turbulence.
         const double airspeed = std::max((v - wind()).norm(), 3.0);
@@ -530,6 +544,7 @@ int main(int argc, char **argv) {
     const double dt_sim = 0.001, dt_ctl = 0.01;
 
     Plant P;
+    P.jam_on_command = o.fjam != 0;
     P.m = perturbedPlant(o.plant_seed, &P.dyn, o.cdax);
     P.rng.seed(o.seed);
     P.p = Vec3(0, 0, 30);
@@ -548,18 +563,19 @@ int main(int argc, char **argv) {
     cfg.gains.eff_theta_fixed = g_theta;
     cfg.gains.lockin = g_lockin != 0;
     cfg.gains.lockin_lag = g_llag != 0;
-    cfg.gains.fault_joint = o.fjoint != 0;
-    if (o.freg >= 0.0) { cfg.gains.fault_rotor_reg = o.freg; }
-    if (o.ftreg >= 0.0) { cfg.gains.fault_tilt_reg = o.ftreg; }
-    if (o.fparts >= 0) { cfg.gains.fault_parts = o.fparts; }
-    cfg.gains.fault_tilt_band = o.fband != 0;
+    cfg.gains.fault_sideslip = o.fslip != 0;
+    cfg.gains.fault_envelope = o.fband != 0;
+    if (o.fenv_m > 0) { cfg.gains.envelope.m_tol = o.fenv_m; }
     cfg.gains.fdi_enable = o.fdi != 0;
-    if (o.frgmin >= 0) { cfg.gains.fault_roll_gamma_min = o.frgmin * M_PI / 180.0; }
     if (o.fdi_thr > 0) { cfg.gains.fdi.threshold = o.fdi_thr; cfg.gains.fdi.suspect = 0.25 * o.fdi_thr; }
     if (o.fdi_iso > 0) { cfg.gains.fdi.isolation = o.fdi_iso; }
     if (o.fdi_sus > 0) { cfg.gains.fdi.suspect = o.fdi_sus; }
     if (o.fdi_wn >= 0) { cfg.gains.fdi.wind_nuisance = o.fdi_wn; }
     if (o.fdi_wad >= 0) { cfg.gains.fdi.wind_airdata = o.fdi_wad != 0; }
+    if (o.fdi_an >= 0) { cfg.gains.fdi.aero_nuisance = o.fdi_an; }
+    if (o.fdi_lat >= 0) { cfg.gains.fdi.latency_sigma = o.fdi_lat; }
+    if (o.fenv_trim >= 0) { cfg.gains.fault_envelope_trim = o.fenv_trim != 0; }
+    if (o.fdi_fiso >= 0) { cfg.gains.fdi.factor_on_isolation = o.fdi_fiso != 0; }
     if (o.fdi_win > 0) { cfg.gains.fdi.window = o.fdi_win; }
     cfg.gains.dither_amp *= g_dith;
     if (g_ltau > 0) { cfg.gains.lockin_tau = g_ltau; }
@@ -775,7 +791,7 @@ int main(int argc, char **argv) {
     std::uniform_real_distribution<double> U(0.004, 0.013);
     int k_odo = 7;   // odometry phase: 3 ms after the control tick
     Vec3 gyro_prev = Vec3::Zero(), wdot_f = Vec3::Zero(), wdot_f2 = Vec3::Zero();
-    const double a30 = 1.0 - std::exp(-dt_sim * 2 * M_PI * 30.0);
+    const double a30 = 1.0 - std::exp(-dt_sim * 2 * M_PI * (std::getenv("USIM_WDOT_HZ") ? std::atof(std::getenv("USIM_WDOT_HZ")) : 30.0));   // test only: the gyro-derivative filter
 
     FILE *csv = o.csv.empty() ? nullptr : std::fopen(o.csv.c_str(), "w");
     FILE *imu = o.imudump.empty() ? nullptr : std::fopen(o.imudump.c_str(), "w");
@@ -840,6 +856,16 @@ int main(int argc, char **argv) {
                 std::printf("  trim t=%.2f ok=%d fres=%.2f mres=%.3f chi=%.0f/%.0f w=%.0f/%.0f/%.0f slip=%.1f\n", t, tr.ok ? 1 : 0,
                             tr.fres, tr.mres, tr.z(3) * 57.3, tr.z(4) * 57.3, tr.z(0), tr.z(1), tr.z(2), tr.z(10) * 57.3);
             }
+            if (std::getenv("USIM_FAULT_TRACE")) {   // test only: what the faulted aircraft and the sector do
+                const auto &dg = C.diagnostics();
+                const auto &cd = C.configDiagnostics();
+                const Vec3 eu = unified::ConfigSolver::euler(P.q.toRotationMatrix());
+                std::printf("  trace t=%.2f V %.1f z %.1f roll %.0f pitch %.0f chi %.0f/%.0f w %.0f/%.0f/%.0f band %.0f..%.0f "
+                            "Fp dir %.0f |Fp| %.1f infeas %.1f floor %.1f\n", t, (P.v - P.wind()).norm(), P.p.z(),
+                            eu(0) * 57.3, eu(1) * 57.3, P.x(3) * 57.3, P.x(4) * 57.3, P.x(0), P.x(1), P.x(2),
+                            dg.tilt_band(0) * 57.3, dg.tilt_band(1) * 57.3, std::atan2(cd.F_p.x(), cd.F_p.z()) * 57.3,
+                            cd.F_p.norm(), cd.F_infeasible.norm(), C.faultAirspeedFloor());
+            }
         }
         P.step(cmd_hist.front(), dt_sim);
         // PX4-style angular acceleration: differentiate the gyro, 2x 30 Hz low-pass.
@@ -898,8 +924,10 @@ int main(int argc, char **argv) {
                         cfg.gains.fault_map_vmax, ms.c_str(), C.faultAirspeedFloor(), C.faultAirspeedCeiling(), t);
         }
         const double t_dbg = std::getenv("USIM_FDI_T0") ? std::atof(std::getenv("USIM_FDI_T0")) : t_fault;   // debug window start
-        if (o.fdi && o.law != 1 && std::getenv("USIM_FDI_DEBUG") && t > t_dbg - 0.2 && t < t_dbg + 3.0 && static_cast<int>(t * 10) != fdi_dbg_last) {
-            fdi_dbg_last = static_cast<int>(t * 10);
+        const bool fine = std::getenv("USIM_FDI_FINE") != nullptr;   // every control cycle over [t0 - 0.03, t0 + 0.15]
+        if (o.fdi && o.law != 1 && std::getenv("USIM_FDI_DEBUG") && t > t_dbg - (fine ? 0.03 : 0.2) && t < t_dbg + (fine ? 0.15 : 3.0) &&
+            (fine ? static_cast<int>(t * 100) != fdi_dbg_last : static_cast<int>(t * 10) != fdi_dbg_last)) {
+            fdi_dbg_last = fine ? static_cast<int>(t * 100) : static_cast<int>(t * 10);
             const auto &D = C.faultDetector();
             std::printf("  fdi t=%.2f best %s onset %.2f n %zu |", t, unified::FaultDetector::name(D.best()).c_str(), D.onset(), D.windowSamples());
             for (int h = 0; h < unified::FaultDetector::kH; ++h) { std::printf(" %.0f/%.2f", D.stats()[h], D.thetas()[h]); }
@@ -1103,6 +1131,7 @@ int main(int argc, char **argv) {
     if (failed) { std::printf("  failed at t=%.1f\n", fail_t); }
     if (o.fdi && o.law != 1) {
         std::printf("  FDI max statistic before the fault: %.0f (%s)\n", fdi_pre_max, unified::FaultDetector::name(fdi_pre_h).c_str());
+        std::printf("  FDI truncated tests: %d\n", C.faultDetector().truncations());
     }
     if (!faults.empty()) {
         const double t_win_end = std::min(t_fault + o.fwin, t_infeasible);

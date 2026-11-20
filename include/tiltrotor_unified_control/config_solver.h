@@ -193,7 +193,7 @@ public:
     // After a fault the trim may need sideslip (asymmetric thrust balanced by the
     // fin): price sideslip against this target, and the actual sideslip rather
     // than zero (no coordinated pricing).
-    void setSideslipTarget(double beta, bool fault) { beta_target_ = beta; fault_ = fault; }
+    void setSideslipTarget(double beta) { beta_target_ = beta; }
     // Actuator limits narrower than the model's (a frozen actuator has lo = hi);
     // used by the joint solve.
     void setActuatorLimits(const Act &lo, const Act &hi) { lim_lo_ = lo; lim_hi_ = hi; lim_set_ = true; }
@@ -309,7 +309,7 @@ public:
         const double vb = std::min(V, v_ref_);
         const double b = std::min(1.0, (vb / cfg_.beta_speed) * (vb / cfg_.beta_speed));
         w_beta_ = cfg_.w_beta * b;
-        coord_ = (cfg_.coordinated_pricing && !fault_) ? b : 0.0;
+        coord_ = cfg_.coordinated_pricing ? b : 0.0;
         const double lv = std::clamp(V / cfg_.level_speed, 0.0, 1.0);
         const double lw = cfg_.level_on_plan ? std::clamp(vb / cfg_.level_speed, 0.0, 1.0) : lv;
         w_level_ = cfg_.w_level_hover + (cfg_.w_level - cfg_.w_level_hover) * lw;
@@ -786,7 +786,6 @@ private:
     double beta_target_ = 0.0;   // fault mode only
     Act lim_lo_ = Act::Zero(), lim_hi_ = Act::Zero();
     bool lim_set_ = false;
-    bool fault_ = false;
     double band_back_ = std::nan(""), band_fwd_ = std::nan("");
     // Violation of the forward bound on the propulsive direction (0 when there is none).
     double fwdViolation(const Vec3 &Fp) const {
