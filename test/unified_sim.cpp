@@ -127,7 +127,8 @@ struct Options {
     double fdi_an = -1;   // gains.fdi.aero_nuisance
     double fdi_lat = -1;  // gains.fdi.latency_sigma [s]
     int fenv_trim = -1;   // gains.fault_envelope_trim (-1: the default)
-    int fjam = 0;         // 1: a jam overrides the plant actuator's command (physical), 0: its state (earlier test bed)
+    int fjam = 1;         // 1: a jam overrides the plant actuator's command (physical, the default since 20 Nov),
+                          // 0: its state (the earlier test bed: an instantaneous jump, unphysical for a hard-over)
     int fdi_fiso = -1;    // gains.fdi.factor_on_isolation
     int fdi_trend = -1;   // gains.fdi.baseline_trend
     int fdi_sb = -1;      // gains.fdi.scale_baseline
