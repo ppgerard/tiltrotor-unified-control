@@ -78,6 +78,19 @@ struct FaultDetectorConfig {
     double window = 0.4;          // candidate change times over the last `window` (also the refits' span) [s]
     double horizon = 3.0;         // a test's longest life before truncation [s]
     double baseline_tau = 3.0;    // baseline of the residual [s]
+    // The baseline as a local linear trend (level and slope, critically damped at 1 / baseline_tau) instead of a
+    // constant: a residual that DRIFTS (model mismatch changing with the flight condition, as through a conversion in
+    // Gazebo) is followed without lag and, while a test is open, extrapolated -- a drift is not a step. false: the
+    // constant baseline (bit-exact).
+    bool baseline_trend = false;
+    // The baseline as c + K phi: c the constant (baseline_tau), phi the model's own AERODYNAMIC and ROTOR wrenches
+    // through the measured path, K a scale per axis on each (two per axis), fitted over scale_tau on the high-passed
+    // residual against the high-passed phi, with a prior at zero. A model error that scales with the model's own wrench
+    // (an aerodynamic error growing with dynamic pressure through a conversion) is then followed as the flight condition
+    // changes, and attributed to no actuator. false: the constant baseline (bit-exact).
+    bool scale_baseline = false;
+    double scale_tau = 30.0;      // [s]
+    double scale_sigma_aero = 0.2, scale_sigma_rotor = 0.1;
     double var_tau = 20.0;        // running variance of the residual change [s]
     double var_floor_f = 0.05;    // variance floors: force [N^2], moment [(N m)^2]
     double var_floor_m = 0.0004;
@@ -171,7 +184,7 @@ public:
     bool update(const Vec6 &r_obs, const Act &x, const Vec3 &v_air_b, const Vec3 &omega, const Mat3 &R, double dt,
                 bool airborne, double a_f, double a_m) {
         t_ += dt;
-        if (!airborne) { init_ = false; filt_init_ = false; sync_init_ = false; clearEvidence(); return false; }
+        if (!airborne) { init_ = false; filt_init_ = false; sync_init_ = false; sb_init_ = false; clearEvidence(); return false; }
         auto pack = [&R](const Wrench &w) { Vec6 v; v << R * w.F, w.M; return v; };
         const Vec6 w0 = pack(totalWrench(m_, x, v_air_b, omega));
         // The measured path's sensor stages per cycle, and the residual with its model path synchronised: the
@@ -184,13 +197,28 @@ public:
         lpf(ms1_, w0, sf, sm); lpf(ms2_, ms1_, sf, sm); lpf(mso_, ms2_, a_f, a_m); lpf(mo_, w0, a_f, a_m);
         const Vec6 w_rate = (mso_ - mso_prev) / dt;   // the residual's model path's rate (timing nuisance)
         const Vec6 r = r_obs + mo_ - mso_;
+        // the model's aerodynamic and rotor wrenches through the measured path (the scale baseline's basis)
+        Vec6 phiA = Vec6::Zero(), phiR = Vec6::Zero();
+        if (cfg_.scale_baseline) {
+            const RotorStates rs0 = rotorStates(m_, x, v_air_b, omega);
+            const Vec6 wa = pack(aeroWrench(m_, x, v_air_b, omega, rs0)), wr = pack(propulsionWrench(m_, rs0));
+            if (!sb_init_) {
+                sa1_ = sa2_ = saf_ = saLP_ = wa; sr1_ = sr2_ = srf_ = srLP_ = wr; rLP_ = r; sb_init_ = true;
+                if (!sb_fit_) { for (int ch = 0; ch < 6; ++ch) { sbL_[ch].setZero(); sbE_[ch].setZero(); } sb_fit_ = true; }
+            }
+            lpf(sa1_, wa, sf, sm); lpf(sa2_, sa1_, sf, sm); lpf(saf_, sa2_, a_f, a_m);
+            lpf(sr1_, wr, sf, sm); lpf(sr2_, sr1_, sf, sm); lpf(srf_, sr2_, a_f, a_m);
+            phiA = saf_; phiR = srf_;
+        }
         if (!init_) { base_ = r; init_ = true; }
         Sample smp;
-        smp.r = r;
         Shapes3 lraw;
         ShapesQ sraw;
-        const Vec6 dr = r - base_;
+        if (cfg_.baseline_trend) { base_ += base_rate_ * dt; }   // the trend's prediction (also while a test is open)
+        const Vec6 sbp = cfg_.scale_baseline ? Vec6(ka_.cwiseProduct(phiA) + kr_.cwiseProduct(phiR)) : Vec6::Zero();
+        const Vec6 dr = r - base_ - sbp;
         last_dr_ = dr;
+        smp.r = r - sbp;   // the residual without the scaled part (the truncation absorbs the rest into the constant)
         // raw shapes at the current state
         for (int i = 0; i < 3; ++i) {
             VehicleModel mi = m_;
@@ -244,7 +272,7 @@ public:
         const size_t n_win = static_cast<size_t>(std::max(1.0, std::round(cfg_.window / dt)));
         {
             Candidate c;
-            c.tau = t_; c.base = base_;
+            c.tau = t_; c.base = base_; c.rate = base_rate_; c.ka = ka_; c.kr = kr_;
             for (Path *pp : {&c.l, &c.l1, &c.l2, &c.lm}) { for (auto &v : *pp) { v.setZero(); } }
             for (PathQ *pp : {&c.sq, &c.sq1, &c.sq2, &c.sqm}) { for (auto &a : *pp) { for (auto &v : a) { v.setZero(); } } }
             cand_.push_back(std::move(c));
@@ -260,7 +288,8 @@ public:
             for (int k = 0; k < 5; ++k) {
                 for (int q = 0; q < kQ; ++q) { step(c.sq1[k][q], c.sq2[k][q], c.sq[k][q], c.sqm[k][q], sraw[k][q]); }
             }
-            c.e.add(evidence(W * (r - c.base), W, c.l, c.sq));
+            const Vec6 cb = c.base + c.rate * (t_ - c.tau) + c.ka.cwiseProduct(phiA) + c.kr.cwiseProduct(phiR);
+            c.e.add(evidence(W * (r - cb), W, c.l, c.sq));
             evaluate(c.e);
             c.stat = best_stat_;
         };
@@ -291,7 +320,32 @@ public:
         recent_.push_back(std::move(smp));
         while (recent_.size() > n_win) { recent_.pop_front(); }
         if (!testing_) {   // baseline and variance follow only while no test is open
-            base_ += (1.0 - std::exp(-dt / cfg_.baseline_tau)) * (r - base_);
+            if (cfg_.scale_baseline) {   // scales from the fast fluctuations, the constant from the rest
+                const double a3 = 1.0 - std::exp(-dt / cfg_.baseline_tau);
+                saLP_ += a3 * (phiA - saLP_); srLP_ += a3 * (phiR - srLP_); rLP_ += a3 * (r - rLP_);
+                const Vec6 rh = r - rLP_, ah = phiA - saLP_, rhh = phiR - srLP_;
+                const double lam = std::exp(-dt / cfg_.scale_tau);
+                for (int ch = 0; ch < 6; ++ch) {
+                    const Eigen::Vector2d ph(ah(ch), rhh(ch));
+                    const double w = 1.0 / std::max(var_(ch), 1e-9);
+                    sbL_[ch] = lam * sbL_[ch] + w * ph * ph.transpose();
+                    sbE_[ch] = lam * sbE_[ch] + w * ph * rh(ch);
+                    Eigen::Matrix2d L = sbL_[ch];
+                    L(0, 0) += 1.0 / (cfg_.scale_sigma_aero * cfg_.scale_sigma_aero);
+                    L(1, 1) += 1.0 / (cfg_.scale_sigma_rotor * cfg_.scale_sigma_rotor);
+                    const Eigen::Vector2d k = L.ldlt().solve(sbE_[ch]);
+                    ka_(ch) = std::clamp(k(0), -3.0 * cfg_.scale_sigma_aero, 3.0 * cfg_.scale_sigma_aero);
+                    kr_(ch) = std::clamp(k(1), -3.0 * cfg_.scale_sigma_rotor, 3.0 * cfg_.scale_sigma_rotor);
+                }
+                base_ += a3 * (r - ka_.cwiseProduct(phiA) - kr_.cwiseProduct(phiR) - base_);
+            } else if (cfg_.baseline_trend) {   // level and slope, critically damped
+                const double wn = 1.0 / cfg_.baseline_tau;
+                const Vec6 e = r - base_;
+                base_ += (2.0 * wn * dt) * e;
+                base_rate_ += (wn * wn * dt) * e;
+            } else {
+                base_ += (1.0 - std::exp(-dt / cfg_.baseline_tau)) * (r - base_);
+            }
             // a plain running mean until it has seen var_tau worth of samples, then exponential
             ++var_n_;
             const double av = std::max(1.0 / var_n_, 1.0 - std::exp(-dt / cfg_.var_tau));
@@ -387,6 +441,8 @@ private:
     using PathQ = ShapesQ;
     struct Candidate {
         double tau = 0.0, stat = 0.0;
+        Vec6 ka = Vec6::Zero(), kr = Vec6::Zero();   // the scale baseline's scales at tau
+        Vec6 rate = Vec6::Zero();   // the baseline's slope at tau
         Vec6 base = Vec6::Zero();
         Path l, l1, l2, lm;
         PathQ sq, sq1, sq2, sqm;
@@ -463,6 +519,12 @@ private:
     Candidate test_;               // the open test
     bool testing_ = false;
     Vec6 base_ = Vec6::Zero(), var_ = Vec6::Ones(), last_dr_ = Vec6::Zero(), correction_ = Vec6::Zero();
+    Vec6 base_rate_ = Vec6::Zero();
+    bool sb_init_ = false, sb_fit_ = false;
+    Vec6 sa1_ = Vec6::Zero(), sa2_ = Vec6::Zero(), saf_ = Vec6::Zero(), sr1_ = Vec6::Zero(), sr2_ = Vec6::Zero(), srf_ = Vec6::Zero();
+    Vec6 saLP_ = Vec6::Zero(), srLP_ = Vec6::Zero(), rLP_ = Vec6::Zero(), ka_ = Vec6::Zero(), kr_ = Vec6::Zero();
+    std::array<Eigen::Matrix2d, 6> sbL_{};
+    std::array<Eigen::Vector2d, 6> sbE_{};
     Mat3 wind_cov_ = Mat3::Zero();
     Shapes3 loss_f_;
     ShapesQ stuck_f_;

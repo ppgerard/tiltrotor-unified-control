@@ -270,6 +270,8 @@ public:
         cfg.gains.fdi.meas_m_hz = declare_parameter<double>("fdi_meas_m_hz", cfg.gains.fdi.meas_m_hz);
         // The elevator/rudder decision-cost factor on the isolation margin instead of the threshold.
         cfg.gains.fdi.factor_on_isolation = declare_parameter<bool>("fdi_factor_on_isolation", cfg.gains.fdi.factor_on_isolation);
+        // The baseline as a constant plus scales on the model's aerodynamic and rotor wrenches (fault_detector.h).
+        cfg.gains.fdi.scale_baseline = declare_parameter<bool>("fdi_scale_baseline", cfg.gains.fdi.scale_baseline);
         // Design effectiveness of the classical increment: the increment is divided by it, so the loop gain is
         // (true / model effectiveness) / eff_theta. Sized to centre the effectiveness uncertainty set in the
         // increment's stable gain interval (RULE8). 1 = the model's own effectiveness.
