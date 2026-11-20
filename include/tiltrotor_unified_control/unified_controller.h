@@ -319,6 +319,7 @@ public:
         solver_.configure(c.model, c.config);
         fdi_.configure(c.gains.fdi, c.model);
         fdi_.setLimits(alloc_.dynamics().lo, alloc_.dynamics().hi);
+        fdi_.setActuatorDynamics(alloc_.dynamics().tau_up, alloc_.dynamics().rate_max);
         headroom_.configure(c.headroom);
         sta_.k1 = c.gains.k1; sta_.k2 = c.gains.k2; sta_.k4 = c.gains.k4; sta_.beta = c.gains.beta;
         reset();
@@ -527,7 +528,10 @@ public:
             if (g.fdi.wind_nuisance > 0.0) {   // wind uncertainty: turbulence (last cycle's estimate) + the mean-wind estimate's
                 fdi_.setWindCovariance(diag_.gust_sigma + (g.fdi.wind_airdata ? air_.covariance() : Mat3::Zero()));
             }
-            if (fdi_.update(rr, x_act, v_air_b, omega_, R_, dt, !grounded_ && !contact_, af, at)) { fdi_pending_ = true; }
+            if (fdi_.update(rr, x_act, v_air_b, omega_, R_, dt, !grounded_ && !contact_, af, at)) {
+                // copied now: a refit later in this cycle re-arms the detector, which clears its result
+                fdi_pending_ = true; pending_ = fdi_.result(); pending_corr_ = fdi_.correction();
+            }
         }
         if (g.contact_mode) {
             contact_ = cmode_.update(g.contact, t_meas_lp_ - t_mod_lp_, ContactMode::hullClearance(g.contact, R_, h_ag_),
@@ -997,19 +1001,21 @@ public:
         }
         if (fdi_pending_) {   // a declared fault reconfigures the controller from the next cycle
             fdi_pending_ = false;
-            const FaultHypothesis h = fdi_.result();
-            declared_.push_back(h);
+            const FaultHypothesis h = pending_;
             // the observers' filtered model takes the declared fault at once (the residual and the disturbance
             // estimates then agree with the new model, instead of after the filters' time constants)
-            f_mod_lp_ += fdi_.correction().head<3>();
-            t_mod_lp_ += fdi_.correction().tail<3>();
+            if (h.kind == FaultHypothesis::kNone || h.act < 0) { return cmd; }
+            declared_.push_back(h);
+            f_mod_lp_ += pending_corr_.head<3>();
+            t_mod_lp_ += pending_corr_.tail<3>();
             refine_t_ = 0.0;   // every declaration reopens the refit of the declared losses
             if (h.kind == FaultHypothesis::kLoss) {
                 setRotorEffectiveness(h.act, h.value);
                 declared_keep_[h.act] = h.value;
-            } else {
-                setActuatorStuck(h.act, h.value);
-                if (h.act == AIL_L) { setActuatorStuck(AIL_R, -h.value); }
+            } else {   // the command is stuck at the value; the actuator is at the reported position on its way there
+                alloc_.jamActuator(h.act, h.value, h.position);
+                if (h.act == AIL_L) { alloc_.jamActuator(AIL_R, -h.value, -h.position); }
+                enterFaultMode();
             }
             fdi_.setModel(cfg_.model);
             fdi_.rearm();
@@ -1036,6 +1042,8 @@ private:
     PropulsiveEnvelope envelope_;   // propulsive sector of the faulted actuators
     FaultDetector fdi_;
     bool fdi_pending_ = false;
+    FaultHypothesis pending_;
+    FaultDetector::Vec6 pending_corr_ = FaultDetector::Vec6::Zero();
     double refine_t_ = -1.0;
     std::array<double, 3> declared_keep_{{1.0, 1.0, 1.0}};
     std::vector<std::pair<int, double>> revisions_;   // (rotor, keep) after each refit that changed it
