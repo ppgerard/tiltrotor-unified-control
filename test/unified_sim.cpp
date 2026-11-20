@@ -129,6 +129,7 @@ struct Options {
     int fenv_trim = -1;   // gains.fault_envelope_trim (-1: the default)
     int fjam = 0;         // 1: a jam overrides the plant actuator's command (physical), 0: its state (earlier test bed)
     int fdi_fiso = -1;    // gains.fdi.factor_on_isolation
+    int fdi_piso = -1;    // gains.fdi.param_isolation
     std::string imudump;   // the 100 Hz measurement stream as the controller sees it (noise fitting)
 };
 
@@ -193,6 +194,7 @@ Options parse(int argc, char **argv) {
         else if (k == "fenv_trim") { o.fenv_trim = std::stoi(v); }
         else if (k == "fjam") { o.fjam = std::stoi(v); }
         else if (k == "fdi_fiso") { o.fdi_fiso = std::stoi(v); }
+        else if (k == "fdi_piso") { o.fdi_piso = std::stoi(v); }
         else if (k == "fenv_m") { o.fenv_m = std::stod(v); }
         else if (k == "imudump") { o.imudump = v; }
         else if (k == "cdax") { o.cdax = std::stod(v); }
@@ -576,6 +578,7 @@ int main(int argc, char **argv) {
     if (o.fdi_lat >= 0) { cfg.gains.fdi.latency_sigma = o.fdi_lat; }
     if (o.fenv_trim >= 0) { cfg.gains.fault_envelope_trim = o.fenv_trim != 0; }
     if (o.fdi_fiso >= 0) { cfg.gains.fdi.factor_on_isolation = o.fdi_fiso != 0; }
+    if (o.fdi_piso >= 0) { cfg.gains.fdi.param_isolation = o.fdi_piso != 0; }
     if (o.fdi_win > 0) { cfg.gains.fdi.window = o.fdi_win; }
     cfg.gains.dither_amp *= g_dith;
     if (g_ltau > 0) { cfg.gains.lockin_tau = g_ltau; }

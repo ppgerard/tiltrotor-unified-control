@@ -66,6 +66,7 @@
 #include <array>
 #include <cmath>
 #include <deque>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -104,6 +105,12 @@ struct FaultDetectorConfig {
     // declaration is its CONFUSION with a weak front rotor at speed, which is what isolation measures; on the
     // threshold it left a well-isolated rudder jam undeclared, absorbed into the baseline, and misattributed later.
     bool factor_on_isolation = true;
+    // A declaration needs its PARAMETER isolated as well as its hypothesis: the fitted value must beat every value more
+    // than the resolution away by the isolation margin. A rate-limited runaway fits every jam value beyond the angle it
+    // has reached equally well until it stops, so its value is not identified before then; a seized servo is at once.
+    bool param_isolation = true;
+    double param_res_loss = 0.25;   // [1]
+    double param_res_jam = 0.15;    // [rad]
     // Threshold factor for a further fault within `second_hold` of a declaration (prior: two independent
     // actuator faults seconds apart are rare).
     double second_factor = 10.0;
@@ -186,7 +193,7 @@ public:
         // The rotors' gyroscopic torque for the MODELLED actuator motion: the observers' model leaves it out, the
         // measurement contains it (a nacelle slewing at the servo's 600 deg/s makes ~1 N m), so the detector takes
         // it out of its residual through the measured path.
-        if (!sync_init_) { x_prev_ = x; }
+        if (!sync_init_ || xprev_reset_) { x_prev_ = x; xprev_reset_ = false; }   // a reconfigured model state jumps: no rate
         const Eigen::Vector2d tr_model = (x.segment<2>(CHI0) - x_prev_.segment<2>(CHI0)) / dt;
         const Vec3 g_model = gyroscopicTorque(m_, x, tr_model, omega);
         Vec6 g6; g6 << Vec3::Zero(), g_model;
@@ -338,6 +345,7 @@ public:
                            ((t_ - t_declared_ < cfg_.second_hold) ? cfg_.second_factor : 1.0);
         const double iso = (cfg_.factor_on_isolation ? fh : 1.0) * cfg_.isolation * cfg_.threshold;
         if (!plausible || best_stat_ < thr || best_stat_ - second_stat_ < iso) { return false; }
+        if (cfg_.param_isolation && pmargin_[ib] < iso) { return false; }   // the size is not identified yet
         result_.kind = (ib < 3) ? FaultHypothesis::kLoss : FaultHypothesis::kStuck;
         result_.act = actuatorOf(ib);
         result_.value = (ib < 3) ? (1.0 - theta_[ib] > 0.15 ? 1.0 - theta_[ib] : 0.0) : theta_[ib];
@@ -365,6 +373,7 @@ public:
     // After the controller has been told: look for a further fault against the updated model. The baseline is
     // KEPT: what the corrected model still leaves unexplained must stay visible.
     void rearm() {
+        xprev_reset_ = true;   // the controller has just reset the modelled actuator state
         if (declared_h_ >= 0) { exclude(declared_h_); }
         result_ = FaultHypothesis(); filt_init_ = false; clearEvidence();
     }
@@ -476,6 +485,20 @@ private:
                 }
                 L = s.yy - Jmin;
             }
+            // the parameter's margin: the evidence lost by moving it a resolution away
+            double pm = 0.0;
+            if (excluded_[h]) {
+            } else if (h < 3) {
+                pm = s.gg[h] * cfg_.param_res_loss * cfg_.param_res_loss;
+            } else {
+                const auto &J = s.ee[h - 3];
+                const double Jmin = s.yy - L;
+                pm = std::numeric_limits<double>::infinity();
+                for (int q = 0; q < kQ; ++q) {
+                    if (std::abs(gridValue(actuatorOf(h), q) - th) >= cfg_.param_res_jam) { pm = std::min(pm, J[q] - Jmin); }
+                }
+            }
+            pmargin_[h] = pm;
             stats_[h] = L; theta_[h] = th;
             if (L > best_stat_) { second_stat_ = best_stat_; best_stat_ = L; best_ = h; }
             else if (L > second_stat_) { second_stat_ = L; }
@@ -509,11 +532,12 @@ private:
     Vec6 ms1_ = Vec6::Zero(), ms2_ = Vec6::Zero(), mso_ = Vec6::Zero(), mo_ = Vec6::Zero();   // synchronised model paths
     Vec6 g1_ = Vec6::Zero(), g2_ = Vec6::Zero(), gso_ = Vec6::Zero();   // the modelled gyroscopic torque, measured path
     Act x_prev_ = Act::Zero();
+    bool xprev_reset_ = false;
     double t_ = 0.0, best_stat_ = 0.0, second_stat_ = 0.0;
     double t_declared_ = -1e9, decl_lag_ = 0.0;
     long var_n_ = 0;
     int best_ = -1, declared_h_ = -1, truncations_ = 0;
-    std::array<double, kH> stats_{}, theta_{};
+    std::array<double, kH> stats_{}, theta_{}, pmargin_{};
     std::array<bool, kH> excluded_{};
     Act lo_ = Act::Constant(-1.0), hi_ = Act::Constant(1.0);
     Act act_tau_ = Act::Constant(0.03), act_rate_ = Act::Constant(1e9);
