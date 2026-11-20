@@ -530,6 +530,9 @@ public:
         if (g.fdi_enable) {   // the unclamped residuals, in the frames the observers filter them in
             FaultDetector::Vec6 rr;
             rr << F_d, t_meas_lp_ - t_mod_lp_;
+            if (g.fdi.wind_nuisance > 0.0) {   // wind uncertainty: turbulence (last cycle's estimate) + the mean-wind estimate's
+                fdi_.setWindCovariance(diag_.gust_sigma + (g.fdi.wind_airdata ? air_.covariance() : Mat3::Zero()));
+            }
             if (fdi_.update(rr, x_act, v_air_b, omega_, R_, dt, !grounded_ && !contact_, af, at)) { fdi_pending_ = true; }
         }
         if (g.contact_mode) {

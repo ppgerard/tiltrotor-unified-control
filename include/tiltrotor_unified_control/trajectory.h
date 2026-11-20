@@ -121,6 +121,12 @@ public:
     // ---- The test library -------------------------------------------------
     // Every scenario starts in a hover at `start`, heading +x.
     //
+    // Duration of the takeoff prefix scenario() puts before the scenario itself [s] (0 without a takeoff).
+    static double takeoffPrefix(double takeoff_alt, double climb_rate) {
+        if (takeoff_alt <= 0.0) { return 0.0; }
+        const double ramp = 4.0;
+        return 2.0 + ramp + std::max(0.0, (takeoff_alt - climb_rate * ramp) / climb_rate) + ramp + 3.0;
+    }
     // takeoff_alt > 0 (SITL): climb vertically from `start` (on the pad) to
     // start + takeoff_alt first, at climb_rate, smoothly; the scenario follows.
     static EnvelopeTrajectory scenario(const std::string &name, const Eigen::Vector3d &start,

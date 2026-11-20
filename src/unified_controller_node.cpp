@@ -164,6 +164,9 @@ public:
         // the offline simulator), or after the first airborne cycle (fault_inject_scenario_clock false).
         parseFaultInjection(declare_parameter<std::string>("fault_inject", ""));
         inject_clock_scenario_ = declare_parameter<bool>("fault_inject_scenario_clock", true);
+        // TEST ONLY: an oracle detector -- the controller (ours or the baseline) is TOLD each injected fault this
+        // long after it strikes [s]; < 0: never (it must find it itself, or fly passively).
+        inject_tell_ = declare_parameter<double>("fault_inject_tell", -1.0);
         burst_t1_ = declare_parameter<double>("burst_t1", 0.0);
         burst_t2_ = declare_parameter<double>("burst_t2", 0.0);
         burst_dur_ = declare_parameter<double>("burst_dur", 1.5);
@@ -251,6 +254,8 @@ public:
         cfg.gains.fdi_enable = declare_parameter<bool>("fdi_enable", false);
         cfg.gains.fdi.threshold = declare_parameter<double>("fdi_threshold", cfg.gains.fdi.threshold);
         cfg.gains.fdi.suspect = 0.25 * cfg.gains.fdi.threshold;
+        // The wind as a nuisance in the detector's residual covariance (scale; 0 = per-channel variance only).
+        cfg.gains.fdi.wind_nuisance = declare_parameter<double>("fdi_wind_nuisance", cfg.gains.fdi.wind_nuisance);
         // Design effectiveness of the classical increment: the increment is divided by it, so the loop gain is
         // (true / model effectiveness) / eff_theta. Sized to centre the effectiveness uncertainty set in the
         // increment's stable gain interval (RULE8). 1 = the model's own effectiveness.
@@ -392,7 +397,10 @@ public:
         if (!inject_.empty()) {   // fault injection times on the scenario clock when the trajectory node gives it
             ref_info_sub_ = create_subscription<std_msgs::msg::Float64MultiArray>(
                 "/unified/reference_info", 10, [this](std_msgs::msg::Float64MultiArray::SharedPtr m) {
-                    if (m->data.size() > 1) { t_scenario_ = m->data[1]; }
+                    // the trajectory node's clock includes its takeoff prefix (info[8]); the injection times are
+                    // on the scenario's own clock, as offline (a "30 s" fault struck 4 s into cruise_turns_c, at
+                    // 3 m/s, without this)
+                    if (m->data.size() > 8) { t_scenario_ = m->data[1] - m->data[8]; }
                 });
         }
         if (oracle_wind_) {
@@ -662,6 +670,7 @@ private:
                 w.clear();
             }
         }
+        tellInjected();
         if (law_ == 1) {
             baseline_.setState(p_, v_, R_, omega_);
             baseline_.setImu(a_spf_, omega_dot_, accel_fresh_);
@@ -693,7 +702,28 @@ private:
         f_ext_pub_->publish(fe);
     }
 
-    struct Injection { bool loss = false; int act = -1; double t = 0.0, value = 0.0; bool has_value = false, on = false; };
+    struct Injection { bool loss = false; int act = -1; double t = 0.0, value = 0.0; bool has_value = false, on = false;
+                       double t_on = 0.0; bool told = false; };
+    double inject_tell_ = -1.0;
+    // The oracle: tell the controller each injected fault inject_tell_ seconds after it struck.
+    void tellInjected() {
+        if (inject_tell_ < 0.0) { return; }
+        for (auto &in : inject_) {
+            if (!in.on || in.told || now().seconds() - in.t_on < inject_tell_) { continue; }
+            in.told = true;
+            if (law_ == 1) {
+                if (in.loss) { baseline_.setRotorEffectiveness(in.act, in.value); }
+                else { baseline_.setActuatorStuck(in.act, in.value);
+                       if (in.act == unified::AIL_L) { baseline_.setActuatorStuck(unified::AIL_R, -in.value); } }
+            } else {
+                if (in.loss) { controller_.setRotorEffectiveness(in.act, in.value); }
+                else { controller_.setActuatorStuck(in.act, in.value);
+                       if (in.act == unified::AIL_L) { controller_.setActuatorStuck(unified::AIL_R, -in.value); } }
+            }
+            RCLCPP_WARN(get_logger(), "TEST: oracle told the controller: %s on actuator %d (%.3f)",
+                        in.loss ? "loss" : "stuck", in.act, in.value);
+        }
+    }
     std::vector<Injection> inject_;
     double t_airborne_ = -1.0;
     bool inject_clock_scenario_ = true;
@@ -732,6 +762,7 @@ private:
             if (t < in.t) { continue; }
             if (!in.on) {
                 in.on = true;
+                in.t_on = now().seconds();
                 if (!in.loss && !in.has_value) { in.value = last_pub_(in.act); in.has_value = true; }
                 RCLCPP_WARN(get_logger(), "TEST: fault ON at %.2f s (%s clock): %s on actuator %d (%.3f)", t,
                             (inject_clock_scenario_ && t_scenario_ >= 0.0) ? "scenario" : "airborne",

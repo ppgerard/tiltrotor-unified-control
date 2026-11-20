@@ -125,7 +125,8 @@ struct Options {
     int fprot = 1;       // governor envelope protection after a fault
     int fbl0 = 0;        // law=1: the baseline gets our fault-aware governor layer (band, yield, protection)
     int fdi = 0;         // our law detects and isolates the fault itself (fault_detector.h)
-    double fdi_thr = -1, fdi_iso = -1, fdi_win = -1, frgmin = -1, fdi_sus = -1;
+    double fdi_thr = -1, fdi_iso = -1, fdi_win = -1, frgmin = -1, fdi_sus = -1, fdi_wn = -1;
+    int fdi_wad = -1;
     std::string imudump;   // the 100 Hz measurement stream as the controller sees it (noise fitting)
 };
 
@@ -186,6 +187,8 @@ Options parse(int argc, char **argv) {
         else if (k == "fdi_iso") { o.fdi_iso = std::stod(v); }
         else if (k == "fdi_win") { o.fdi_win = std::stod(v); }
         else if (k == "fdi_sus") { o.fdi_sus = std::stod(v); }
+        else if (k == "fdi_wn") { o.fdi_wn = std::stod(v); }
+        else if (k == "fdi_wad") { o.fdi_wad = std::stoi(v); }
         else if (k == "frgmin") { o.frgmin = std::stod(v); }
         else if (k == "imudump") { o.imudump = v; }
         else if (k == "cdax") { o.cdax = std::stod(v); }
@@ -555,6 +558,8 @@ int main(int argc, char **argv) {
     if (o.fdi_thr > 0) { cfg.gains.fdi.threshold = o.fdi_thr; cfg.gains.fdi.suspect = 0.25 * o.fdi_thr; }
     if (o.fdi_iso > 0) { cfg.gains.fdi.isolation = o.fdi_iso; }
     if (o.fdi_sus > 0) { cfg.gains.fdi.suspect = o.fdi_sus; }
+    if (o.fdi_wn >= 0) { cfg.gains.fdi.wind_nuisance = o.fdi_wn; }
+    if (o.fdi_wad >= 0) { cfg.gains.fdi.wind_airdata = o.fdi_wad != 0; }
     if (o.fdi_win > 0) { cfg.gains.fdi.window = o.fdi_win; }
     cfg.gains.dither_amp *= g_dith;
     if (g_ltau > 0) { cfg.gains.lockin_tau = g_ltau; }
@@ -892,14 +897,15 @@ int main(int argc, char **argv) {
             std::printf("  fault map 0..%.0f m/s: %s  floor %.1f m/s, ceiling %.1f m/s (t=%.2f s)\n",
                         cfg.gains.fault_map_vmax, ms.c_str(), C.faultAirspeedFloor(), C.faultAirspeedCeiling(), t);
         }
-        if (o.fdi && o.law != 1 && std::getenv("USIM_FDI_DEBUG") && t > t_fault - 0.2 && t < t_fault + 3.0 && static_cast<int>(t * 10) != fdi_dbg_last) {
+        const double t_dbg = std::getenv("USIM_FDI_T0") ? std::atof(std::getenv("USIM_FDI_T0")) : t_fault;   // debug window start
+        if (o.fdi && o.law != 1 && std::getenv("USIM_FDI_DEBUG") && t > t_dbg - 0.2 && t < t_dbg + 3.0 && static_cast<int>(t * 10) != fdi_dbg_last) {
             fdi_dbg_last = static_cast<int>(t * 10);
             const auto &D = C.faultDetector();
             std::printf("  fdi t=%.2f best %s onset %.2f n %zu |", t, unified::FaultDetector::name(D.best()).c_str(), D.onset(), D.windowSamples());
             for (int h = 0; h < unified::FaultDetector::kH; ++h) { std::printf(" %.0f/%.2f", D.stats()[h], D.thetas()[h]); }
             std::printf(" | model w0 %.0f chi %.2f %.2f, plant w0 %.0f chi %.2f %.2f\n", C.allocator().stateSeen()(0), C.allocator().stateSeen()(3), C.allocator().stateSeen()(4), P.x(0), P.x(3), P.x(4));
         }
-        if (o.fdi && o.law != 1 && std::getenv("USIM_FDI_DUMP") && static_cast<int>(t * 5) != fdi_dump_last && t > t_fault && t < t_fault + 3.0) {
+        if (o.fdi && o.law != 1 && std::getenv("USIM_FDI_DUMP") && static_cast<int>(t * 5) != fdi_dump_last && t > t_dbg && t < t_dbg + 3.0) {
             fdi_dump_last = static_cast<int>(t * 5);
             const auto &D = C.faultDetector();
             const auto dr = D.lastResidual(), v = D.variance();
@@ -918,9 +924,9 @@ int main(int argc, char **argv) {
             }
             while (fdi_reported < C.declaredFaults().size()) {
                 const auto &h = C.declaredFaults()[fdi_reported++];
-                std::printf("  FDI declared %s act %d value %.3f stat %.0f at t=%.2f s (%.2f s after the fault)\n",
+                std::printf("  FDI declared %s act %d value %.3f stat %.0f at t=%.2f s (%.2f s after the fault, %.2f s after the onset)\n",
                             h.kind == unified::FaultHypothesis::kLoss ? "loss" : "stuck", h.act, h.value, h.stat, t,
-                            t - t_fault);
+                            t - t_fault, C.faultDetector().declarationLag());
             }
         }
         if (o.fgov && o.law == 1 && o.fbl0 && B.band().ready()) {   // baseline given our fault-aware L0
@@ -964,7 +970,7 @@ int main(int argc, char **argv) {
             const Vec3 s = P.turb_sigma;
             C.setGustOverride(true, Eigen::Matrix3d(s.cwiseProduct(s).asDiagonal()));
         }
-        if (o.true_wind) { C.setWindOverride(true, P.wind()); }
+        if (o.true_wind) { C.setWindOverride(true, o.true_wind == 2 ? Vec3(P.wind_mean) : Vec3(P.wind())); }   // 2: the mean wind only
         const auto tc0 = std::chrono::steady_clock::now();
         cmd = (o.law == 1) ? B.update() : C.update();
         const double tc_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc0).count();

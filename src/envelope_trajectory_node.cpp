@@ -116,8 +116,10 @@ private:
         m.time_from_start = rclcpp::Duration::from_seconds(t);
         pub_->publish(m);
         std_msgs::msg::Float64MultiArray info;
+        // 8: the takeoff prefix's duration, so scenario time = t - info[8] (fault injection uses it)
         info.data = {now().seconds(), t, static_cast<double>(r.segment), r.speed, traj_.duration(), gov_.kappa(),
-                     gov_.heightYield(), gov_.protecting() ? 1.0 : 0.0};
+                     gov_.heightYield(), gov_.protecting() ? 1.0 : 0.0,
+                     unified::EnvelopeTrajectory::takeoffPrefix(takeoff_alt_, climb_rate_)};
         seg_pub_->publish(info);
         if (t > traj_.duration() + 1.0 && !done_reported_) {
             RCLCPP_INFO(get_logger(), "Scenario complete.");

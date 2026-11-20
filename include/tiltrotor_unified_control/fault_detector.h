@@ -26,8 +26,11 @@
 //
 // dr is the residual minus a slow baseline (wind, model error), frozen while a
 // fault is suspected and KEPT across a declaration, so whatever the corrected
-// model still leaves unexplained stays visible. Whitening is per channel by a
-// running variance of dr, updated only while nothing is suspected. ROS-free.
+// model still leaves unexplained stays visible. Whitening is by a running
+// variance of dr, updated only while nothing is suspected, plus the wind treated
+// as a nuisance: the controller's wind uncertainty mapped into the residual
+// through the model's wind sensitivity at each sample's state (no pitot, so the
+// wind is an unmeasured input whose effect grows with airspeed). ROS-free.
 
 #include <algorithm>
 #include <array>
@@ -35,6 +38,9 @@
 #include <deque>
 #include <string>
 #include <utility>
+#include <vector>
+
+#include <Eigen/Dense>
 
 #include "tiltrotor_unified_control/vehicle_model.h"
 
@@ -71,7 +77,8 @@ struct FaultDetectorConfig {
     // A further fault right after a declaration needs more evidence: two simultaneous actuator faults are rare,
     // while the upset the first one caused leaves residuals a wrong second hypothesis can fit (a tail-rotor
     // loss followed 0.4 s later by a "front-rotor loss" that was not there).
-    double second_factor = 3.0;
+    double second_factor = 10.0;   // = decisive: in Gazebo the upset after a front-rotor loss at cruise passed 3x and
+                                   // declared the healthy partner rotor lost 1.1 s later
     double second_hold = 5.0;     // [s]
     // Evidence each hypothesis needs, as a factor on the threshold: a missed elevator or rudder jam costs
     // nothing (flown passively, neither ever departed), a wrong declaration does (at speed a rudder jam and a
@@ -85,6 +92,23 @@ struct FaultDetectorConfig {
     // After a declaration the observers' filters still hold the pre-reconfiguration mismatch for a few time
     // constants; it fitted a spurious aileron jam 0.1 s after a nacelle hard-over. No decision for this long.
     double blank = 0.5;           // [s]
+    // Wind as a nuisance. Without a pitot the wind is an unmeasured input: turbulence, and the air-data estimate
+    // re-converging after a hover, move the residual along the model's wind sensitivity J_w, by an amount that
+    // grows with airspeed -- in hover almost nothing, so a variance learned there is far too tight at speed
+    // (fault-free offline flights with the 25 m takeoff prefix: 14/64 false declarations with the estimated
+    // wind, 0/64 when the controller was handed the true instantaneous wind). The residual covariance of each
+    // sample is taken as diag(var) + k J_w Sigma_w J_w^T, Sigma_w the wind uncertainty the controller hands in
+    // (setWindCovariance). A soft decoupling: residual changes the wind alone explains carry little evidence,
+    // in proportion to how much the wind can move them at that airspeed. 0: off.
+    // Rejected on the way, both measured on the same sets: re-anchoring the baseline after a suspicion of more
+    // than 1-2 s (real faults are often suspected that long before they can be isolated: a nacelle hard-over
+    // has a median 1.1 s, p90 3.1 s, and the nacelle hard-over departures rose 10 -> 12-20); requiring the best
+    // hypothesis to leave only noise (real declarations leave as much unexplained as the false ones). k = 1:
+    // false declarations 14/64 -> 0/64 (prefix flights), wrong first declarations 13 -> 1 and departures 91 -> 91
+    // over the 756-run fault matrix, departures 55 -> 41 on the 12 perturbed plants.
+    double wind_nuisance = 1.0;   // k
+    double wind_fd = 0.5;         // finite-difference step for J_w [m/s]
+    bool wind_airdata = true;     // Sigma_w includes the air-data mean-wind covariance (read by the controller)
 };
 
 struct FaultHypothesis {
@@ -97,6 +121,7 @@ struct FaultHypothesis {
 class FaultDetector {
 public:
     using Vec6 = Eigen::Matrix<double, 6, 1>;
+    using Mat6 = Eigen::Matrix<double, 6, 6>;
     static constexpr int kH = 3 + 5;   // rotor losses w0..w2; stuck chi0, chi1, aileron channel, elevator, rudder
     static constexpr int kQ = 13;      // grid of stuck values over each actuator's travel
 
@@ -109,6 +134,14 @@ public:
         result_ = FaultHypothesis(); stats_.fill(0.0); theta_.fill(0.0);
         var_ << cfg_.var_floor_f, cfg_.var_floor_f, cfg_.var_floor_f, cfg_.var_floor_m, cfg_.var_floor_m, cfg_.var_floor_m;
         var_n_ = 0;
+    }
+    // The wind uncertainty (world axes, (m/s)^2) the nuisance term maps into the residual.
+    // Projected onto the positive semi-definite cone: the gust estimate is not always PSD, and an indefinite
+    // term broke the Cholesky factor (statistics of 1e10 on fault-free flights).
+    void setWindCovariance(const Mat3 &S) {
+        const Eigen::SelfAdjointEigenSolver<Mat3> es(0.5 * (S + S.transpose()));
+        if (es.info() != Eigen::Success || !es.eigenvalues().allFinite()) { wind_cov_.setZero(); return; }
+        wind_cov_ = es.eigenvectors() * es.eigenvalues().cwiseMax(0.0).asDiagonal() * es.eigenvectors().transpose();
     }
     void exclude(int h) { if (h >= 0 && h < kH) { excluded_[h] = true; } }
     static std::string name(int h) {
@@ -162,6 +195,15 @@ public:
         for (int k = 0; k < 5; ++k) { for (int q = 0; q < kQ; ++q) { lpf(stuck_f_[k][q], stuck_raw[k][q]); } }
         Sample s;
         s.dr = dr;
+        if (cfg_.wind_nuisance > 0.0) {   // J_w by central differences, the wind in world axes
+            Eigen::Matrix<double, 6, 3> J;
+            const double h = cfg_.wind_fd;
+            for (int j = 0; j < 3; ++j) {
+                const Vec3 dv = R.transpose() * Vec3::Unit(j) * h;   // a wind +h along world j lowers v_air by R^T e_j h
+                J.col(j) = (pack(totalWrench(m_, x, v_air_b - dv, omega)) - pack(totalWrench(m_, x, v_air_b + dv, omega))) / (2.0 * h);
+            }
+            s.nuis = cfg_.wind_nuisance * J * wind_cov_ * J.transpose();
+        }
         s.loss = loss_f_;
         s.stuck = stuck_f_;
         for (int k = 0; k < 5; ++k) { s.x[k] = x(actuatorOf(3 + k)); }
@@ -170,6 +212,7 @@ public:
         while (buf_.size() > n) { buf_.pop_front(); }
         // GLR per hypothesis, over the samples since the onset (at least 0.1 s) within the window
         const Vec6 wsc = var_.cwiseSqrt().cwiseInverse();
+        prepareWhitening();
         const size_t n_on = onset_ < 0.0 ? buf_.size()
                           : std::max<size_t>(static_cast<size_t>(std::round(0.1 / dt)),
                                              static_cast<size_t>(std::round((t_ - onset_) / dt)));
@@ -239,6 +282,7 @@ public:
             result_.act = actuatorOf(ib);
             result_.value = (ib < 3) ? (1.0 - theta_[ib] > 0.15 ? 1.0 - theta_[ib] : 0.0) : theta_[ib];
             result_.stat = best;
+            decl_lag_ = onset_ >= 0.0 ? t_ - onset_ : 0.0;
             declared_h_ = ib;
             t_declared_ = t_;
             return true;
@@ -256,9 +300,12 @@ public:
     // NaN until the window has refilled.
     double lossRefit(int rotor, double dt, double max_rel = 1.0) const {
         if (buf_.size() < static_cast<size_t>(std::round(cfg_.window / dt)) || rotor < 0 || rotor > 2) { return std::nan(""); }
+        prepareWhitening();
         return 1.0 - fit(rotor, buf_.size(), var_.cwiseSqrt().cwiseInverse(), 1.0 - max_rel).second;
     }
     const FaultHypothesis &result() const { return result_; }
+    // Time from the suspicion onset to the last declaration [s].
+    double declarationLag() const { return decl_lag_; }
     int best() const { return best_; }
     double bestStat() const { return best_stat_; }
     const std::array<double, kH> &stats() const { return stats_; }
@@ -281,10 +328,25 @@ public:
 private:
     struct Sample {
         Vec6 dr;
+        Mat6 nuis = Mat6::Zero();   // the wind's covariance in the residual (wind_nuisance)
         std::array<Vec6, 3> loss;
         std::array<std::array<Vec6, kQ>, 5> stuck;
         std::array<double, 5> x{};
     };
+    // Per-sample whitening when the wind nuisance is on: W_k = L_k^-1, L_k L_k^T = diag(var) + nuis_k.
+    void prepareWhitening() const {
+        if (cfg_.wind_nuisance <= 0.0) { return; }
+        wk_.resize(buf_.size());
+        for (size_t k = 0; k < buf_.size(); ++k) {
+            Mat6 S = buf_[k].nuis;
+            S.diagonal() += var_;
+            const Eigen::LLT<Mat6> llt(S);
+            wk_[k] = llt.matrixL().solve(Mat6::Identity());
+        }
+    }
+    Vec6 wh(size_t k, const Vec6 &v, const Vec6 &wsc) const {
+        return cfg_.wind_nuisance > 0.0 ? Vec6(wk_[k] * v) : Vec6(v.cwiseProduct(wsc));
+    }
     double gridValue(int j, int q) const {
         const double lo = std::max(lo_(j), -2.0), hi = std::min(hi_(j), 2.0);
         return lo + (hi - lo) * q / (kQ - 1);
@@ -298,12 +360,12 @@ private:
         const size_t n0 = buf_.size() > n_last ? buf_.size() - n_last : 0;
         const size_t n1 = buf_.size() > n_end ? buf_.size() - n_end : 0;
         double srr = 0.0;
-        for (size_t k = n0; k < n1; ++k) { srr += buf_[k].dr.cwiseProduct(wsc).squaredNorm(); }
+        for (size_t k = n0; k < n1; ++k) { srr += wh(k, buf_[k].dr, wsc).squaredNorm(); }
         if (h < 3) {   // dr = -th * s: least squares in th, th in [0, 1]
             double sgg = 0.0, sgy = 0.0;
             for (size_t k = n0; k < n1; ++k) {
-                const Vec6 g = buf_[k].loss[h].cwiseProduct(wsc);
-                sgg += g.squaredNorm(); sgy -= g.dot(buf_[k].dr.cwiseProduct(wsc));
+                const Vec6 g = wh(k, buf_[k].loss[h], wsc);
+                sgg += g.squaredNorm(); sgy -= g.dot(wh(k, buf_[k].dr, wsc));
             }
             if (sgg <= 1e-12) { return {0.0, 0.0}; }
             const double th = std::clamp(sgy / sgg, th_min, 1.0);
@@ -315,7 +377,7 @@ private:
         for (int q = 0; q < kQ; ++q) {
             double e = 0.0;
             for (size_t k = n0; k < n1; ++k) {
-                e += (buf_[k].dr - buf_[k].stuck[k5][q]).cwiseProduct(wsc).squaredNorm();
+                e += wh(k, buf_[k].dr - buf_[k].stuck[k5][q], wsc).squaredNorm();
             }
             J[q] = e;
         }
@@ -336,13 +398,15 @@ private:
     FaultDetectorConfig cfg_;
     VehicleModel m_;
     std::deque<Sample> buf_;
+    mutable std::vector<Mat6> wk_;   // per-sample whitening (recomputed before every use)
+    Mat3 wind_cov_ = Mat3::Zero();
     Vec6 base_ = Vec6::Zero(), var_ = Vec6::Ones();
     std::array<Vec6, 3> loss_f_;
     std::array<std::array<Vec6, kQ>, 5> stuck_f_;
     bool init_ = false, filt_init_ = false;
     double t_ = 0.0, held_ = 0.0, best_stat_ = 0.0, onset_ = -1.0;
     long var_n_ = 0;
-    double t_declared_ = -1e9;
+    double t_declared_ = -1e9, decl_lag_ = 0.0;
     bool consistent_ = false;
     int early_leader_ = -1;
     int last_best_ = -1, best_ = -1, declared_h_ = -1;
