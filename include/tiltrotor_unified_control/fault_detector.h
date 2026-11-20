@@ -109,7 +109,7 @@ struct FaultDetectorConfig {
     // than the resolution away by the isolation margin. A rate-limited runaway fits every jam value beyond the angle it
     // has reached equally well until it stops, so its value is not identified before then; a seized servo is at once.
     bool param_isolation = true;
-    double param_res_loss = 0.25;   // [1]
+    double param_res_loss = 0.0;    // [1] (0: losses exempt -- a loss size is identified with the loss and refined after)
     double param_res_jam = 0.15;    // [rad]
     // Threshold factor for a further fault within `second_hold` of a declaration (prior: two independent
     // actuator faults seconds apart are rare).
@@ -488,8 +488,9 @@ private:
             // the parameter's margin: the evidence lost by moving it a resolution away
             double pm = 0.0;
             if (excluded_[h]) {
-            } else if (h < 3) {
-                pm = s.gg[h] * cfg_.param_res_loss * cfg_.param_res_loss;
+            } else if (h < 3) {   // (res 0: a loss's size is identified with the loss, and refined after it is declared)
+                pm = cfg_.param_res_loss > 0.0 ? s.gg[h] * cfg_.param_res_loss * cfg_.param_res_loss
+                                               : std::numeric_limits<double>::infinity();
             } else {
                 const auto &J = s.ee[h - 3];
                 const double Jmin = s.yy - L;
