@@ -253,11 +253,11 @@ public:
         // reconfigures every layer. Off by default.
         cfg.gains.fdi_enable = declare_parameter<bool>("fdi_enable", false);
         cfg.gains.fdi.threshold = declare_parameter<double>("fdi_threshold", cfg.gains.fdi.threshold);
-        // Statistic above which the baseline freezes; default a quarter of the threshold. A calibration flight sets
-        // the threshold out of reach and keeps this at its flying value, so the statistic evolves as it would.
+        // Evidence that opens a test (baseline frozen while one is open); independent of the threshold, so a
+        // calibration flight (threshold out of reach) keeps the flying value and the statistic evolves as it would.
         {
-            const double sus = declare_parameter<double>("fdi_suspect", -1.0);
-            cfg.gains.fdi.suspect = sus > 0.0 ? sus : 0.25 * cfg.gains.fdi.threshold;
+            const double sus = declare_parameter<double>("fdi_suspect", cfg.gains.fdi.suspect);
+            if (sus > 0.0) { cfg.gains.fdi.suspect = sus; }
         }
         // The wind as a nuisance in the detector's residual covariance (scale; 0 = per-channel variance only).
         cfg.gains.fdi.wind_nuisance = declare_parameter<double>("fdi_wind_nuisance", cfg.gains.fdi.wind_nuisance);

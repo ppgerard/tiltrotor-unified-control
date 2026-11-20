@@ -88,7 +88,7 @@ struct FaultDetectorConfig {
     // reproduces it; its specific force is not low-passed.
     double meas_f_hz = 0.0;
     double meas_m_hz = 30.0;
-    double threshold = 1500.0;    // evidence against no fault, to declare
+    double threshold = 2900.0;    // evidence against no fault, to declare (1.5 x the largest fault-free statistic offline)
     double suspect = 375.0;       // evidence that opens a test (baseline and variance frozen while one is open)
     // Evidence margin over every other hypothesis, to declare, as a fraction of the threshold: both are in the same
     // evidence units, which a calibration on another plant rescales (the fault-free statistic, hence the threshold,
@@ -103,7 +103,7 @@ struct FaultDetectorConfig {
     // The factor scales the isolation margin instead of the threshold: the cost of a wrong elevator or rudder
     // declaration is its CONFUSION with a weak front rotor at speed, which is what isolation measures; on the
     // threshold it left a well-isolated rudder jam undeclared, absorbed into the baseline, and misattributed later.
-    bool factor_on_isolation = false;
+    bool factor_on_isolation = true;
     // Threshold factor for a further fault within `second_hold` of a declaration (prior: two independent
     // actuator faults seconds apart are rare).
     double second_factor = 10.0;
@@ -119,7 +119,7 @@ struct FaultDetectorConfig {
     // the delay model's accuracy, so a fast-changing wrench leaves an error of its rate times that offset; rank one
     // along the rate of the synchronised model path (0: off) [s].
     double latency_sigma = 0.005;
-    double aero_nuisance = 0.0;   // k
+    double aero_nuisance = 1.0;   // k
     double sigma_cla = 0.10;      // [1]
     double sigma_stall = 2.0 * M_PI / 180.0;   // [rad]
 };
