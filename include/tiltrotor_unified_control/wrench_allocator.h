@@ -121,6 +121,8 @@ public:
                    double closure_tau) {
         model_ = model;
         dyn_ = dyn;
+        phys_ = dyn;
+        jam_mask_ = 0;
         dt_ = dt;
         closure_ = 1.0 - std::exp(-dt / std::max(closure_tau, 1e-3));
         for (int i = 0; i < kNumAct; ++i) {
@@ -145,6 +147,16 @@ public:
         x_(i) = v; cmd_(i) = v; x_des_(i) = v; x_seen_(i) = v;
         for (auto &c : cmd_hist_) { c(i) = v; }
         for (auto &s : seen_hist_) { s(i) = v; }
+    }
+    // An actuator whose COMMAND is stuck at c, its position now p: the planning view (dynamics()) sees it at c, as for
+    // a frozen actuator, while the modelled state goes on from p to c through the actuator's own dynamics (a
+    // runaway to c takes the servo's travel time; a seized servo is p = c).
+    void jamActuator(int i, double c, double p) {
+        dyn_.lo(i) = dyn_.hi(i) = c;
+        jam_mask_ |= (1u << i); jam_cmd_(i) = c;
+        x_(i) = p; cmd_(i) = c; x_des_(i) = p; x_seen_(i) = p;
+        for (auto &h : cmd_hist_) { h(i) = c; }
+        for (auto &h : seen_hist_) { h(i) = p; }
     }
     void setPreferred(const Act &pref) { pref_ = pref; }
     void reset(const Act &x0) { x_ = x0; cmd_ = x0; x_des_ = x0; x_seen_ = x0; cmd_hist_.clear(); seen_hist_.clear(); }
@@ -189,6 +201,15 @@ public:
             }
             x_des_.head<3>() = x_des_.head<3>().cwiseMax(lo_eff_.head<3>());
         }
+        // Solve bounds: the planning limits, except that an actuator with a stuck command can only be where its
+        // dynamics take it this cycle.
+        hi_eff_ = dyn_.hi;
+        if (jam_mask_) {
+            const Act pred = phys_.step(x_, jam_cmd_, dt_);
+            for (int i = 0; i < kNumAct; ++i) {
+                if (jam_mask_ & (1u << i)) { lo_eff_(i) = hi_eff_(i) = x_des_(i) = pred(i); }
+            }
+        }
         double cost = costAt(x_des_, tgt, v_air_b, omega_b);
         for (int it = 0; it < weights_.iterations; ++it) {
             const Vec6 w0 = totalWrench(model_, x_des_, v_air_b, omega_b).vec();
@@ -230,7 +251,7 @@ public:
             Act lo, hi;
             for (int i = 0; i < kNumAct; ++i) {
                 lo(i) = (lo_eff_(i) - x_des_(i)) / scale_(i);
-                hi(i) = (dyn_.hi(i) - x_des_(i)) / scale_(i);
+                hi(i) = (hi_eff_(i) - x_des_(i)) / scale_(i);
                 // trust region: no single iteration moves far from where the
                 // linearisation holds
                 lo(i) = std::max(lo(i), -kTrust);
@@ -247,7 +268,7 @@ public:
             bool improved = false;
             for (int ls = 0; ls < 5; ++ls) {
                 Act xn = x_des_ + step * dxs.cwiseProduct(scale_);
-                xn = xn.cwiseMax(lo_eff_).cwiseMin(dyn_.hi);
+                xn = xn.cwiseMax(lo_eff_).cwiseMin(hi_eff_);
                 const double cn = costAt(xn, tgt, v_air_b, omega_b);
                 if (cn < cost) { x_des_ = xn; cost = cn; improved = true; break; }
                 step *= 0.5;
@@ -285,17 +306,18 @@ public:
             cmd_(i) = std::clamp(x_(i) + dx / a, dyn_.lo(i), dyn_.hi(i));
         }
         if (cpl && weights_.invert_dynamics) { cmd_(AIL_R) = -cmd_(AIL_L); }
+        for (int i = 0; i < kNumAct; ++i) { if (jam_mask_ & (1u << i)) { cmd_(i) = jam_cmd_(i); } }
         // A wrench the solution cannot reach is saturation too (anti-windup).
         const Vec6 res = tgt - totalWrench(model_, x_des_, v_air_b, omega_b).vec();
         if (std::abs(res(2)) > weights_.fz_sat) { saturated_ = true; sat_mask_ |= (1 << 10); }
         if (res.segment<3>(3).cwiseAbs().maxCoeff() > 0.15) { saturated_ = true; sat_mask_ |= (1 << 11); }
         residual_ = res;
-        x_ = dyn_.step(x_, cmd_, dt_);
+        x_ = phys_.step(x_, cmd_, dt_);   // physical limits: a stuck command's actuator travels
         if (act_delay_ > 0.0) {
             cmd_hist_.push_back(cmd_);
             const size_t nd = static_cast<size_t>(std::lround(act_delay_ / dt_)) + 1;
             while (cmd_hist_.size() > nd) { cmd_hist_.pop_front(); }
-            x_seen_ = dyn_.step(x_seen_, cmd_hist_.front(), dt_);
+            x_seen_ = phys_.step(x_seen_, cmd_hist_.front(), dt_);
         } else {
             x_seen_ = x_;
         }
@@ -359,6 +381,9 @@ private:
     Act pref_ = Act::Zero();
     Act x_ = Act::Zero();
     Act x_seen_ = Act::Zero();
+    ActuatorDynamics phys_;          // physical limits (dyn_ is the planning view, collapsed for jams)
+    unsigned jam_mask_ = 0;
+    Act jam_cmd_ = Act::Zero(), hi_eff_ = Act::Zero();
     std::deque<Act> cmd_hist_;
     static constexpr size_t kSeenHist = 16;
     std::deque<Act> seen_hist_;

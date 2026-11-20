@@ -319,6 +319,7 @@ public:
         solver_.configure(c.model, c.config);
         fdi_.configure(c.gains.fdi, c.model);
         fdi_.setLimits(alloc_.dynamics().lo, alloc_.dynamics().hi);
+        fdi_.setActuatorDynamics(alloc_.dynamics().tau_up, alloc_.dynamics().rate_max);
         headroom_.configure(c.headroom);
         sta_.k1 = c.gains.k1; sta_.k2 = c.gains.k2; sta_.k4 = c.gains.k4; sta_.beta = c.gains.beta;
         reset();
@@ -1011,9 +1012,10 @@ public:
             if (h.kind == FaultHypothesis::kLoss) {
                 setRotorEffectiveness(h.act, h.value);
                 declared_keep_[h.act] = h.value;
-            } else {
-                setActuatorStuck(h.act, h.value);
-                if (h.act == AIL_L) { setActuatorStuck(AIL_R, -h.value); }
+            } else {   // the command is stuck at the value; the actuator is at the reported position on its way there
+                alloc_.jamActuator(h.act, h.value, h.position);
+                if (h.act == AIL_L) { alloc_.jamActuator(AIL_R, -h.value, -h.position); }
+                enterFaultMode();
             }
             fdi_.setModel(cfg_.model);
             fdi_.rearm();

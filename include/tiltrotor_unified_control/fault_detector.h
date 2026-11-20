@@ -14,7 +14,8 @@
 // Hypotheses. An actuator fault that starts at tau changes dr by the response
 // of the SAME filters as the residual's to a wrench that appears at tau:
 //   rotor i keeps 1 - th of its thrust:  dr = -th * LPF_tau(W(x) - W(x, rotor i off))   (linear in th)
-//   actuator j is stuck at c:            dr = LPF_tau(W(x, x_j = c) - W(x))             (c on a grid)
+//   actuator j's command is stuck at c: dr = LPF_tau(W(x, x_j = p_c) - W(x)),  p_c following the servo from
+//                                         x_j(tau) to c (a seized servo: c = x_j(tau)); c on a grid
 // LPF_tau is the measured path's dynamics started from zero at tau -- the
 // sensor's own filters (the angular acceleration is a filtered derivative of the
 // gyro), then the observer's filter: a step response, not the filters' steady
@@ -65,6 +66,7 @@
 #include <array>
 #include <cmath>
 #include <deque>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -116,6 +118,12 @@ struct FaultDetectorConfig {
     // declaration is its CONFUSION with a weak front rotor at speed, which is what isolation measures; on the
     // threshold it left a well-isolated rudder jam undeclared, absorbed into the baseline, and misattributed later.
     bool factor_on_isolation = true;
+    // A declaration needs its PARAMETER isolated as well as its hypothesis: the fitted value must beat every value more
+    // than the resolution away by the isolation margin. A rate-limited runaway fits every jam value beyond the angle it
+    // has reached equally well until it stops, so its value is not identified before then; a seized servo is at once.
+    bool param_isolation = true;
+    double param_res_loss = 0.0;    // [1] (0: losses exempt -- a loss size is identified with the loss and refined after)
+    double param_res_jam = 0.15;    // [rad]
     // Threshold factor for a further fault within `second_hold` of a declaration (prior: two independent
     // actuator faults seconds apart are rare).
     double second_factor = 10.0;
@@ -140,6 +148,7 @@ struct FaultHypothesis {
     enum Kind { kNone = 0, kLoss, kStuck } kind = kNone;
     int act = -1;
     double value = 0.0;           // loss: remaining fraction; stuck: the value [rad]
+    double position = 0.0;        // stuck: where the actuator is now, on its way to the value [rad]
     double stat = 0.0;
 };
 
@@ -154,6 +163,8 @@ public:
     void setModel(const VehicleModel &m) { m_ = m; }
     // The actuators' travel (the stuck-value grid spans it).
     void setLimits(const Act &lo, const Act &hi) { lo_ = lo; hi_ = hi; }
+    // The actuators' dynamics: a jam is a stuck COMMAND, the position following the servo from where it was.
+    void setActuatorDynamics(const Act &tau, const Act &rate) { act_tau_ = tau; act_rate_ = rate; }
     void reset() {
         init_ = false; t_ = 0.0; filt_init_ = false; clearEvidence();
         result_ = FaultHypothesis(); stats_.fill(0.0); theta_.fill(0.0);
@@ -192,11 +203,19 @@ public:
         // sensor's; the difference is a lag error in every fast manoeuvre, which would read as evidence.
         const double sf = cfg_.meas_f_hz > 0.0 ? 1.0 - std::exp(-dt * 2.0 * M_PI * cfg_.meas_f_hz) : 1.0;
         const double sm = cfg_.meas_m_hz > 0.0 ? 1.0 - std::exp(-dt * 2.0 * M_PI * cfg_.meas_m_hz) : 1.0;
-        if (!sync_init_) { ms1_ = ms2_ = mso_ = mo_ = w0; sync_init_ = true; }
+        // The rotors' gyroscopic torque for the MODELLED actuator motion: the observers' model leaves it out, the
+        // measurement contains it (a nacelle slewing at the servo's 600 deg/s makes ~1 N m), so the detector takes
+        // it out of its residual through the measured path.
+        if (!sync_init_ || xprev_reset_) { x_prev_ = x; xprev_reset_ = false; }   // a reconfigured model state jumps: no rate
+        const Eigen::Vector2d tr_model = (x.segment<2>(CHI0) - x_prev_.segment<2>(CHI0)) / dt;
+        const Vec3 g_model = gyroscopicTorque(m_, x, tr_model, omega);
+        Vec6 g6; g6 << Vec3::Zero(), g_model;
+        if (!sync_init_) { ms1_ = ms2_ = mso_ = mo_ = w0; g1_ = g2_ = gso_ = g6; sync_init_ = true; }
         const Vec6 mso_prev = mso_;
         lpf(ms1_, w0, sf, sm); lpf(ms2_, ms1_, sf, sm); lpf(mso_, ms2_, a_f, a_m); lpf(mo_, w0, a_f, a_m);
+        lpf(g1_, g6, sf, sm); lpf(g2_, g1_, sf, sm); lpf(gso_, g2_, a_f, a_m);
         const Vec6 w_rate = (mso_ - mso_prev) / dt;   // the residual's model path's rate (timing nuisance)
-        const Vec6 r = r_obs + mo_ - mso_;
+        const Vec6 r = r_obs + mo_ - mso_ - gso_;
         // the model's aerodynamic and rotor wrenches through the measured path (the scale baseline's basis)
         Vec6 phiA = Vec6::Zero(), phiR = Vec6::Zero();
         if (cfg_.scale_baseline) {
@@ -286,8 +305,24 @@ public:
             };
             for (int i = 0; i < 3; ++i) { step(c.l1[i], c.l2[i], c.l[i], c.lm[i], lraw[i]); }
             for (int k = 0; k < 5; ++k) {
-                for (int q = 0; q < kQ; ++q) { step(c.sq1[k][q], c.sq2[k][q], c.sq[k][q], c.sqm[k][q], sraw[k][q]); }
+                const int j = actuatorOf(3 + k);
+                const double a = 1.0 - std::exp(-dt / std::max(act_tau_(j), 1e-3)), rmax = act_rate_(j) * dt;
+                for (int q = 0; q < kQ; ++q) {
+                    // the actuator's position under a command stuck at this grid value, from where it was at tau
+                    double &pq = c.pos[k][q];
+                    if (c.n_adv == 0) { pq = x(j); }
+                    const double p_old = pq;
+                    pq += std::clamp(a * (gridValue(j, q) - pq), -rmax, rmax);
+                    Vec6 raw = interpolate(sraw[k], k, pq);
+                    if (j == CHI0 || j == CHI1) {   // the stuck nacelle's own gyroscopic torque replaces the model's
+                        Act xg = x; xg(j) = pq;
+                        Eigen::Vector2d trg = tr_model; trg(j - CHI0) = (pq - p_old) / dt;
+                        raw.tail<3>() += gyroscopicTorque(m_, xg, trg, omega) - g_model;
+                    }
+                    step(c.sq1[k][q], c.sq2[k][q], c.sq[k][q], c.sqm[k][q], raw);
+                }
             }
+            ++c.n_adv;
             const Vec6 cb = c.base + c.rate * (t_ - c.tau) + c.ka.cwiseProduct(phiA) + c.kr.cwiseProduct(phiR);
             c.e.add(evidence(W * (r - cb), W, c.l, c.sq));
             evaluate(c.e);
@@ -317,6 +352,7 @@ public:
             }
         }
         if (!testing_) { evaluate(cand_.empty() ? Evidence() : cand_[bw < static_cast<int>(cand_.size()) ? bw : 0].e); }
+        x_prev_ = x;
         recent_.push_back(std::move(smp));
         while (recent_.size() > n_win) { recent_.pop_front(); }
         if (!testing_) {   // baseline and variance follow only while no test is open
@@ -363,10 +399,18 @@ public:
                            ((t_ - t_declared_ < cfg_.second_hold) ? cfg_.second_factor : 1.0);
         const double iso = (cfg_.factor_on_isolation ? fh : 1.0) * cfg_.isolation * cfg_.threshold;
         if (!plausible || best_stat_ < thr || best_stat_ - second_stat_ < iso) { return false; }
+        if (cfg_.param_isolation && pmargin_[ib] < iso) { return false; }   // the size is not identified yet
         result_.kind = (ib < 3) ? FaultHypothesis::kLoss : FaultHypothesis::kStuck;
         result_.act = actuatorOf(ib);
         result_.value = (ib < 3) ? (1.0 - theta_[ib] > 0.15 ? 1.0 - theta_[ib] : 0.0) : theta_[ib];
         result_.stat = best_stat_;
+        result_.position = result_.value;
+        if (ib >= 3) {   // the position at the fitted value, between the grid values' positions
+            const int j = actuatorOf(ib);
+            const double u = std::clamp((theta_[ib] - gridValue(j, 0)) / (gridValue(j, 1) - gridValue(j, 0)), 0.0, kQ - 1.0);
+            const int q0 = std::min(static_cast<int>(u), kQ - 2);
+            result_.position = (1.0 - (u - q0)) * test_.pos[ib - 3][q0] + (u - q0) * test_.pos[ib - 3][q0 + 1];
+        }
         const Candidate &cb = test_;
         // the declared fault through each path since its change time: the observers' model path gets the model
         // path's (correction()), this detector's synchronised copies get theirs
@@ -383,6 +427,7 @@ public:
     // After the controller has been told: look for a further fault against the updated model. The baseline is
     // KEPT: what the corrected model still leaves unexplained must stay visible.
     void rearm() {
+        xprev_reset_ = true;   // the controller has just reset the modelled actuator state
         if (declared_h_ >= 0) { exclude(declared_h_); }
         result_ = FaultHypothesis(); filt_init_ = false; clearEvidence();
     }
@@ -443,6 +488,8 @@ private:
         double tau = 0.0, stat = 0.0;
         Vec6 ka = Vec6::Zero(), kr = Vec6::Zero();   // the scale baseline's scales at tau
         Vec6 rate = Vec6::Zero();   // the baseline's slope at tau
+        int n_adv = 0;
+        std::array<std::array<double, kQ>, 5> pos{};   // the jammed actuator's position per hypothesis and grid value
         Vec6 base = Vec6::Zero();
         Path l, l1, l2, lm;
         PathQ sq, sq1, sq2, sqm;
@@ -494,6 +541,21 @@ private:
                 }
                 L = s.yy - Jmin;
             }
+            // the parameter's margin: the evidence lost by moving it a resolution away
+            double pm = 0.0;
+            if (excluded_[h]) {
+            } else if (h < 3) {   // (res 0: a loss's size is identified with the loss, and refined after it is declared)
+                pm = cfg_.param_res_loss > 0.0 ? s.gg[h] * cfg_.param_res_loss * cfg_.param_res_loss
+                                               : std::numeric_limits<double>::infinity();
+            } else {
+                const auto &J = s.ee[h - 3];
+                const double Jmin = s.yy - L;
+                pm = std::numeric_limits<double>::infinity();
+                for (int q = 0; q < kQ; ++q) {
+                    if (std::abs(gridValue(actuatorOf(h), q) - th) >= cfg_.param_res_jam) { pm = std::min(pm, J[q] - Jmin); }
+                }
+            }
+            pmargin_[h] = pm;
             stats_[h] = L; theta_[h] = th;
             if (L > best_stat_) { second_stat_ = best_stat_; best_stat_ = L; best_ = h; }
             else if (L > second_stat_) { second_stat_ = L; }
@@ -531,13 +593,17 @@ private:
     std::array<double, 5> x_{};
     bool init_ = false, filt_init_ = false, sync_init_ = false;
     Vec6 ms1_ = Vec6::Zero(), ms2_ = Vec6::Zero(), mso_ = Vec6::Zero(), mo_ = Vec6::Zero();   // synchronised model paths
+    Vec6 g1_ = Vec6::Zero(), g2_ = Vec6::Zero(), gso_ = Vec6::Zero();   // the modelled gyroscopic torque, measured path
+    Act x_prev_ = Act::Zero();
+    bool xprev_reset_ = false;
     double t_ = 0.0, best_stat_ = 0.0, second_stat_ = 0.0;
     double t_declared_ = -1e9, decl_lag_ = 0.0;
     long var_n_ = 0;
     int best_ = -1, declared_h_ = -1, truncations_ = 0;
-    std::array<double, kH> stats_{}, theta_{};
+    std::array<double, kH> stats_{}, theta_{}, pmargin_{};
     std::array<bool, kH> excluded_{};
     Act lo_ = Act::Constant(-1.0), hi_ = Act::Constant(1.0);
+    Act act_tau_ = Act::Constant(0.03), act_rate_ = Act::Constant(1e9);
     FaultHypothesis result_;
 };
 

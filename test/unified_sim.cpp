@@ -131,6 +131,8 @@ struct Options {
     int fdi_fiso = -1;    // gains.fdi.factor_on_isolation
     int fdi_trend = -1;   // gains.fdi.baseline_trend
     int fdi_sb = -1;      // gains.fdi.scale_baseline
+    int fdi_piso = -1;    // gains.fdi.param_isolation
+    double fdi_pres_loss = -1;   // gains.fdi.param_res_loss (0: losses exempt)
     std::string imudump;   // the 100 Hz measurement stream as the controller sees it (noise fitting)
 };
 
@@ -197,6 +199,8 @@ Options parse(int argc, char **argv) {
         else if (k == "fdi_fiso") { o.fdi_fiso = std::stoi(v); }
         else if (k == "fdi_trend") { o.fdi_trend = std::stoi(v); }
         else if (k == "fdi_sb") { o.fdi_sb = std::stoi(v); }
+        else if (k == "fdi_piso") { o.fdi_piso = std::stoi(v); }
+        else if (k == "fdi_pres_loss") { o.fdi_pres_loss = std::stod(v); }
         else if (k == "fenv_m") { o.fenv_m = std::stod(v); }
         else if (k == "imudump") { o.imudump = v; }
         else if (k == "cdax") { o.cdax = std::stod(v); }
@@ -582,6 +586,8 @@ int main(int argc, char **argv) {
     if (o.fdi_fiso >= 0) { cfg.gains.fdi.factor_on_isolation = o.fdi_fiso != 0; }
     if (o.fdi_trend >= 0) { cfg.gains.fdi.baseline_trend = o.fdi_trend != 0; }
     if (o.fdi_sb >= 0) { cfg.gains.fdi.scale_baseline = o.fdi_sb != 0; }
+    if (o.fdi_piso >= 0) { cfg.gains.fdi.param_isolation = o.fdi_piso != 0; }
+    if (o.fdi_pres_loss >= 0) { cfg.gains.fdi.param_res_loss = o.fdi_pres_loss; }
     if (o.fdi_win > 0) { cfg.gains.fdi.window = o.fdi_win; }
     cfg.gains.dither_amp *= g_dith;
     if (g_ltau > 0) { cfg.gains.lockin_tau = g_ltau; }
