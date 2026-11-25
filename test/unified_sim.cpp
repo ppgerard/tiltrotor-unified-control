@@ -128,6 +128,10 @@ struct Options {
     double fdi_an = -1;   // gains.fdi.aero_nuisance
     double fdi_lat = -1;  // gains.fdi.latency_sigma [s]
     double fdi_meas = -1.0;  // gains.fdi.meas_m_hz (-1: the default; 0: no sensor stages in the detector's model path)
+    int fdi_mn = -1;          // gains.fdi.model_nuisance (-1: the default)
+    double fdi_mns = 1.0;     // scale on every model-nuisance sigma
+    int fdi_mnk = -1;         // gains.fdi.sn_k_per_rotor (-1: the default)
+    int fdi_mnz = 0;          // test only: bit mask of model-nuisance parameters switched off (k km cla stall cda j0 slip cmq)
     int fenv_trim = -1;   // gains.fault_envelope_trim (-1: the default)
     long fbud = 0;        // gains.fault_eval_budget (model evaluations per cycle for the fault-mode trim work; 0 unbounded)
     int fjam = 1;         // 1: a jam overrides the plant actuator's command (physical, the default since 20 Nov),
@@ -200,6 +204,10 @@ Options parse(int argc, char **argv) {
         else if (k == "fdi_an") { o.fdi_an = std::stod(v); }
         else if (k == "fdi_lat") { o.fdi_lat = std::stod(v); }
         else if (k == "fdi_meas") { o.fdi_meas = std::stod(v); }
+        else if (k == "fdi_mn") { o.fdi_mn = std::stoi(v); }
+        else if (k == "fdi_mns") { o.fdi_mns = std::stod(v); }
+        else if (k == "fdi_mnk") { o.fdi_mnk = std::stoi(v); }
+        else if (k == "fdi_mnz") { o.fdi_mnz = std::stoi(v); }
         else if (k == "fenv_trim") { o.fenv_trim = std::stoi(v); }
         else if (k == "fbud") { o.fbud = std::stol(v); }
         else if (k == "fjam") { o.fjam = std::stoi(v); }
@@ -590,6 +598,17 @@ int main(int argc, char **argv) {
     if (o.fdi_an >= 0) { cfg.gains.fdi.aero_nuisance = o.fdi_an; }
     if (o.fdi_lat >= 0) { cfg.gains.fdi.latency_sigma = o.fdi_lat; }
     if (o.fdi_meas >= 0) { cfg.gains.fdi.meas_m_hz = o.fdi_meas; }
+    if (o.fdi_mn >= 0) { cfg.gains.fdi.model_nuisance = o.fdi_mn != 0; }
+    if (o.fdi_mnk >= 0) { cfg.gains.fdi.sn_k_per_rotor = o.fdi_mnk != 0; }
+    {
+        auto &f = cfg.gains.fdi;
+        double *sg[8] = {&f.sn_k, &f.sn_km, &f.sn_cla, &f.sn_stall, &f.sn_cda, &f.sn_j0, &f.sn_slip, &f.sn_cmq};
+        for (int b = 0; b < 8; ++b) { if (o.fdi_mnz & (1 << b)) { *sg[b] = 0.0; } }
+    }
+    if (o.fdi_mns != 1.0) {
+        auto &f = cfg.gains.fdi;
+        for (double *v : {&f.sn_k, &f.sn_km, &f.sn_cla, &f.sn_stall, &f.sn_cda, &f.sn_j0, &f.sn_slip, &f.sn_cmq}) { *v *= o.fdi_mns; }
+    }
     if (o.fenv_trim >= 0) { cfg.gains.fault_envelope_trim = o.fenv_trim != 0; }
     cfg.gains.fault_eval_budget = o.fbud;
     if (o.fdi_fiso >= 0) { cfg.gains.fdi.factor_on_isolation = o.fdi_fiso != 0; }

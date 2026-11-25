@@ -142,6 +142,29 @@ struct FaultDetectorConfig {
     double aero_nuisance = 1.0;   // k
     double sigma_cla = 0.10;      // [1]
     double sigma_stall = 2.0 * M_PI / 180.0;   // [rad]
+    // The model's error as a PERSISTENT nuisance: a GLR with nuisance parameters. Every hypothesis, and the no-fault
+    // one, also fits an error of each uncertain model parameter below, with a Gaussian prior of that sigma. The baseline
+    // has absorbed the model error up to a test's change time, so a parameter error explains only the residual's
+    // CHANGE since then -- through the change of that parameter's sensitivity as the flight condition moves -- while a
+    // fault is a step at the change time: the two stay separable even for the same rotor. The per-sample nuisances
+    // above treat an error as white; a model error is not, and accumulates in the test's sum regardless. Control-
+    // surface effectiveness is deliberately NOT a nuisance: a surface seized where it is IS its effectiveness going to
+    // zero after the change time, so it would cap that hypothesis' evidence. false: bit-exact without.
+    bool model_nuisance = false;
+    double sn_k = 0.10;                     // the rotors' thrust constant [relative]
+    // ... as ONE parameter for the three rotors (aircraft-level). Per rotor, it is collinear with that rotor's loss:
+    // after a loss the controller spins the rotor up, and "it gives less than modelled" times its thrust change since
+    // the change time explains the loss at a prior cost far below any threshold (measured: a tail-rotor loss in the
+    // conversion no longer declared, a cruise front-rotor loss declared 1.8 s late). A single-rotor fault cannot mimic
+    // the common parameter: the controller holds the total thrust.
+    bool sn_k_per_rotor = false;
+    double sn_km = 0.30;                    // the rotors' drag-torque constant [relative]
+    double sn_cla = 0.10;                   // the surfaces' lift slope [relative]
+    double sn_stall = 2.0 * M_PI / 180.0;   // the surfaces' stall angle [rad]
+    double sn_cda = 0.15;                   // the non-lifting drag areas [relative]
+    double sn_j0 = 0.15;                    // the rotors' advance ratio of zero thrust (inflow law) [relative]
+    double sn_slip = 0.30;                  // the slipstream's wake gain [relative]
+    double sn_cmq = 1.5e-3;                 // a pitching moment proportional to the dynamic pressure [N m/Pa]
 };
 
 struct FaultHypothesis {
@@ -158,6 +181,10 @@ public:
     using Mat6 = Eigen::Matrix<double, 6, 6>;
     static constexpr int kH = 3 + 5;   // rotor losses w0..w2; stuck chi0, chi1, aileron channel, elevator, rudder
     static constexpr int kQ = 13;      // grid of stuck values over each actuator's travel
+    static constexpr int kP = 10;      // model-nuisance parameters (model_nuisance)
+    using MatP = Eigen::Matrix<double, 6, kP>;
+    using MatPP = Eigen::Matrix<double, kP, kP>;
+    using VecP = Eigen::Matrix<double, kP, 1>;
 
     void configure(const FaultDetectorConfig &c, const VehicleModel &m) { cfg_ = c; setModel(m); reset(); }
     void setModel(const VehicleModel &m) { m_ = m; }
@@ -195,7 +222,7 @@ public:
     bool update(const Vec6 &r_obs, const Act &x, const Vec3 &v_air_b, const Vec3 &omega, const Mat3 &R, double dt,
                 bool airborne, double a_f, double a_m) {
         t_ += dt;
-        if (!airborne) { init_ = false; filt_init_ = false; sync_init_ = false; sb_init_ = false; clearEvidence(); return false; }
+        if (!airborne) { init_ = false; filt_init_ = false; sync_init_ = false; sb_init_ = false; nf_init_ = false; clearEvidence(); return false; }
         auto pack = [&R](const Wrench &w) { Vec6 v; v << R * w.F, w.M; return v; };
         const Vec6 w0 = pack(totalWrench(m_, x, v_air_b, omega));
         // The measured path's sensor stages per cycle, and the residual with its model path synchronised: the
@@ -216,6 +243,12 @@ public:
         lpf(g1_, g6, sf, sm); lpf(g2_, g1_, sf, sm); lpf(gso_, g2_, a_f, a_m);
         const Vec6 w_rate = (mso_ - mso_prev) / dt;   // the residual's model path's rate (timing nuisance)
         const Vec6 r = r_obs + mo_ - mso_ - gso_;
+        // the model-nuisance sensitivities through the measured path (a model error reaches the residual there)
+        if (cfg_.model_nuisance) {
+            const MatP Jn = nuisanceSensitivity(x, v_air_b, omega, R, pack);
+            if (!nf_init_) { nf1_ = nf2_ = nf_ = Jn; nb_ = Jn; nf_init_ = true; }
+            lpfP(nf1_, Jn, sf, sm); lpfP(nf2_, nf1_, sf, sm); lpfP(nf_, nf2_, a_f, a_m);
+        }
         // the model's aerodynamic and rotor wrenches through the measured path (the scale baseline's basis)
         Vec6 phiA = Vec6::Zero(), phiR = Vec6::Zero();
         if (cfg_.scale_baseline) {
@@ -229,7 +262,7 @@ public:
             lpf(sr1_, wr, sf, sm); lpf(sr2_, sr1_, sf, sm); lpf(srf_, sr2_, a_f, a_m);
             phiA = saf_; phiR = srf_;
         }
-        if (!init_) { base_ = r; init_ = true; }
+        if (!init_) { base_ = r; nb_ = nf_; init_ = true; }
         Sample smp;
         Shapes3 lraw;
         ShapesQ sraw;
@@ -238,6 +271,7 @@ public:
         const Vec6 dr = r - base_ - sbp;
         last_dr_ = dr;
         smp.r = r - sbp;   // the residual without the scaled part (the truncation absorbs the rest into the constant)
+        smp.nf = nf_;
         // raw shapes at the current state
         for (int i = 0; i < 3; ++i) {
             VehicleModel mi = m_;
@@ -291,7 +325,7 @@ public:
         const size_t n_win = static_cast<size_t>(std::max(1.0, std::round(cfg_.window / dt)));
         {
             Candidate c;
-            c.tau = t_; c.base = base_; c.rate = base_rate_; c.ka = ka_; c.kr = kr_;
+            c.tau = t_; c.base = base_; c.rate = base_rate_; c.ka = ka_; c.kr = kr_; c.nbase = nb_;
             for (Path *pp : {&c.l, &c.l1, &c.l2, &c.lm}) { for (auto &v : *pp) { v.setZero(); } }
             for (PathQ *pp : {&c.sq, &c.sq1, &c.sq2, &c.sqm}) { for (auto &a : *pp) { for (auto &v : a) { v.setZero(); } } }
             cand_.push_back(std::move(c));
@@ -324,7 +358,12 @@ public:
             }
             ++c.n_adv;
             const Vec6 cb = c.base + c.rate * (t_ - c.tau) + c.ka.cwiseProduct(phiA) + c.kr.cwiseProduct(phiR);
-            c.e.add(evidence(W * (r - cb), W, c.l, c.sq));
+            if (cfg_.model_nuisance) {
+                const MatP G = W * (nf_ - c.nbase);   // the parameters in units of their sigma: an identity prior
+                c.e.add(evidence(W * (r - cb), W, c.l, c.sq, &G));
+            } else {
+                c.e.add(evidence(W * (r - cb), W, c.l, c.sq));
+            }
             evaluate(c.e);
             c.stat = best_stat_;
         };
@@ -346,6 +385,11 @@ public:
                 Vec6 mean = Vec6::Zero();
                 for (const Sample &q : recent_) { mean += q.r; }
                 base_ = recent_.empty() ? r : Vec6(mean / static_cast<double>(recent_.size()));
+                if (cfg_.model_nuisance) {
+                    MatP nm = MatP::Zero();
+                    for (const Sample &q : recent_) { nm += q.nf; }
+                    nb_ = recent_.empty() ? nf_ : MatP(nm / static_cast<double>(recent_.size()));
+                }
                 testing_ = false;
                 cand_.clear();
                 ++truncations_;
@@ -382,6 +426,7 @@ public:
             } else {
                 base_ += (1.0 - std::exp(-dt / cfg_.baseline_tau)) * (r - base_);
             }
+            if (cfg_.model_nuisance) { nb_ += (1.0 - std::exp(-dt / cfg_.baseline_tau)) * (nf_ - nb_); }
             // a plain running mean until it has seen var_tau worth of samples, then exponential
             ++var_n_;
             const double av = std::max(1.0 / var_n_, 1.0 - std::exp(-dt / cfg_.var_tau));
@@ -469,15 +514,55 @@ private:
         double n = 0.0, yy = 0.0;
         std::array<double, 3> gg{}, gy{};
         std::array<std::array<double, kQ>, 5> ee{};
+        // model nuisance (model_nuisance): G'G, G'y, per loss G'g, per stuck value G's
+        bool hn = false;
+        MatPP A = MatPP::Zero();
+        VecP b = VecP::Zero();
+        std::array<VecP, 3> c{};
+        std::array<std::array<VecP, kQ>, 5> d{};
         void add(const Evidence &o) {
             n += o.n; yy += o.yy;
             for (int i = 0; i < 3; ++i) { gg[i] += o.gg[i]; gy[i] += o.gy[i]; }
             for (int k = 0; k < 5; ++k) { for (int q = 0; q < kQ; ++q) { ee[k][q] += o.ee[k][q]; } }
+            if (o.hn) {
+                if (!hn) { hn = true; A.setZero(); b.setZero(); for (auto &v : c) { v.setZero(); } for (auto &a : d) { for (auto &v : a) { v.setZero(); } } }
+                A += o.A; b += o.b;
+                for (int i = 0; i < 3; ++i) { c[i] += o.c[i]; }
+                for (int k = 0; k < 5; ++k) { for (int q = 0; q < kQ; ++q) { d[k][q] += o.d[k][q]; } }
+            }
         }
     };
+    // The scalar sufficient statistics, with the model nuisance profiled out when present: minimised over the
+    // nuisance parameters Delta with an identity prior, M = (G'G + I)^-1,
+    //   no fault  yy - b'Mb;   loss  gy + c'Mb, gg - c'Mc;   stuck at c_q  ee - (b - d)'M(b - d).
+    struct Scalars {
+        double yy = 0.0;
+        std::array<double, 3> gg{}, gy{};
+        std::array<std::array<double, kQ>, 5> ee{};
+    };
+    static Scalars scalars(const Evidence &s) {
+        Scalars o;
+        o.yy = s.yy; o.gg = s.gg; o.gy = s.gy; o.ee = s.ee;
+        if (!s.hn) { return o; }
+        const MatPP M = (s.A + MatPP::Identity()).ldlt().solve(MatPP::Identity());
+        const VecP Mb = M * s.b;
+        o.yy -= s.b.dot(Mb);
+        for (int i = 0; i < 3; ++i) {
+            o.gy[i] += s.c[i].dot(Mb);
+            o.gg[i] -= s.c[i].dot(M * s.c[i]);
+        }
+        for (int k = 0; k < 5; ++k) {
+            for (int q = 0; q < kQ; ++q) {
+                const VecP u = s.b - s.d[k][q];
+                o.ee[k][q] -= u.dot(M * u);
+            }
+        }
+        return o;
+    }
     // One sample, kept over the last `window`: the residual (truncation) and its steady-shape evidence (refits).
     struct Sample {
         Vec6 r = Vec6::Zero();
+        MatP nf = MatP::Zero();   // the nuisance sensitivities (truncation)
         Evidence e;
     };
     // A candidate change time: the baseline as it was then, the step-response shapes since then through the
@@ -491,23 +576,64 @@ private:
         int n_adv = 0;
         std::array<std::array<double, kQ>, 5> pos{};   // the jammed actuator's position per hypothesis and grid value
         Vec6 base = Vec6::Zero();
+        MatP nbase = MatP::Zero();   // the nuisance sensitivities' baseline at tau
         Path l, l1, l2, lm;
         PathQ sq, sq1, sq2, sqm;
         Evidence e;
     };
+    static void lpfP(MatP &y, const MatP &u, double a_f, double a_m) {
+        y.topRows<3>() += a_f * (u.topRows<3>() - y.topRows<3>());
+        y.bottomRows<3>() += a_m * (u.bottomRows<3>() - y.bottomRows<3>());
+    }
+    // The model's sensitivity to each nuisance parameter at this state [F world; M body], per unit of its sigma.
+    template <class Pack>
+    MatP nuisanceSensitivity(const Act &x, const Vec3 &v_air_b, const Vec3 &omega, const Mat3 &R, Pack &pack) const {
+        MatP J = MatP::Zero();
+        auto col = [&](int p, double h, double sigma, auto &&perturb) {
+            VehicleModel mp = m_, mn = m_;
+            perturb(mp, +h); perturb(mn, -h);
+            J.col(p) = (pack(totalWrench(mp, x, v_air_b, omega)) - pack(totalWrench(mn, x, v_air_b, omega))) / (2.0 * h) * sigma;
+        };
+        if (cfg_.sn_k_per_rotor) {
+            for (int i = 0; i < 3; ++i) {
+                col(i, 0.05, cfg_.sn_k, [i](VehicleModel &m, double h) { m.rotors[i].k *= 1.0 + h; });
+            }
+        } else {   // columns 1, 2 stay zero (no information, no cost)
+            col(0, 0.05, cfg_.sn_k, [](VehicleModel &m, double h) { for (auto &r : m.rotors) { r.k *= 1.0 + h; } });
+        }
+        col(3, 0.05, cfg_.sn_km, [](VehicleModel &m, double h) { for (auto &r : m.rotors) { r.km *= 1.0 + h; } });
+        col(4, 0.05, cfg_.sn_cla, [](VehicleModel &m, double h) { for (auto &sf : m.surfaces) { sf.cla *= 1.0 + h; } });
+        col(5, 1.0 * M_PI / 180.0, cfg_.sn_stall, [](VehicleModel &m, double h) { for (auto &sf : m.surfaces) { sf.alpha_stall += h; } });
+        col(6, 0.05, cfg_.sn_cda, [](VehicleModel &m, double h) { m.cdA *= 1.0 + h; });
+        col(7, 0.05, cfg_.sn_j0, [](VehicleModel &m, double h) { for (auto &r : m.rotors) { r.j0 *= 1.0 + h; } });
+        col(8, 0.05, cfg_.sn_slip, [](VehicleModel &m, double h) { for (auto &sf : m.surfaces) { sf.slip_gain *= 1.0 + h; } });
+        const double qdyn = 0.5 * m_.rho * v_air_b.squaredNorm();   // a pitching moment proportional to it
+        J(4, 9) = qdyn * cfg_.sn_cmq;
+        (void)R;
+        return J;
+    }
     static void lpf(Vec6 &y, const Vec6 &u, double a_f, double a_m) {
         y.head<3>() += a_f * (u.head<3>() - y.head<3>());
         y.tail<3>() += a_m * (u.tail<3>() - y.tail<3>());
     }
     // One sample's contribution to every hypothesis' evidence, with the given shapes.
-    static Evidence evidence(const Vec6 &y, const Mat6 &W, const Shapes3 &l, const ShapesQ &sq) {
+    static Evidence evidence(const Vec6 &y, const Mat6 &W, const Shapes3 &l, const ShapesQ &sq,
+                             const MatP *G = nullptr) {
         Evidence e;
         e.n = 1; e.yy = y.squaredNorm();
+        if (G != nullptr) { e.hn = true; e.A = G->transpose() * (*G); e.b = G->transpose() * y; }
         for (int i = 0; i < 3; ++i) {
             const Vec6 g = W * l[i];
             e.gg[i] = g.squaredNorm(); e.gy[i] = -g.dot(y);
+            if (G != nullptr) { e.c[i] = G->transpose() * g; }
         }
-        for (int k = 0; k < 5; ++k) { for (int q = 0; q < kQ; ++q) { e.ee[k][q] = (y - W * sq[k][q]).squaredNorm(); } }
+        for (int k = 0; k < 5; ++k) {
+            for (int q = 0; q < kQ; ++q) {
+                const Vec6 sw = W * sq[k][q];
+                e.ee[k][q] = (y - sw).squaredNorm();
+                if (G != nullptr) { e.d[k][q] = G->transpose() * sw; }
+            }
+        }
         return e;
     }
     void clearEvidence() {
@@ -515,7 +641,8 @@ private:
         best_ = -1; best_stat_ = second_stat_ = 0.0;
     }
     // Statistic and parameter of every hypothesis from the sufficient statistics.
-    void evaluate(const Evidence &s) {
+    void evaluate(const Evidence &ev) {
+        const Scalars s = scalars(ev);
         best_ = -1; best_stat_ = 0.0; second_stat_ = 0.0;
         for (int h = 0; h < kH; ++h) {
             double L = 0.0, th = 0.0;
@@ -596,6 +723,8 @@ private:
     Vec6 g1_ = Vec6::Zero(), g2_ = Vec6::Zero(), gso_ = Vec6::Zero();   // the modelled gyroscopic torque, measured path
     Act x_prev_ = Act::Zero();
     bool xprev_reset_ = false;
+    MatP nf1_ = MatP::Zero(), nf2_ = MatP::Zero(), nf_ = MatP::Zero(), nb_ = MatP::Zero();   // model-nuisance paths, baseline
+    bool nf_init_ = false;
     double t_ = 0.0, best_stat_ = 0.0, second_stat_ = 0.0;
     double t_declared_ = -1e9, decl_lag_ = 0.0;
     long var_n_ = 0;

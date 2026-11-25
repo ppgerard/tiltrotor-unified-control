@@ -252,6 +252,20 @@ public:
         // Fault tolerance: the controller's own fault detector (fault_detector.h); a declared fault
         // reconfigures every layer. Off by default.
         cfg.gains.fdi_enable = declare_parameter<bool>("fdi_enable", false);
+        // The model's error as a persistent nuisance of the detector's test (GLR with nuisance parameters); off by default.
+        cfg.gains.fdi.model_nuisance = declare_parameter<bool>("fdi_model_nuisance", cfg.gains.fdi.model_nuisance);
+        // ... its priors (sigma 0 removes that parameter from the set)
+        {
+            auto &f = cfg.gains.fdi;
+            f.sn_k = declare_parameter<double>("fdi_sn_k", f.sn_k);
+            f.sn_km = declare_parameter<double>("fdi_sn_km", f.sn_km);
+            f.sn_cla = declare_parameter<double>("fdi_sn_cla", f.sn_cla);
+            f.sn_stall = declare_parameter<double>("fdi_sn_stall_deg", f.sn_stall * 180.0 / M_PI) * M_PI / 180.0;
+            f.sn_cda = declare_parameter<double>("fdi_sn_cda", f.sn_cda);
+            f.sn_j0 = declare_parameter<double>("fdi_sn_j0", f.sn_j0);
+            f.sn_slip = declare_parameter<double>("fdi_sn_slip", f.sn_slip);
+            f.sn_cmq = declare_parameter<double>("fdi_sn_cmq", f.sn_cmq);
+        }
         // Model evaluations per cycle for the fault-mode trim work (survivability map, 5 Hz trim); 0 unbounded
         // (up to ~10 ms in one cycle when no trim exists at an airspeed).
         cfg.gains.fault_eval_budget = declare_parameter<int>("fault_eval_budget", 0);
