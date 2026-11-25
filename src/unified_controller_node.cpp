@@ -269,6 +269,8 @@ public:
         // Model evaluations per cycle for the fault-mode trim work (survivability map, 5 Hz trim); 0 unbounded
         // (up to ~10 ms in one cycle when no trim exists at an airspeed).
         cfg.gains.fault_eval_budget = declare_parameter<int>("fault_eval_budget", 0);
+        cfg.gains.fault_map_outward = declare_parameter<bool>("fault_map_outward", false);
+        cfg.gains.fault_trim_stagnation = declare_parameter<int>("fault_trim_stagnation", 0);
         cfg.gains.fdi.threshold = declare_parameter<double>("fdi_threshold", cfg.gains.fdi.threshold);
         // Evidence that opens a test (baseline frozen while one is open); independent of the threshold, so a
         // calibration flight (threshold out of reach) keeps the flying value and the statistic evolves as it would.

@@ -85,6 +85,11 @@ struct UnifiedGains {
     // 0: unbounded -- one map airspeed and the 5 Hz trim complete in the cycle they start, up to ~10 ms when no trim
     // exists at that airspeed.
     long fault_eval_budget = 0;
+    // The survivability map searched outward from the fault's airspeed (survivable_band.h): the band is ready after
+    // the solves around it, the rest of the map is filled after. false: the sweep from 0 (bit-exact).
+    bool fault_map_outward = false;
+    // Stop a trim start that stagnates without a trim (TrimJob::setStagnation window; 0: off, bit-exact).
+    int fault_trim_stagnation = 0;
     PropulsiveEnvelopeConfig envelope;
     // Fault detection and isolation from the observer residuals (fault_detector.h); a declared fault
     // reconfigures the controller as if it had been told.
@@ -370,6 +375,7 @@ public:
     // Both 0 until the map is complete (faultMapReady()). faultMap(): per airspeed,
     // 0 no trim, 1 a trim, 2 a trim with control margin.
     bool faultMapReady() const { return band_.ready(); }
+    bool faultMapComplete() const { return band_.complete(); }
     double faultAirspeedFloor() const { return band_.floor(); }
     double faultAirspeedCeiling() const { return band_.ceiling(); }
     const std::vector<char> &faultMap() const { return band_.map(); }
@@ -963,12 +969,14 @@ public:
         long fault_budget = cfg_.gains.fault_eval_budget > 0 ? cfg_.gains.fault_eval_budget
                                                                : std::numeric_limits<long>::max();
         const long fault_budget0 = fault_budget;
-        if (fault_mode_ && !band_.ready()) {   // at most one airspeed of the survivability map per cycle
+        if (fault_mode_ && !band_.complete()) {   // at most one airspeed of the survivability map per cycle
             if (!band_.started()) {
                 SurvivableBandConfig bc;
                 bc.speed_margin = g.fault_speed_margin; bc.ceiling_margin = g.fault_ceiling_margin;
                 bc.vmax = g.fault_map_vmax; bc.dv = g.fault_map_dv;
                 bc.peak = g.fault_map_peak; bc.peak_hard = g.fault_map_peak_hard;
+                bc.outward = g.fault_map_outward;
+                bc.stagnation = g.fault_trim_stagnation;
                 band_.configure(bc);
                 band_.start(m, alloc_.dynamics().lo, alloc_.dynamics().hi, v_air_b.norm());
             }
@@ -977,6 +985,7 @@ public:
         if (fault_mode_ && cfg_.gains.fault_sideslip) {   // the trim at the current airspeed, started at 5 Hz
             if (trim_tick_-- <= 0 && !trim_job_.running()) {
                 trim_tick_ = 19;
+                trim_job_.setStagnation(cfg_.gains.fault_trim_stagnation, 1e-3);
                 trim_job_.start(m, alloc_.dynamics().lo, alloc_.dynamics().hi, v_air_b.norm(),
                                 trim_.ok ? &trim_ : nullptr, 0);
             }

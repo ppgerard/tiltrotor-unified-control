@@ -18,6 +18,7 @@
 // controller can bound the work it does in one cycle.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -136,6 +137,9 @@ public:
         best_ = FaultTrim::Result(); best_peak_ = 1e9;
         si_ = 0; in_solve_ = false; running_ = true; evals_ = 0;
     }
+    // Stop a start that has stagnated without a trim: its cost improved by less than `rel` over the last `window`
+    // iterations (an airspeed with no trim otherwise runs every start to the iteration limit). window 0: never.
+    void setStagnation(int window, double rel) { stag_w_ = std::clamp(window, 0, kMaxIter); stag_rel_ = rel; }
     // Advances the solve; returns true when it is complete (result() is then valid). `budget` is decremented by the
     // evaluations spent; with less than one iteration's worth left, the call returns and the solve resumes later.
     bool advance(long &budget) {
@@ -146,6 +150,7 @@ public:
                 z_ = starts_[si_].cwiseMax(lo_).cwiseMin(hi_);
                 r_ = FaultTrim::residual(m_, z_, V_); spend(budget, 1);
                 cost_ = r_.squaredNorm(); lambda_ = 1e-2; it_ = 0; stopped_ = false; in_solve_ = true;
+                costs_[0] = cost_;
             }
             if (it_ < kMaxIter && cost_ > 1e-10 && !stopped_) {
                 if (budget < kIterationCost) { return false; }
@@ -190,6 +195,11 @@ private:
             lambda_ *= 10.0;
             if (lambda_ > 1e8) { stopped_ = true; } else { ++it_; }
         }
+        if (!stopped_ && it_ <= kMaxIter) {
+            costs_[it_] = cost_;
+            const bool valid = r_.head<3>().norm() < 0.05 && 0.1 * r_.segment<3>(3).norm() < 0.01;
+            if (stag_w_ > 0 && it_ >= stag_w_ && !valid && cost_ > (1.0 - stag_rel_) * costs_[it_ - stag_w_]) { stopped_ = true; }
+        }
     }
     // One start is complete: keep the valid trim with the most rotor margin; otherwise the closest miss.
     void finishStart() {
@@ -219,6 +229,9 @@ private:
     bool in_solve_ = false, stopped_ = false, running_ = false;
     long evals_ = 0;
     FaultTrim::Result best_;
+    int stag_w_ = 0;
+    double stag_rel_ = 0.0;
+    std::array<double, kMaxIter + 1> costs_{};
 };
 
 inline FaultTrim::Result FaultTrim::solve(const VehicleModel &m, const Act &act_lo, const Act &act_hi, double V,

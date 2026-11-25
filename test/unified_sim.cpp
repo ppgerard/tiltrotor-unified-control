@@ -134,6 +134,8 @@ struct Options {
     int fdi_mnz = 0;          // test only: bit mask of model-nuisance parameters switched off (k km cla stall cda j0 slip cmq)
     int fenv_trim = -1;   // gains.fault_envelope_trim (-1: the default)
     long fbud = 0;        // gains.fault_eval_budget (model evaluations per cycle for the fault-mode trim work; 0 unbounded)
+    int fmapo = 0;        // gains.fault_map_outward
+    int fstag = 0;        // gains.fault_trim_stagnation
     int fjam = 1;         // 1: a jam overrides the plant actuator's command (physical, the default since 20 Nov),
                           // 0: its state (the earlier test bed: an instantaneous jump, unphysical for a hard-over)
     int fdi_fiso = -1;    // gains.fdi.factor_on_isolation
@@ -210,6 +212,8 @@ Options parse(int argc, char **argv) {
         else if (k == "fdi_mnz") { o.fdi_mnz = std::stoi(v); }
         else if (k == "fenv_trim") { o.fenv_trim = std::stoi(v); }
         else if (k == "fbud") { o.fbud = std::stol(v); }
+        else if (k == "fmapo") { o.fmapo = std::stoi(v); }
+        else if (k == "fstag") { o.fstag = std::stoi(v); }
         else if (k == "fjam") { o.fjam = std::stoi(v); }
         else if (k == "fdi_fiso") { o.fdi_fiso = std::stoi(v); }
         else if (k == "fdi_trend") { o.fdi_trend = std::stoi(v); }
@@ -611,6 +615,8 @@ int main(int argc, char **argv) {
     }
     if (o.fenv_trim >= 0) { cfg.gains.fault_envelope_trim = o.fenv_trim != 0; }
     cfg.gains.fault_eval_budget = o.fbud;
+    cfg.gains.fault_map_outward = o.fmapo != 0;
+    cfg.gains.fault_trim_stagnation = o.fstag;
     if (o.fdi_fiso >= 0) { cfg.gains.fdi.factor_on_isolation = o.fdi_fiso != 0; }
     if (o.fdi_trend >= 0) { cfg.gains.fdi.baseline_trend = o.fdi_trend != 0; }
     if (o.fdi_sb >= 0) { cfg.gains.fdi.scale_baseline = o.fdi_sb != 0; }
@@ -962,7 +968,7 @@ int main(int argc, char **argv) {
                          d.a_spf.x(), d.a_spf.y(), d.a_spf.z(), d.v.x(), d.v.y(), d.v.z(), d.p.x(), d.p.y(), d.p.z());
         }
 
-        if (o.law != 1 && C.faultMapReady() && !map_printed) {
+        if (o.law != 1 && C.faultMapComplete() && !map_printed) {
             map_printed = true;
             std::string ms;
             for (char c : C.faultMap()) { ms += (c == 2) ? 'o' : (c == 1 ? 's' : 'x'); }
