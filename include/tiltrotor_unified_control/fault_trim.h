@@ -12,10 +12,14 @@
 //
 // Solved by box-constrained Levenberg-Marquardt from a few starts (the previous
 // solution first, when given). A trim is valid when the residual is below 0.05 N
-// and 0.01 N m. ROS-free; ~1 ms per solve.
+// and 0.01 N m. ROS-free; ~1 ms per solve that finds a trim, up to ~10 ms when
+// none exists (every start runs its iterations out). TrimJob is the same solve,
+// resumable: it advances by a budget of residual evaluations per call, so a
+// controller can bound the work it does in one cycle.
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -90,88 +94,141 @@ struct FaultTrim {
         lo(SLIPV) = -0.6; hi(SLIPV) = 0.6;
     }
 
-    static Result solveFrom(const VehicleModel &m, VecN z, const VecN &lo, const VecN &hi, double V,
-                            int max_iter = 200) {
-        VecN scale;
-        scale << 1000, 1000, 1000, 1, 1, 1, 1, 1, 1, 1, 1;
-        z = z.cwiseMax(lo).cwiseMin(hi);
-        Vec9 r = residual(m, z, V);
-        double cost = r.squaredNorm(), lambda = 1e-2;
-        for (int it = 0; it < max_iter && cost > 1e-10; ++it) {
-            Eigen::Matrix<double, 9, N> J;
-            for (int j = 0; j < N; ++j) {
-                const double h = (j <= W2V) ? 0.5 : 1e-4;
-                VecN zp = z;
-                zp(j) += h;
-                J.col(j) = (residual(m, zp, V) - r) / h * scale(j);
-            }
-            Eigen::Matrix<double, Eigen::Dynamic, N> A(9 + N, N);
-            Eigen::VectorXd b(9 + N);
-            A.topRows(9) = J;
-            A.bottomRows(N) = std::sqrt(lambda) * Eigen::Matrix<double, N, N>::Identity();
-            b.head(9) = -r;
-            b.tail(N).setZero();
-            const VecN dlo = (lo - z).cwiseQuotient(scale), dhi = (hi - z).cwiseQuotient(scale);
-            const VecN dy = solveBoxLS<N>(A, b, dlo, dhi, 1e-12, 60);
-            const VecN zn = (z + dy.cwiseProduct(scale)).cwiseMax(lo).cwiseMin(hi);
-            const Vec9 rn = residual(m, zn, V);
-            if (rn.squaredNorm() < cost) {
-                z = zn; r = rn; cost = rn.squaredNorm();
-                lambda = std::max(lambda * 0.3, 1e-8);
-            } else {
-                lambda *= 10.0;
-                if (lambda > 1e8) { break; }
-            }
-        }
-        Result t;
-        t.z = z;
-        t.fres = r.head<3>().norm();
-        t.mres = 0.1 * r.segment<3>(3).norm();
-        t.ok = t.fres < 0.05 && t.mres < 0.01;
-        return t;
-    }
-
     // Trim at airspeed V with the given actuator limits. `warm` (if valid) is
     // tried first; then a hover-like and a conversion-like start; then `extra`
-    // random starts.
+    // random starts. The TrimJob below run with an unlimited budget.
     static Result solve(const VehicleModel &m, const Act &act_lo, const Act &act_hi, double V,
-                        const Result *warm = nullptr, int extra = 0, unsigned seed = 7) {
-        VecN lo, hi;
-        bounds(act_lo, act_hi, lo, hi);
-        std::vector<VecN> starts;
-        if (warm != nullptr && warm->ok) { starts.push_back(warm->z); }
+                        const Result *warm = nullptr, int extra = 0, unsigned seed = 7);
+};
+
+// FaultTrim::solve, resumable. advance() spends at most `budget` residual evaluations (one Levenberg-Marquardt
+// iteration costs N + 1, a start 1) and returns true when the solve is complete; the arithmetic, and therefore the
+// result, is the same however the work is split.
+class TrimJob {
+public:
+    using VecN = FaultTrim::VecN;
+    using Vec9 = FaultTrim::Vec9;
+    static constexpr int N = FaultTrim::N;
+    static constexpr long kIterationCost = N + 1;
+    static constexpr int kMaxIter = 200;
+
+    void start(const VehicleModel &m, const Act &act_lo, const Act &act_hi, double V,
+               const FaultTrim::Result *warm = nullptr, int extra = 0, unsigned seed = 7) {
+        m_ = m; V_ = V;
+        FaultTrim::bounds(act_lo, act_hi, lo_, hi_);
+        starts_.clear();
+        if (warm != nullptr && warm->ok) { starts_.push_back(warm->z); }
         const double k_max = std::max({m.rotors[0].k, m.rotors[1].k, m.rotors[2].k, 1e-9});
         const double w_h = std::sqrt(m.mass * m.gravity / 3.0 / k_max);
         VecN g = VecN::Zero();
         g.head<3>().setConstant(w_h);
-        starts.push_back(g);
-        g(CHI0V) = g(CHI1V) = std::min(1.4, 0.08 * V);
+        starts_.push_back(g);
+        g(FaultTrim::CHI0V) = g(FaultTrim::CHI1V) = std::min(1.4, 0.08 * V);
         g.head<3>().setConstant(std::max(400.0, w_h * (1.0 - 0.03 * V)));
-        starts.push_back(g);
+        starts_.push_back(g);
         std::mt19937 rng(seed);
         std::uniform_real_distribution<double> U(0.0, 1.0);
         for (int k = 0; k < extra; ++k) {
             VecN r;
-            for (int i = 0; i < N; ++i) { r(i) = lo(i) + U(rng) * (hi(i) - lo(i)); }
-            starts.push_back(r);
+            for (int i = 0; i < N; ++i) { r(i) = lo_(i) + U(rng) * (hi_(i) - lo_(i)); }
+            starts_.push_back(r);
         }
-        // Keep the valid trim with the most rotor margin; otherwise the closest miss.
-        Result best;
-        double best_peak = 1e9;
-        for (const VecN &z0 : starts) {
-            const Result t = solveFrom(m, z0, lo, hi, V);
-            double peak = 0.0;
-            for (int i = 0; i < 3; ++i) {
-                if (m.rotors[i].k > 0.0) { peak = std::max(peak, t.z(i) / m.rotors[i].w_max); }
-            }
-            const bool better = t.ok ? (!best.ok || peak < best_peak - 1e-3)
-                                     : (!best.ok && t.fres + 10 * t.mres < best.fres + 10 * best.mres);
-            if (better) { best = t; best_peak = peak; }
-            if (best.ok && best_peak < kMarginStart) { break; }
-        }
-        return best;
+        best_ = FaultTrim::Result(); best_peak_ = 1e9;
+        si_ = 0; in_solve_ = false; running_ = true; evals_ = 0;
     }
+    // Advances the solve; returns true when it is complete (result() is then valid). `budget` is decremented by the
+    // evaluations spent; with less than one iteration's worth left, the call returns and the solve resumes later.
+    bool advance(long &budget) {
+        while (running_) {
+            if (!in_solve_) {
+                if (si_ >= starts_.size()) { running_ = false; break; }
+                if (budget < 1) { return false; }
+                z_ = starts_[si_].cwiseMax(lo_).cwiseMin(hi_);
+                r_ = FaultTrim::residual(m_, z_, V_); spend(budget, 1);
+                cost_ = r_.squaredNorm(); lambda_ = 1e-2; it_ = 0; stopped_ = false; in_solve_ = true;
+            }
+            if (it_ < kMaxIter && cost_ > 1e-10 && !stopped_) {
+                if (budget < kIterationCost) { return false; }
+                iterate(); spend(budget, kIterationCost);
+                continue;
+            }
+            finishStart();
+        }
+        return true;
+    }
+    bool running() const { return running_; }
+    const FaultTrim::Result &result() const { return best_; }
+    long evaluations() const { return evals_; }
+
+private:
+    void spend(long &budget, long n) { budget -= n; evals_ += n; }
+    void iterate() {
+        VecN scale;
+        scale << 1000, 1000, 1000, 1, 1, 1, 1, 1, 1, 1, 1;
+        Eigen::Matrix<double, 9, N> J;
+        for (int j = 0; j < N; ++j) {
+            const double h = (j <= FaultTrim::W2V) ? 0.5 : 1e-4;
+            VecN zp = z_;
+            zp(j) += h;
+            J.col(j) = (FaultTrim::residual(m_, zp, V_) - r_) / h * scale(j);
+        }
+        Eigen::Matrix<double, Eigen::Dynamic, N> A(9 + N, N);
+        Eigen::VectorXd b(9 + N);
+        A.topRows(9) = J;
+        A.bottomRows(N) = std::sqrt(lambda_) * Eigen::Matrix<double, N, N>::Identity();
+        b.head(9) = -r_;
+        b.tail(N).setZero();
+        const VecN dlo = (lo_ - z_).cwiseQuotient(scale), dhi = (hi_ - z_).cwiseQuotient(scale);
+        const VecN dy = solveBoxLS<N>(A, b, dlo, dhi, 1e-12, 60);
+        const VecN zn = (z_ + dy.cwiseProduct(scale)).cwiseMax(lo_).cwiseMin(hi_);
+        const Vec9 rn = FaultTrim::residual(m_, zn, V_);
+        if (rn.squaredNorm() < cost_) {
+            z_ = zn; r_ = rn; cost_ = rn.squaredNorm();
+            lambda_ = std::max(lambda_ * 0.3, 1e-8);
+            ++it_;
+        } else {
+            lambda_ *= 10.0;
+            if (lambda_ > 1e8) { stopped_ = true; } else { ++it_; }
+        }
+    }
+    // One start is complete: keep the valid trim with the most rotor margin; otherwise the closest miss.
+    void finishStart() {
+        FaultTrim::Result t;
+        t.z = z_;
+        t.fres = r_.head<3>().norm();
+        t.mres = 0.1 * r_.segment<3>(3).norm();
+        t.ok = t.fres < 0.05 && t.mres < 0.01;
+        double peak = 0.0;
+        for (int i = 0; i < 3; ++i) {
+            if (m_.rotors[i].k > 0.0) { peak = std::max(peak, t.z(i) / m_.rotors[i].w_max); }
+        }
+        const bool better = t.ok ? (!best_.ok || peak < best_peak_ - 1e-3)
+                                 : (!best_.ok && t.fres + 10 * t.mres < best_.fres + 10 * best_.mres);
+        if (better) { best_ = t; best_peak_ = peak; }
+        in_solve_ = false; ++si_;
+        if (best_.ok && best_peak_ < FaultTrim::kMarginStart) { running_ = false; }
+    }
+
+    VehicleModel m_;
+    VecN lo_ = VecN::Zero(), hi_ = VecN::Zero(), z_ = VecN::Zero();
+    Vec9 r_ = Vec9::Zero();
+    double V_ = 0.0, cost_ = 0.0, lambda_ = 1e-2, best_peak_ = 1e9;
+    std::vector<VecN> starts_;
+    std::size_t si_ = 0;
+    int it_ = 0;
+    bool in_solve_ = false, stopped_ = false, running_ = false;
+    long evals_ = 0;
+    FaultTrim::Result best_;
 };
+
+inline FaultTrim::Result FaultTrim::solve(const VehicleModel &m, const Act &act_lo, const Act &act_hi, double V,
+                                          const Result *warm, int extra, unsigned seed) {
+    TrimJob job;
+    job.start(m, act_lo, act_hi, V, warm, extra, seed);
+    long budget = std::numeric_limits<long>::max();
+    job.advance(budget);
+    return job.result();
+}
 
 }  // namespace unified
 

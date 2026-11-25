@@ -34,6 +34,7 @@
 #include <array>
 #include <complex>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include <eigen3/Eigen/Eigen>
@@ -79,6 +80,11 @@ struct UnifiedGains {
     // computed there narrowed to 34-55 deg, and the aircraft never recovered (oracle-told set: tail-rotor losses
     // 9 -> 5 departures, aileron jams 3 -> 1, 78 -> 77 overall).
     bool fault_envelope_trim = true;
+    // Model evaluations per control cycle for the fault-mode trim work (the survivability map first, then the 5 Hz
+    // trim at the current airspeed); a solve that does not fit resumes at the next cycle with the same result.
+    // 0: unbounded -- one map airspeed and the 5 Hz trim complete in the cycle they start, up to ~10 ms when no trim
+    // exists at that airspeed.
+    long fault_eval_budget = 0;
     PropulsiveEnvelopeConfig envelope;
     // Fault detection and isolation from the observer residuals (fault_detector.h); a declared fault
     // reconfigures the controller as if it had been told.
@@ -354,6 +360,7 @@ public:
     // layer toward its sideslip.
     bool faultMode() const { return fault_mode_; }
     const FaultTrim::Result &faultTrim() const { return trim_; }
+    long faultEvaluationsLastCycle() const { return fault_evals_; }
     // Survivable airspeed band after a fault, from a level-trim map over
     // 0..fault_map_vmax computed one airspeed per control cycle after the fault
     // is declared (continuation: each solve starts from the previous speed's
@@ -953,7 +960,10 @@ public:
             aw.reg(CHI1) += s_w * g.wing_tilt_reg;
             aw.fz_sat = cfg_.alloc.fz_sat + s_w * g.wing_fz_sat;
         }
-        if (fault_mode_ && !band_.ready()) {   // one airspeed of the survivability map per cycle
+        long fault_budget = cfg_.gains.fault_eval_budget > 0 ? cfg_.gains.fault_eval_budget
+                                                               : std::numeric_limits<long>::max();
+        const long fault_budget0 = fault_budget;
+        if (fault_mode_ && !band_.ready()) {   // at most one airspeed of the survivability map per cycle
             if (!band_.started()) {
                 SurvivableBandConfig bc;
                 bc.speed_margin = g.fault_speed_margin; bc.ceiling_margin = g.fault_ceiling_margin;
@@ -962,14 +972,21 @@ public:
                 band_.configure(bc);
                 band_.start(m, alloc_.dynamics().lo, alloc_.dynamics().hi, v_air_b.norm());
             }
-            band_.step();
+            band_.step(fault_budget);
         }
-        if (fault_mode_ && cfg_.gains.fault_sideslip && trim_tick_-- <= 0) {
-            trim_tick_ = 19;
-            trim_ = FaultTrim::solve(m, alloc_.dynamics().lo, alloc_.dynamics().hi, v_air_b.norm(),
-                                     trim_.ok ? &trim_ : nullptr, 0);
-            solver_.setSideslipTarget(trim_.ok ? trim_.sideslip() : 0.0);
+        if (fault_mode_ && cfg_.gains.fault_sideslip) {   // the trim at the current airspeed, started at 5 Hz
+            if (trim_tick_-- <= 0 && !trim_job_.running()) {
+                trim_tick_ = 19;
+                trim_job_.start(m, alloc_.dynamics().lo, alloc_.dynamics().hi, v_air_b.norm(),
+                                trim_.ok ? &trim_ : nullptr, 0);
+            }
+            if (trim_job_.running() && trim_job_.advance(fault_budget)) {
+                trim_ = trim_job_.result();
+                solver_.setSideslipTarget(trim_.ok ? trim_.sideslip() : 0.0);
+            }
         }
+        fault_evals_ = (fault_budget0 == std::numeric_limits<long>::max())
+                           ? std::numeric_limits<long>::max() - fault_budget : fault_budget0 - fault_budget;
         alloc_.setWeights(aw);
         const Act &cmd = alloc_.step(target, v_air_b, omega_);
         diag_.alloc_saturated = alloc_.saturated();
@@ -1037,6 +1054,8 @@ private:
     VehicleModel configured_model_;   // the model before any fault reconfiguration
     bool fault_mode_ = false;
     FaultTrim::Result trim_;
+    TrimJob trim_job_;
+    long fault_evals_ = 0;   // trim-work model evaluations in the last cycle
     int trim_tick_ = 0;
     SurvivableBand band_;   // survivable airspeed band after a fault
     PropulsiveEnvelope envelope_;   // propulsive sector of the faulted actuators
@@ -1053,6 +1072,7 @@ private:
         envelope_.configure(cfg_.gains.envelope);
         fault_mode_ = true;
         trim_tick_ = 0;
+        trim_job_ = TrimJob();   // a trim of the previous model is not worth finishing
     }
     double meas_age_ = std::nan("");
     WrenchAllocator alloc_;

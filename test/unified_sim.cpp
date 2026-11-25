@@ -112,6 +112,7 @@ struct Options {
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
     int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1; int hscore = -1; double tbud = -1, wtrust = -1, hrate = -1;   // calibrated headroom (headroom.h)
     std::string csv;
+    std::string trace;   // per-cycle trace for figures: reference, airspeed, band, detector, actuators
     std::string fault;   // plant-side faults, see parseFaults()
     double ffdi = -1.0;  // tell the controller the true fault this long after it [s] (<0: never)
     double fwin = 1e9;   // score the fault over [t_fault, t_fault + fwin] only [s]
@@ -126,7 +127,9 @@ struct Options {
     int fdi_wad = -1;
     double fdi_an = -1;   // gains.fdi.aero_nuisance
     double fdi_lat = -1;  // gains.fdi.latency_sigma [s]
+    double fdi_meas = -1.0;  // gains.fdi.meas_m_hz (-1: the default; 0: no sensor stages in the detector's model path)
     int fenv_trim = -1;   // gains.fault_envelope_trim (-1: the default)
+    long fbud = 0;        // gains.fault_eval_budget (model evaluations per cycle for the fault-mode trim work; 0 unbounded)
     int fjam = 1;         // 1: a jam overrides the plant actuator's command (physical, the default since 20 Nov),
                           // 0: its state (the earlier test bed: an instantaneous jump, unphysical for a hard-over)
     int fdi_fiso = -1;    // gains.fdi.factor_on_isolation
@@ -177,6 +180,7 @@ Options parse(int argc, char **argv) {
         else if (k == "sigma_known") { o.sigma_known = std::stoi(v) != 0; }
         else if (k == "heading_w") { o.heading_w = std::stod(v); }
         else if (k == "csv") { o.csv = v; }
+        else if (k == "trace") { o.trace = v; }
         else if (k == "fault") { o.fault = v; }
         else if (k == "ffdi") { o.ffdi = std::stod(v); }
         else if (k == "fwin") { o.fwin = std::stod(v); }
@@ -195,7 +199,9 @@ Options parse(int argc, char **argv) {
         else if (k == "fdi_wad") { o.fdi_wad = std::stoi(v); }
         else if (k == "fdi_an") { o.fdi_an = std::stod(v); }
         else if (k == "fdi_lat") { o.fdi_lat = std::stod(v); }
+        else if (k == "fdi_meas") { o.fdi_meas = std::stod(v); }
         else if (k == "fenv_trim") { o.fenv_trim = std::stoi(v); }
+        else if (k == "fbud") { o.fbud = std::stol(v); }
         else if (k == "fjam") { o.fjam = std::stoi(v); }
         else if (k == "fdi_fiso") { o.fdi_fiso = std::stoi(v); }
         else if (k == "fdi_trend") { o.fdi_trend = std::stoi(v); }
@@ -583,7 +589,9 @@ int main(int argc, char **argv) {
     if (o.fdi_wad >= 0) { cfg.gains.fdi.wind_airdata = o.fdi_wad != 0; }
     if (o.fdi_an >= 0) { cfg.gains.fdi.aero_nuisance = o.fdi_an; }
     if (o.fdi_lat >= 0) { cfg.gains.fdi.latency_sigma = o.fdi_lat; }
+    if (o.fdi_meas >= 0) { cfg.gains.fdi.meas_m_hz = o.fdi_meas; }
     if (o.fenv_trim >= 0) { cfg.gains.fault_envelope_trim = o.fenv_trim != 0; }
+    cfg.gains.fault_eval_budget = o.fbud;
     if (o.fdi_fiso >= 0) { cfg.gains.fdi.factor_on_isolation = o.fdi_fiso != 0; }
     if (o.fdi_trend >= 0) { cfg.gains.fdi.baseline_trend = o.fdi_trend != 0; }
     if (o.fdi_sb >= 0) { cfg.gains.fdi.scale_baseline = o.fdi_sb != 0; }
@@ -807,6 +815,11 @@ int main(int argc, char **argv) {
     const double a30 = 1.0 - std::exp(-dt_sim * 2 * M_PI * (std::getenv("USIM_WDOT_HZ") ? std::atof(std::getenv("USIM_WDOT_HZ")) : 30.0));   // test only: the gyro-derivative filter
 
     FILE *csv = o.csv.empty() ? nullptr : std::fopen(o.csv.c_str(), "w");
+    FILE *trc = o.trace.empty() ? nullptr : std::fopen(o.trace.c_str(), "w");
+    if (trc) {
+        std::fprintf(trc, "t,x,y,z,xr,yr,zr,vxr,vyr,vzr,airspeed,floor,ceiling,fault_mode,stat,n_decl,"
+                          "w0,w1,w2,chi0,chi1,ail,elev,rud,roll,pitch,yaw\n");
+    }
     FILE *imu = o.imudump.empty() ? nullptr : std::fopen(o.imudump.c_str(), "w");
     if (imu) { std::fprintf(imu, "t,gx,gy,gz,dx,dy,dz,ax,ay,az,vx,vy,vz,px,py,pz\n"); }
     if (csv) {
@@ -817,6 +830,7 @@ int main(int argc, char **argv) {
 
     std::map<int, SegStats> stats;
     std::vector<double> ctl_us;
+    long fault_evals_max = 0;   // the most fault-mode trim evaluations in one cycle
     std::vector<double> ages_ms;   // IMU sample age at each control cycle (jit only)
     std::map<int, int> sat_bits;
     Act cmd = P.x;
@@ -1016,6 +1030,7 @@ int main(int argc, char **argv) {
         cmd = (o.law == 1) ? B.update() : C.update();
         const double tc_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc0).count();
         ctl_us.push_back(tc_us);
+        if (o.law != 1) { fault_evals_max = std::max(fault_evals_max, C.faultEvaluationsLastCycle()); }
         if (t >= o.dump_t0 && t <= o.dump_t1) {
             const WrenchAllocator &A = C.allocator();
             const Wrench &tg = A.lastTarget();
@@ -1066,6 +1081,15 @@ int main(int argc, char **argv) {
         S.tv_tilt += std::abs(P.x(CHI0) - x_last(CHI0)) + std::abs(P.x(CHI1) - x_last(CHI1));
         S.tv_rotor += (P.x.head<3>() - x_last.head<3>()).cwiseAbs().sum();
         x_last = P.x;
+        if (trc && o.law != 1) {
+            const double st = o.fdi ? C.faultDetector().bestStat() : 0.0;
+            std::fprintf(trc, "%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%d,%.1f,%zu,"
+                              "%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
+                         t, P.p.x(), P.p.y(), P.p.z(), r.p.x(), r.p.y(), r.p.z(), r.v.x(), r.v.y(), r.v.z(),
+                         v_air_b.norm(), C.faultAirspeedFloor(), C.faultAirspeedCeiling(), C.faultMode() ? 1 : 0, st,
+                         C.declaredFaults().size(), P.x(0), P.x(1), P.x(2), P.x(3), P.x(4), P.x(5), P.x(7), P.x(8),
+                         eul(0), eul(1), eul(2));
+        }
         if (csv) {
             const Vec3 ed = ConfigSolver::euler(C.diagnostics().R_d);
             const Vec3 we = windEst();
@@ -1115,6 +1139,7 @@ int main(int argc, char **argv) {
         if (!P.p.allFinite() || e.norm() > 25.0) { failed = true; fail_t = t; break; }
     }
     if (csv) { std::fclose(csv); }
+    if (trc) { std::fclose(trc); }
     if (imu) { std::fclose(imu); }
 
     // Report.
@@ -1192,6 +1217,7 @@ int main(int argc, char **argv) {
         std::printf("  CONTROLLER %.0f us median, %.0f us p99, %.0f us max per 10 ms cycle\n", ctl_us[ctl_us.size() / 2],
                     ctl_us[static_cast<size_t>(0.99 * (ctl_us.size() - 1))], ctl_us.back());
     }
+    std::printf("  FAULT WORK max %ld trim evaluations in one cycle\n", fault_evals_max);
     std::printf("  saturation causes [%% of cycles]:");
     const char *nm[12] = {"w0", "w1", "w2", "chi0", "chi1", "ailL", "ailR", "elev", "rud", "-", "Fz", "M"};
     for (auto &kv : sat_bits) { std::printf(" %s %.1f", nm[kv.first], 100.0 * kv.second / std::max(1, n)); }

@@ -2,8 +2,8 @@
 #define TILTROTOR_UNIFIED_CONTROL_SURVIVABLE_BAND_H
 
 // Survivable airspeed band after an actuator fault, from a level-trim map
-// (fault_trim.h) over 0..vmax: the map is built one airspeed per step, so a
-// controller can spread it over its cycles, each solve starting from the
+// (fault_trim.h) over 0..vmax: the map is built at most one airspeed per step, within
+// a budget of model evaluations, so a controller can spread it over its cycles, each solve starting from the
 // previous airspeed's trim (continuation). The band is the run of trimmable
 // airspeeds that contains the airspeed at the time of the fault (else the
 // nearest run):
@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -37,7 +38,7 @@ class SurvivableBand {
 public:
     void configure(const SurvivableBandConfig &c) { cfg_ = c; clear(); }
     void clear() {
-        map_.clear(); k_ = 0; done_ = false; started_ = false; floor_ = ceiling_ = 0.0; prev_ = FaultTrim::Result();
+        map_.clear(); k_ = 0; done_ = false; started_ = false; floor_ = ceiling_ = 0.0; prev_ = FaultTrim::Result(); job_ = TrimJob();
     }
     // Start (or restart, after a further fault) at airspeed v0 with the faulted model and actuator limits.
     void start(const VehicleModel &m, const Act &lo, const Act &hi, double v0) {
@@ -46,11 +47,14 @@ public:
         map_.assign(static_cast<int>(std::floor(cfg_.vmax / cfg_.dv + 1e-9)) + 1, 0);
         started_ = true;
     }
-    // One airspeed of the map; returns true when the map is complete.
-    bool step() {
+    // At most one airspeed of the map per call, spending at most `budget` model evaluations (decremented; a solve
+    // that does not fit resumes at the next call); returns true when the map is complete.
+    bool step(long &budget) {
         if (!started_ || done_) { return done_; }
         const double V = k_ * cfg_.dv;
-        const FaultTrim::Result t = FaultTrim::solve(m_, lo_, hi_, V, prev_.ok ? &prev_ : nullptr, 0);
+        if (!job_.running()) { job_.start(m_, lo_, hi_, V, prev_.ok ? &prev_ : nullptr, 0); }
+        if (!job_.advance(budget)) { return false; }
+        const FaultTrim::Result &t = job_.result();
         double peak = 0.0;
         for (int i = 0; i < 3; ++i) {
             if (m_.rotors[i].k > 0.0) { peak = std::max(peak, t.z(i) / m_.rotors[i].w_max); }
@@ -60,6 +64,7 @@ public:
         if (++k_ >= static_cast<int>(map_.size())) { finish(); }
         return done_;
     }
+    bool step() { long b = std::numeric_limits<long>::max(); return step(b); }   // one airspeed, unbounded
     bool started() const { return started_; }
     bool ready() const { return done_; }
     double floor() const { return done_ ? floor_ : 0.0; }
@@ -99,6 +104,7 @@ private:
     int k_ = 0;
     bool done_ = false, started_ = false;
     FaultTrim::Result prev_;
+    TrimJob job_;
 };
 
 }  // namespace unified
