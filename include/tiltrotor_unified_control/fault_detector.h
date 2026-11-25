@@ -97,9 +97,10 @@ struct FaultDetectorConfig {
     double var_floor_f = 0.05;    // variance floors: force [N^2], moment [(N m)^2]
     double var_floor_m = 0.0004;
     // The sensor's filters on the measured path, before the observer's: two first-order stages each on the force
-    // rows (the specific force) and the moment rows (the angular acceleration); <= 0 = none. PX4's angular
-    // acceleration is the gyro's derivative low-passed at IMU_DGYRO_CUTOFF (30 Hz), and the offline simulator
-    // reproduces it; its specific force is not low-passed.
+    // rows (the specific force) and the moment rows (the angular acceleration); <= 0 = none. The offline simulator
+    // differentiates the gyro through two 30 Hz first-order stages. PX4 low-passes the gyro at IMU_GYRO_CUTOFF
+    // (40 Hz, second order) and its derivative at IMU_DGYRO_CUTOFF (20 Hz, first order): about 3 ms more delay, so
+    // on PX4 set this to match its chain. The specific force is not low-passed.
     double meas_f_hz = 0.0;
     double meas_m_hz = 30.0;
     double threshold = 2900.0;    // evidence against no fault, to declare (1.5 x the largest fault-free statistic offline)
