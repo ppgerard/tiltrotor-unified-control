@@ -97,6 +97,20 @@ struct IndiNcaGains {
     double hr_weight = 30.0;
     double hr_plan_hz = 3.0;
     double hr_thrust_max = 50.0;           // propulsive force bound [N] (as the configuration layer)
+    // CASCADED allocation, after Mancinelli, Voss and Smeur, "Fault tolerant control in over-actuated hybrid
+    // tilt-rotor unmanned aerial vehicles", AIAA SciTech 2025 (0: the combined T-RO allocation above, bit-exact).
+    // Stage 1 solves the same problem (physical actuators AND roll/pitch) for the LINEAR acceleration demand only,
+    // the angular demand set to zero (a steady state at the new attitude); its actuator solution is discarded and
+    // its attitude goes to the attitude error controller (proportional on the Euler error, Euler rates mapped to
+    // body rates by the full kinematics, their Eq. 11). Stage 2 solves the physical actuators only, at the current
+    // attitude, for the linear demand and the attitude controller's angular demand. Not carried over: their
+    // per-failure roll-sign constraint (a guard against a local minimum of their airframe's hover solution).
+    int cascaded = 0;                      // 1: always; 2: the combined form until a fault is told, then cascaded (as their
+                                           // paper uses it: the fault-tolerant scheme on top of the nominal controller)
+    // With `cascaded`: after a fault is told, their failure weights (their Table 3, as ratios of their default
+    // set, applied to ours): stage 1 motors x7, attitude x0.01, linear accelerations x10 (x, y) and x2 (z),
+    // angular x0.1; stage 2 yaw acceleration x0.5.
+    bool ftc_weights = true;
 };
 
 class IndiNcaController {
@@ -151,6 +165,7 @@ public:
         hr_m_.setZero();
         air_.reset();
         init_ = false;
+        cas_init_ = false;
         att_cmd_.setZero();
         state_delay_ = 0.0;
     }
@@ -292,7 +307,12 @@ public:
                  whr * over(hr_m_(2) - Headroom::distance(Headroom::kMax, F, hb, g_.hr_thrust_max));
             return r;
         };
-        VecZ z = sol_.cwiseMax(lo).cwiseMin(hi);
+        VecZ z;
+        const bool cas = g_.cascaded == 1 || (g_.cascaded == 2 && fault_);
+        if (cas) {
+            z = cascadedSolve(z0, ydot0, a_des, r_cmd, Kv, eul, lo, hi, sc, wv, wu, ud, wdt, v_air_W, psi);
+        } else {
+        z = sol_.cwiseMax(lo).cwiseMin(hi);
         z(AIL_R) = -z(AIL_L);
         auto cost = [&](const VecZ &zz) {
             const Eigen::Matrix<double, 6, 1> e = wv.cwiseProduct(f(zz, v_air_W, psi) - target);
@@ -349,8 +369,9 @@ public:
             }
             if (!ok) { break; }
         }
+        }   // combined
         sol_ = z;
-        if (hr_on && !grounded_) {   // the headroom statistics: the solution's propulsive force against its slow part
+        if (hr_on && !grounded_ && !cas) {   // the headroom statistics: the solution's propulsive force against its slow part
             const Eigen::Vector2d Fs = propulsive(z, v_air_W, psi);
             if (!hr_init_) { fp_plan_ = Fs; hr_init_ = true; }
             fp_plan_ += (1.0 - std::exp(-dt * 2.0 * M_PI * g_.hr_plan_hz)) * (Fs - fp_plan_);
@@ -373,6 +394,110 @@ public:
     const Vec3 &attitudeCommand() const { return att_cmd_; }
 
 private:
+    // Box-constrained Gauss-Newton on ||wv (f(z) - target)||^2 + gamma ||wu (z - ud)||^2 (+ the differential-tilt
+    // term), the same arithmetic as the combined allocation without the headroom term.
+    VecZ gnSolve(VecZ z, const Eigen::Matrix<double, 6, 1> &target, const VecZ &lo, const VecZ &hi, const VecZ &sc,
+                 const Eigen::Matrix<double, 6, 1> &wv, const VecZ &wu, const VecZ &ud, double wdt, const Vec3 &v_air_W,
+                 double psi) const {
+        const int extra = g_.w_dtilt > 0.0 ? 1 : 0;
+        z = z.cwiseMax(lo).cwiseMin(hi);
+        z(AIL_R) = -z(AIL_L);
+        auto cost = [&](const VecZ &zz) {
+            const Eigen::Matrix<double, 6, 1> e = wv.cwiseProduct(f(zz, v_air_W, psi) - target);
+            const VecZ s = std::sqrt(g_.gamma) * wu.cwiseProduct(zz - ud);
+            const double dt_res = std::sqrt(g_.gamma) * wdt * (zz(CHI0) - zz(CHI1));
+            return e.squaredNorm() + s.squaredNorm() + dt_res * dt_res;
+        };
+        double c = cost(z);
+        for (int it = 0; it < g_.iterations; ++it) {
+            const Eigen::Matrix<double, 6, 1> f0 = f(z, v_air_W, psi);
+            Eigen::Matrix<double, Eigen::Dynamic, NZ> A(6 + NZ + extra, NZ);
+            Eigen::VectorXd b(6 + NZ + extra);
+            A.setZero();
+            for (int j = 0; j < NZ; ++j) {
+                if (j == AIL_R || lo(j) == hi(j)) { continue; }
+                VecZ zp = z;
+                const double h = 1e-3 * sc(j);
+                zp(j) += h;
+                if (j == AIL_L) { zp(AIL_R) = -zp(AIL_L); }
+                A.block<6, 1>(0, j) = wv.cwiseProduct((f(zp, v_air_W, psi) - f0) / h * sc(j));
+            }
+            b.head<6>() = wv.cwiseProduct(target - f0);
+            for (int j = 0; j < NZ; ++j) {
+                const double w = std::sqrt(g_.gamma) * wu(j);
+                A(6 + j, j) = w * sc(j);
+                b(6 + j) = w * (ud(j) - z(j));
+            }
+            if (extra) {
+                const double w = std::sqrt(g_.gamma) * wdt;
+                A(6 + NZ, CHI0) = w * sc(CHI0);
+                A(6 + NZ, CHI1) = -w * sc(CHI1);
+                b(6 + NZ) = -w * (z(CHI0) - z(CHI1));
+            }
+            VecZ dlo, dhi;
+            for (int j = 0; j < NZ; ++j) {
+                dlo(j) = std::max((lo(j) - z(j)) / sc(j), -3.0);
+                dhi(j) = std::min((hi(j) - z(j)) / sc(j), 3.0);
+            }
+            dlo(AIL_R) = dhi(AIL_R) = 0.0;
+            A.row(6 + AIL_R).setZero(); b(6 + AIL_R) = 0.0;
+            VecZ d = solveBoxLS<NZ>(A, b, dlo, dhi, 1e-6);
+            d(AIL_R) = -d(AIL_L);
+            bool ok = false;
+            for (int ls = 0; ls < 5; ++ls) {
+                VecZ zn = (z + d.cwiseProduct(sc)).cwiseMax(lo).cwiseMin(hi);
+                zn(AIL_R) = -zn(AIL_L);
+                const double cn = cost(zn);
+                if (cn < c) { z = zn; c = cn; ok = true; break; }
+                d *= 0.5;
+            }
+            if (!ok) { break; }
+        }
+        return z;
+    }
+    // The cascaded allocation (IndiNcaGains::cascaded). Returns the physical actuators of stage 2 with the
+    // attitude command of stage 1 in the last two entries.
+    VecZ cascadedSolve(const VecZ &z0, const Eigen::Matrix<double, 6, 1> &ydot0, const Vec3 &a_des, double r_cmd, double Kv,
+                       const Vec3 &eul, const VecZ &lo, const VecZ &hi, const VecZ &sc, Eigen::Matrix<double, 6, 1> wv,
+                       VecZ wu, const VecZ &ud, double wdt, const Vec3 &v_air_W, double psi) {
+        const bool fw = fault_ && g_.ftc_weights;
+        auto incr = [&](const Eigen::Matrix<double, 6, 1> &ydes) {
+            return grounded_ ? ydes : Eigen::Matrix<double, 6, 1>(f(z0, v_air_W, psi) - ydot0 + ydes);
+        };
+        // stage 1: the attitude, for the linear demand (angular demand zero)
+        Eigen::Matrix<double, 6, 1> y1;
+        y1 << a_des, Vec3::Zero();
+        Eigen::Matrix<double, 6, 1> wv1 = wv;
+        VecZ wu1 = wu;
+        if (fw) {
+            for (int i = 0; i < 3; ++i) { wu1(i) *= 7.0; }
+            wu1(kNumAct) *= 0.01; wu1(kNumAct + 1) *= 0.01;
+            wv1(0) *= 10.0; wv1(1) *= 10.0; wv1(2) *= 2.0;
+            wv1.tail<3>() *= 0.1;
+        }
+        if (!cas_init_) { sol1_ = z0; sol2_ = z0; cas_init_ = true; }
+        sol1_ = gnSolve(sol1_, incr(y1), lo, hi, sc, wv1, wu1, ud, wdt, v_air_W, psi);
+        const double phi_c = sol1_(kNumAct), th_c = sol1_(kNumAct + 1);
+        // attitude error controller: Euler rates, then body rates by the ZYX kinematics (their Eq. 11)
+        const double phid = Kv * g_.k_att(0) * (phi_c - eul(0)), thd = Kv * g_.k_att(1) * (th_c - eul(1)), psid = r_cmd;
+        const double sf = std::sin(eul(0)), cf = std::cos(eul(0)), st = std::sin(eul(1)), ct = std::cos(eul(1));
+        const Vec3 om_cmd(phid - st * psid, cf * thd + ct * sf * psid, -sf * thd + ct * cf * psid);
+        const Vec3 nu_ang = Kv * g_.k_rate.cwiseProduct(om_cmd - om_);
+        // stage 2: the physical actuators at the current attitude
+        Eigen::Matrix<double, 6, 1> y2;
+        y2 << a_des, nu_ang;
+        Eigen::Matrix<double, 6, 1> wv2 = wv;
+        if (fw) { wv2(5) *= 0.5; }
+        VecZ lo2 = lo, hi2 = hi;
+        lo2(kNumAct) = hi2(kNumAct) = z0(kNumAct);
+        lo2(kNumAct + 1) = hi2(kNumAct + 1) = z0(kNumAct + 1);
+        VecZ start = sol2_;
+        start(kNumAct) = z0(kNumAct); start(kNumAct + 1) = z0(kNumAct + 1);
+        sol2_ = gnSolve(start, incr(y2), lo2, hi2, sc, wv2, wu, ud, wdt, v_air_W, psi);
+        VecZ out = sol2_;
+        out(kNumAct) = phi_c; out(kNumAct + 1) = th_c;
+        return out;
+    }
     static double wrap(double a) { while (a > M_PI) a -= 2 * M_PI; while (a < -M_PI) a += 2 * M_PI; return a; }
     static double over(double x) { return x > 0.0 ? x : 0.0; }
     // Rotor thrust of a candidate solution, body x-z [N] (what the headroom constrains).
@@ -441,6 +566,8 @@ private:
     Eigen::Vector2d fp_plan_ = Eigen::Vector2d::Zero();
     Eigen::Vector3d hr_m_ = Eigen::Vector3d::Zero();
     bool hr_init_ = false;
+    VecZ sol1_ = VecZ::Zero(), sol2_ = VecZ::Zero();
+    bool cas_init_ = false;
 };
 
 }  // namespace unified
