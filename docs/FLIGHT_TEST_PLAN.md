@@ -66,9 +66,9 @@ before the first flight.
    at 921600 baud is the prime suspect; USB/Ethernet to the companion computer), because synchronisation
    cannot make information that arrives 100 ms late current. Repeat (b) with the props on and the motors
    at hover throttle (restrained): ESC noise and CPU load change the link.
-   ALSO the STATE (odometry) age, which sets `att_predict_ref_ms`: the node does not log its percentiles yet,
-   so take them from the recorder (`t - odo_ts` in tools/unified_record.py's CSV) over the same 10 minutes;
-   set `att_predict_ref_ms` to its p99 (Gazebo mc13: p50 17, p90 24, p99 35 ms). Why (18 Nov, Gazebo mc13 +
+   ALSO the STATE (odometry) age, which sets `att_predict_ref_ms`: since 27 Nov the node logs it the same way
+   ("State age over 2000 cycles: median, p99, max"); `tools/bench_age_summary.py <node log>` reads both kinds of
+   line over the 10 minutes and prints the two settings and the burst go/no-go. Set `att_predict_ref_ms` to its p99 (Gazebo mc13: p50 17, p90 24, p99 35 ms). Why (18 Nov, Gazebo mc13 +
    xpl/v29): with synchronisation alone, two +50 ms bursts still failed 3 of 14 strong-wind flights, all in
    forward flight, each starting with a 34-51 deg pitch excursion -- the attitude loop runs on the stale
    attitude, and its delay margin (linear model, 25 ms nominal delay) is 59 ms in hover but only 34 ms

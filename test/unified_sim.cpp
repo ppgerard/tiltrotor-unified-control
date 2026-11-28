@@ -38,6 +38,7 @@
 #include <string>
 
 #include "tiltrotor_unified_control/indi_nca_controller.h"
+#include "tiltrotor_unified_control/mpc_baseline.h"
 #include "tiltrotor_unified_control/reference_governor.h"
 #include "tiltrotor_unified_control/trajectory.h"
 #include "tiltrotor_unified_control/unified_controller.h"
@@ -107,7 +108,10 @@ struct Options {
     double k1r = -1, k2r = -1, klin = -1, closure = -1, kr = -1, kw = -1, cin = -1;
     double lam = -1, k1s = -1, k2s = -1, rkx = -1, takeoff = 0.0, rel = -1;
     // law=1: the state-of-the-art baseline (indi_nca_controller.h) and its gain scales
-    int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1, brmax = -1, bdelay = -1, bkvs = -1, bslam = -1, bsk1 = -1, bsk2 = -1, bslamz = -1, bdtilt = -1; int bsta = 0, bhclamp = 0; int bhr = 0; double bhrw = -1, bhrhz = -1;
+    // law=2: the model-predictive baseline (mpc_baseline.h); m* are scale factors on its gains (< 0: default)
+    double mkpos = -1, mkpa = -1, mkpr = -1, mkdr = -1, mtau = -1, mtauy = -1, mqv = -1, mqatt = -1, mqrate = -1,
+           mrth = -1, mrtr = -1, mrsp = -1, msoft = -1, mvsoft = -1, mit = -1, malam = -1, mastep = -1, mqm = -1; int malloc_ours = 0, mpref = 0;
+    int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1, brmax = -1, bdelay = -1, bkvs = -1, bslam = -1, bsk1 = -1, bsk2 = -1, bslamz = -1, bdtilt = -1; int bsta = 0, bhclamp = 0; int bhr = 0; int bcasc = 0, bftw = 1; double bhrw = -1, bhrhz = -1;
     int gov = 0; double gdb = -1, gspan = -1, gvmax = -1, gkmin = -1, gkmax = -1, gfeas = -1, gleak = -1, gcmax = -1;
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
     int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1; int hscore = -1; double tbud = -1, wtrust = -1, hrate = -1;   // calibrated headroom (headroom.h)
@@ -129,12 +133,15 @@ struct Options {
     double fdi_lat = -1;  // gains.fdi.latency_sigma [s]
     double fdi_meas = -1.0;  // gains.fdi.meas_m_hz (-1: the default; 0: no sensor stages in the detector's model path)
     int fdi_mn = -1;          // gains.fdi.model_nuisance (-1: the default)
+    double fdi_wpl = -1.0, fdi_wpc = -1.0;   // gains.fdi.wind_persist_level / _change [m/s] (-1: the default)
     double fdi_mns = 1.0;     // scale on every model-nuisance sigma
     int fdi_mnk = -1;         // gains.fdi.sn_k_per_rotor (-1: the default)
     int fdi_mnz = 0;          // test only: bit mask of model-nuisance parameters switched off (k km cla stall cda j0 slip cmq)
     int fenv_trim = -1;   // gains.fault_envelope_trim (-1: the default)
     long fbud = 0;        // gains.fault_eval_budget (model evaluations per cycle for the fault-mode trim work; 0 unbounded)
     int fmapo = 0;        // gains.fault_map_outward
+    int fjoint = 0, fjit = 5;   // gains.fault_joint, fault_joint_iters (the quad-plane redesign, ported)
+    double fjvlo = 6.0, fjvhi = 10.0, ftau = 0.0, fslew = 60.0;   // [m/s], [m/s], [s], [deg/s]
     int fstag = 0;        // gains.fault_trim_stagnation
     int fjam = 1;         // 1: a jam overrides the plant actuator's command (physical, the default since 20 Nov),
                           // 0: its state (the earlier test bed: an instantaneous jump, unphysical for a hard-over)
@@ -207,12 +214,20 @@ Options parse(int argc, char **argv) {
         else if (k == "fdi_lat") { o.fdi_lat = std::stod(v); }
         else if (k == "fdi_meas") { o.fdi_meas = std::stod(v); }
         else if (k == "fdi_mn") { o.fdi_mn = std::stoi(v); }
+        else if (k == "fdi_wpl") { o.fdi_wpl = std::stod(v); }
+        else if (k == "fdi_wpc") { o.fdi_wpc = std::stod(v); }
         else if (k == "fdi_mns") { o.fdi_mns = std::stod(v); }
         else if (k == "fdi_mnk") { o.fdi_mnk = std::stoi(v); }
         else if (k == "fdi_mnz") { o.fdi_mnz = std::stoi(v); }
         else if (k == "fenv_trim") { o.fenv_trim = std::stoi(v); }
         else if (k == "fbud") { o.fbud = std::stol(v); }
         else if (k == "fmapo") { o.fmapo = std::stoi(v); }
+        else if (k == "fjoint") { o.fjoint = std::stoi(v); }
+        else if (k == "fjit") { o.fjit = std::stoi(v); }
+        else if (k == "fjvlo") { o.fjvlo = std::stod(v); }
+        else if (k == "fjvhi") { o.fjvhi = std::stod(v); }
+        else if (k == "ftau") { o.ftau = std::stod(v); }
+        else if (k == "fslew") { o.fslew = std::stod(v); }
         else if (k == "fstag") { o.fstag = std::stoi(v); }
         else if (k == "fjam") { o.fjam = std::stoi(v); }
         else if (k == "fdi_fiso") { o.fdi_fiso = std::stoi(v); }
@@ -351,6 +366,18 @@ Options parse(int argc, char **argv) {
         else if (k == "lam") { o.lam = std::stod(v); }
         else if (k == "takeoff") { o.takeoff = std::stod(v); }
         else if (k == "law") { o.law = std::stoi(v); }
+        else if (k == "mkpos") { o.mkpos = std::stod(v); } else if (k == "mkpa") { o.mkpa = std::stod(v); }
+        else if (k == "mkpr") { o.mkpr = std::stod(v); } else if (k == "mkdr") { o.mkdr = std::stod(v); }
+        else if (k == "mtau") { o.mtau = std::stod(v); } else if (k == "mtauy") { o.mtauy = std::stod(v); }
+        else if (k == "mqv") { o.mqv = std::stod(v); } else if (k == "mqatt") { o.mqatt = std::stod(v); }
+        else if (k == "mqrate") { o.mqrate = std::stod(v); } else if (k == "mrth") { o.mrth = std::stod(v); }
+        else if (k == "mrtr") { o.mrtr = std::stod(v); } else if (k == "mrsp") { o.mrsp = std::stod(v); }
+        else if (k == "msoft") { o.msoft = std::stod(v); } else if (k == "mvsoft") { o.mvsoft = std::stod(v); }
+        else if (k == "mit") { o.mit = std::stod(v); }
+        else if (k == "malam") { o.malam = std::stod(v); } else if (k == "mastep") { o.mastep = std::stod(v); }
+        else if (k == "mqm") { o.mqm = std::stod(v); }
+        else if (k == "malloc") { o.malloc_ours = std::stoi(v); }
+        else if (k == "mpref") { o.mpref = std::stoi(v); }
         else if (k == "bhr") { o.bhr = std::stoi(v); }
         else if (k == "bhrw") { o.bhrw = std::stod(v); }
         else if (k == "bhrhz") { o.bhrhz = std::stod(v); }
@@ -367,6 +394,8 @@ Options parse(int argc, char **argv) {
         else if (k == "brmax") { o.brmax = std::stod(v); }
         else if (k == "bdelay") { o.bdelay = std::stod(v); }
         else if (k == "bsta") { o.bsta = std::stoi(v); }
+        else if (k == "bcasc") { o.bcasc = std::stoi(v); }
+        else if (k == "bftw") { o.bftw = std::stoi(v); }
         else if (k == "bkvs") { o.bkvs = std::stod(v); }
         else if (k == "bslam") { o.bslam = std::stod(v); }
         else if (k == "bslamz") { o.bslamz = std::stod(v); }
@@ -603,6 +632,8 @@ int main(int argc, char **argv) {
     if (o.fdi_lat >= 0) { cfg.gains.fdi.latency_sigma = o.fdi_lat; }
     if (o.fdi_meas >= 0) { cfg.gains.fdi.meas_m_hz = o.fdi_meas; }
     if (o.fdi_mn >= 0) { cfg.gains.fdi.model_nuisance = o.fdi_mn != 0; }
+    if (o.fdi_wpl >= 0.0) { cfg.gains.fdi.wind_persist_level = o.fdi_wpl; }
+    if (o.fdi_wpc >= 0.0) { cfg.gains.fdi.wind_persist_change = o.fdi_wpc; }
     if (o.fdi_mnk >= 0) { cfg.gains.fdi.sn_k_per_rotor = o.fdi_mnk != 0; }
     {
         auto &f = cfg.gains.fdi;
@@ -616,6 +647,9 @@ int main(int argc, char **argv) {
     if (o.fenv_trim >= 0) { cfg.gains.fault_envelope_trim = o.fenv_trim != 0; }
     cfg.gains.fault_eval_budget = o.fbud;
     cfg.gains.fault_map_outward = o.fmapo != 0;
+    cfg.gains.fault_joint = o.fjoint; cfg.gains.fault_joint_iters = o.fjit;
+    cfg.gains.fault_joint_v_lo = o.fjvlo; cfg.gains.fault_joint_v_hi = o.fjvhi;
+    cfg.gains.fault_tau = o.ftau; cfg.gains.fault_slew = o.fslew * M_PI / 180.0;
     cfg.gains.fault_trim_stagnation = o.fstag;
     if (o.fdi_fiso >= 0) { cfg.gains.fdi.factor_on_isolation = o.fdi_fiso != 0; }
     if (o.fdi_trend >= 0) { cfg.gains.fdi.baseline_trend = o.fdi_trend != 0; }
@@ -767,11 +801,41 @@ int main(int argc, char **argv) {
             bg.hr.mode = 2; bg.hr.eps = 0.01; bg.hr.kappa_min = 2.33; bg.hr.score = 1;
         }
         if (o.bhrw >= 0) { bg.hr_weight = o.bhrw; }
+        bg.cascaded = o.bcasc;   // the cascaded allocation (Mancinelli, Voss and Smeur 2025)
+        bg.ftc_weights = o.bftw != 0;
         if (o.bhrhz > 0) { bg.hr_plan_hz = o.bhrhz; }
         B.configure(cfg.model, cfg.dyn, cfg.air, bg, cfg.dt);
         B.setStateDelay(cfg.state_delay);
     }
-    auto windEst = [&]() { return o.law == 1 ? Vec3(B.airData().wind()) : Vec3(C.airData().wind()); };
+    MpcBaselineController M;
+    {
+        MpcGains mg;
+        if (o.mkpos > 0) { mg.k_pos *= o.mkpos; }
+        if (o.mkpa > 0) { mg.kp_att *= o.mkpa; }
+        if (o.mkpr > 0) { mg.kp_rate *= o.mkpr; }
+        if (o.mkdr > 0) { mg.kd_rate *= o.mkdr; }
+        if (o.mtau > 0) { mg.tau_att *= o.mtau; }
+        if (o.mtauy > 0) { mg.tau_yaw *= o.mtauy; }
+        if (o.mqv > 0) { mg.q_v *= o.mqv; }
+        if (o.mqatt > 0) { mg.q_att *= o.mqatt; }
+        if (o.mqrate > 0) { mg.q_rate *= o.mqrate; }
+        if (o.mrth > 0) { mg.r_thrust *= o.mrth; }
+        if (o.mrtr > 0) { mg.r_tilt_rate *= o.mrtr; }
+        if (o.mrsp > 0) { mg.r_sp *= o.mrsp; }
+        if (o.msoft > 0) { mg.w_soft *= o.msoft; }
+        if (o.mvsoft > 0) { mg.v_soft *= o.mvsoft; }
+        if (o.mit > 0) { mg.iterations = static_cast<int>(o.mit); }
+        if (o.malam > 0) { mg.alloc_lambda *= o.malam; }
+        if (o.mastep > 0) { mg.alloc_step *= o.mastep; }
+        if (o.mqm > 0) { mg.q_m *= o.mqm; }
+        mg.alloc_ours = o.malloc_ours != 0;
+        mg.alloc_pref_tilt = o.mpref != 0;
+        M.configure(cfg.model, cfg.dyn, cfg.air, mg, cfg.dt);
+        M.setStateDelay(cfg.state_delay);
+    }
+    auto windEst = [&]() {
+        return o.law == 2 ? Vec3(M.airData().wind()) : o.law == 1 ? Vec3(B.airData().wind()) : Vec3(C.airData().wind());
+    };
 
     // takeoff > 0: the SITL prefix (climb takeoff m at 1.5 m/s, settle, then the
     // scenario) -- the long hover in which the wind estimate can settle wrongly.
@@ -947,7 +1011,7 @@ int main(int argc, char **argv) {
         if (o.jit) {
             while (!pend.empty() && pend.front().td <= t + 1e-9) { last_meas = pend.front().m; last_ts = pend.front().ts; pend.pop_front(); }
             if (last_ts < 0.0) { continue; }
-            if (o.mdelay) { C.setStateDelay(t - last_ts); B.setStateDelay(t - last_ts); }
+            if (o.mdelay) { C.setStateDelay(t - last_ts); B.setStateDelay(t - last_ts); M.setStateDelay(t - last_ts); }
             C.setMeasurementAge(t - last_ts);
             ages_ms.push_back(1e3 * (t - last_ts));
         }
@@ -1042,6 +1106,11 @@ int main(int argc, char **argv) {
         B.setState(d.p, v_db, d.R, d.omega);
         B.setImu(d.a_spf, d.omega_dot, true);
         B.setReference(r.p, r.v, r.a, r.psi);
+        if (o.law == 2) {
+            M.setState(d.p, v_db, d.R, d.omega);
+            M.setImu(d.a_spf, d.omega_dot, true);
+            M.setReference(r.p, r.v, r.a, r.psi);
+        }
         if (o.preview > 0.0) { C.setReferencePreview(traj.at(std::min(t + o.preview, T)).a); }
         if (o.sigma_fixed >= 0.0) {
             const Vec3 sf(o.sigma_fixed, o.sigma_fixed, 0.7 * o.sigma_fixed);
@@ -1052,7 +1121,7 @@ int main(int argc, char **argv) {
         }
         if (o.true_wind) { C.setWindOverride(true, o.true_wind == 2 ? Vec3(P.wind_mean) : Vec3(P.wind())); }   // 2: the mean wind only
         const auto tc0 = std::chrono::steady_clock::now();
-        cmd = (o.law == 1) ? B.update() : C.update();
+        cmd = (o.law == 2) ? M.update() : (o.law == 1) ? B.update() : C.update();
         const double tc_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc0).count();
         ctl_us.push_back(tc_us);
         if (o.law != 1) { fault_evals_max = std::max(fault_evals_max, C.faultEvaluationsLastCycle()); }

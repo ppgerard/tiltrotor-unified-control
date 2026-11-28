@@ -254,6 +254,8 @@ public:
         cfg.gains.fdi_enable = declare_parameter<bool>("fdi_enable", false);
         // The model's error as a persistent nuisance of the detector's test (GLR with nuisance parameters); off by default.
         cfg.gains.fdi.model_nuisance = declare_parameter<bool>("fdi_model_nuisance", cfg.gains.fdi.model_nuisance);
+        cfg.gains.fdi.wind_persist_level = declare_parameter<double>("fdi_wind_persist_level", cfg.gains.fdi.wind_persist_level);
+        cfg.gains.fdi.wind_persist_change = declare_parameter<double>("fdi_wind_persist_change", cfg.gains.fdi.wind_persist_change);
         // ... its priors (sigma 0 removes that parameter from the set)
         {
             auto &f = cfg.gains.fdi;
@@ -386,6 +388,10 @@ public:
             bg.act_delay = 1e-3 * declare_parameter<double>("b_act_delay_ms", 0.0);
             bg.kv_sched = declare_parameter<double>("b_kv_sched", bg.kv_sched);
             bg.w_dtilt = declare_parameter<double>("b_wdtilt", bg.w_dtilt);   // differential-tilt regulariser (0 = published)   // K_v = 1 - kv_sched * V_a (published 0.03)
+            // The cascaded allocation and failure weights of Mancinelli, Voss and Smeur (2025): 0 off (the combined
+            // form), 1 always, 2 only after a fault is told.
+            bg.cascaded = static_cast<int>(declare_parameter<int64_t>("b_cascaded", bg.cascaded));
+            bg.ftc_weights = declare_parameter<bool>("b_ftc_weights", bg.ftc_weights);
             bg.outer_sta = declare_parameter<bool>("b_outer_sta", false);   // our L1 (same gains) as its outer loop
             bg.sta_lambda = cfg.gains.lambda; bg.sta_k1 = cfg.gains.k1; bg.sta_k2 = cfg.gains.k2;
             bg.sta_beta = cfg.gains.beta; bg.sta_w_limit = cfg.gains.sta_w_limit; bg.sta_accel_max = cfg.gains.accel_max;
@@ -681,6 +687,19 @@ private:
             const double d = ok ? (clamp ? std::min(age, delay_clamp_max_) : age) : fixed_delay_;
             controller_.setStateDelay(d);
             baseline_.setStateDelay(d);
+            // The attitude-prediction reference (att_predict_ref_ms) is the 99th percentile of this age in normal
+            // running: report it every 20 s, as the IMU age below.
+            if (std::isfinite(age) && age >= 0.0 && age <= 0.5) { state_age_win_.push_back(1e3 * age); }
+            if (state_age_win_.size() >= 2000) {
+                std::vector<double> &w = state_age_win_;
+                std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
+                const double med = w[w.size() / 2];
+                std::nth_element(w.begin(), w.begin() + (w.size() * 99) / 100, w.end());
+                const double p99 = w[(w.size() * 99) / 100];
+                const double mx = *std::max_element(w.begin(), w.end());
+                RCLCPP_INFO(get_logger(), "State age over %zu cycles: median %.1f ms, p99 %.1f ms, max %.1f ms", w.size(), med, p99, mx);
+                w.clear();
+            }
             if (!ok) {
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                                      "Odometry age %.1f ms implausible (no timesync?): fixed %.0f ms delay.", 1e3 * age, 1e3 * fixed_delay_);
@@ -996,6 +1015,7 @@ private:
     bool burst_on_ = false, burst_logged_ = false;
     std::deque<std::pair<double, std::function<void()>>> held_;
     std::vector<double> imu_age_win_;
+    std::vector<double> state_age_win_;
     unified::VelocityDebias debias_;
     int air_recoveries_ = 0;
     double max_delay_ = 0.08, fixed_delay_ = 0.01, delay_clamp_max_ = 0.0;
