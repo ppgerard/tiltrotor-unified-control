@@ -152,7 +152,14 @@ struct FaultDetectorConfig {
     // surface effectiveness is deliberately NOT a nuisance: a surface seized where it is IS its effectiveness going to
     // zero after the change time, so it would cap that hypothesis' evidence. false: bit-exact without.
     bool model_nuisance = false;
-    double sn_k = 0.10;                     // the rotors' thrust constant [relative]
+    // The wind estimate's error as a PERSISTENT nuisance, through the same evidence path (0: off, bit-exact; ignored
+    // when model_nuisance is on). The per-sample wind term above treats the error as white, but a gust lasts seconds
+    // and a test sums them. Every hypothesis also fits the error's LEVEL at the change time, which reaches the residual
+    // through the change of the wind sensitivity since then, and its CHANGE since the change time, through the
+    // sensitivity itself; both constant over a test, Gaussian priors of these sigmas per world axis.
+    double wind_persist_level = 0.0;    // [m/s]
+    double wind_persist_change = 0.0;   // [m/s]
+    double sn_k = 0.10;                    // the rotors' thrust constant [relative]
     // ... as ONE parameter for the three rotors (aircraft-level). Per rotor, it is collinear with that rotor's loss:
     // after a loss the controller spins the rotor up, and "it gives less than modelled" times its thrust change since
     // the change time explains the loss at a prior cost far below any threshold (measured: a tail-rotor loss in the
@@ -245,7 +252,7 @@ public:
         const Vec6 w_rate = (mso_ - mso_prev) / dt;   // the residual's model path's rate (timing nuisance)
         const Vec6 r = r_obs + mo_ - mso_ - gso_;
         // the model-nuisance sensitivities through the measured path (a model error reaches the residual there)
-        if (cfg_.model_nuisance) {
+        if (nuisanceOn()) {
             const MatP Jn = nuisanceSensitivity(x, v_air_b, omega, R, pack);
             if (!nf_init_) { nf1_ = nf2_ = nf_ = Jn; nb_ = Jn; nf_init_ = true; }
             lpfP(nf1_, Jn, sf, sm); lpfP(nf2_, nf1_, sf, sm); lpfP(nf_, nf2_, a_f, a_m);
@@ -359,8 +366,10 @@ public:
             }
             ++c.n_adv;
             const Vec6 cb = c.base + c.rate * (t_ - c.tau) + c.ka.cwiseProduct(phiA) + c.kr.cwiseProduct(phiR);
-            if (cfg_.model_nuisance) {
-                const MatP G = W * (nf_ - c.nbase);   // the parameters in units of their sigma: an identity prior
+            if (nuisanceOn()) {
+                MatP D = nf_ - c.nbase;
+                if (windPersist()) { D.middleCols<3>(3) = nf_.middleCols<3>(3); }   // the wind's change: the sensitivity itself
+                const MatP G = W * D;   // the parameters in units of their sigma: an identity prior
                 c.e.add(evidence(W * (r - cb), W, c.l, c.sq, &G));
             } else {
                 c.e.add(evidence(W * (r - cb), W, c.l, c.sq));
@@ -386,7 +395,7 @@ public:
                 Vec6 mean = Vec6::Zero();
                 for (const Sample &q : recent_) { mean += q.r; }
                 base_ = recent_.empty() ? r : Vec6(mean / static_cast<double>(recent_.size()));
-                if (cfg_.model_nuisance) {
+                if (nuisanceOn()) {
                     MatP nm = MatP::Zero();
                     for (const Sample &q : recent_) { nm += q.nf; }
                     nb_ = recent_.empty() ? nf_ : MatP(nm / static_cast<double>(recent_.size()));
@@ -427,7 +436,7 @@ public:
             } else {
                 base_ += (1.0 - std::exp(-dt / cfg_.baseline_tau)) * (r - base_);
             }
-            if (cfg_.model_nuisance) { nb_ += (1.0 - std::exp(-dt / cfg_.baseline_tau)) * (nf_ - nb_); }
+            if (nuisanceOn()) { nb_ += (1.0 - std::exp(-dt / cfg_.baseline_tau)) * (nf_ - nb_); }
             // a plain running mean until it has seen var_tau worth of samples, then exponential
             ++var_n_;
             const double av = std::max(1.0 / var_n_, 1.0 - std::exp(-dt / cfg_.var_tau));
@@ -590,6 +599,16 @@ private:
     template <class Pack>
     MatP nuisanceSensitivity(const Act &x, const Vec3 &v_air_b, const Vec3 &omega, const Mat3 &R, Pack &pack) const {
         MatP J = MatP::Zero();
+        if (windPersist()) {   // the wind error: level (columns 0-2) and change (3-5), world axes
+            const double h = cfg_.wind_fd;
+            for (int j = 0; j < 3; ++j) {
+                const Vec3 dv = R.transpose() * Vec3::Unit(j) * h;
+                const Vec6 jw = (pack(totalWrench(m_, x, v_air_b - dv, omega)) - pack(totalWrench(m_, x, v_air_b + dv, omega))) / (2.0 * h);
+                J.col(j) = jw * cfg_.wind_persist_level;
+                J.col(3 + j) = jw * cfg_.wind_persist_change;
+            }
+            return J;
+        }
         auto col = [&](int p, double h, double sigma, auto &&perturb) {
             VehicleModel mp = m_, mn = m_;
             perturb(mp, +h); perturb(mn, -h);
@@ -637,6 +656,8 @@ private:
         }
         return e;
     }
+    bool windPersist() const { return !cfg_.model_nuisance && (cfg_.wind_persist_level > 0.0 || cfg_.wind_persist_change > 0.0); }
+    bool nuisanceOn() const { return cfg_.model_nuisance || windPersist(); }
     void clearEvidence() {
         recent_.clear(); cand_.clear(); testing_ = false;
         best_ = -1; best_stat_ = second_stat_ = 0.0;
