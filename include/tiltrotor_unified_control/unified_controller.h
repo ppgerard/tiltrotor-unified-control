@@ -91,6 +91,17 @@ struct UnifiedGains {
     // Stop a trim start that stagnates without a trim (TrimJob::setStagnation window; 0: off, bit-exact).
     int fault_trim_stagnation = 0;
     PropulsiveEnvelopeConfig envelope;
+    // Fault mode, ported from the quad-plane redesign (FT_SETUP.md 8c): at low airspeed L2's roll and pitch are refined
+    // TOGETHER with the 9 actuators on the full model at the solver's heading -- force made, moments balanced with the
+    // measured moment bias, motor margin -- full below fault_joint_v_lo, blended out by fault_joint_v_hi (the wing-borne
+    // regime keeps the solver's alpha protection and coordination); and the attitude command approaches L2's
+    // exponentially (time constant fault_tau, rate cap fault_slew). 0 = off, bit-exact.
+    int fault_joint = 0;
+    int fault_joint_iters = 5;
+    double fault_joint_v_lo = 6.0, fault_joint_v_hi = 10.0;   // [m/s]
+    double fault_joint_w_moment = 30.0;                       // [per N m]
+    double fault_tau = 0.0;                                   // [s]
+    double fault_slew = 60.0 * M_PI / 180.0;                  // [rad/s]
     // Fault detection and isolation from the observer residuals (fault_detector.h); a declared fault
     // reconfigures the controller as if it had been told.
     bool fdi_enable = false;
@@ -778,8 +789,23 @@ public:
                                                   std::isnan(envelope_.fwd()) ? M_PI / 2 : envelope_.fwd());
             }
         }
-        const Mat3 R_d = solver_.solve(F_cfg_lp_, v_air_lp_, sigma, x_act, psi_r_ + heading_offset_, hw,
-                                       dt, &R_);
+        Mat3 R_d = solver_.solve(F_cfg_lp_, v_air_lp_, sigma, x_act, psi_r_ + heading_offset_, hw, dt, &R_);
+        if (fault_mode_ && g.fault_joint) {
+            const double V = v_air_lp_.norm();
+            const double b = std::clamp((g.fault_joint_v_hi - V) / std::max(g.fault_joint_v_hi - g.fault_joint_v_lo, 1e-3), 0.0, 1.0);
+            if (b > 0.0) {
+                const Mat3 Rj = jointAttitude(R_d, F_cfg_lp_, v_air_lp_, tau_d, x_act, g);
+                const Eigen::AngleAxisd aa(R_d.transpose() * Rj);
+                R_d = R_d * Eigen::AngleAxisd(b * aa.angle(), aa.axis()).toRotationMatrix();
+            } else { joint_init_ = false; }
+        }
+        if (fault_mode_ && g.fault_tau > 0.0) {   // exponential approach to L2's attitude, rate capped
+            if (!slew_init_) { R_s_ = first_ ? R_ : R_d_prev_; slew_init_ = true; }
+            const Eigen::AngleAxisd aa(R_s_.transpose() * R_d);
+            const double step = std::min({aa.angle() * dt / g.fault_tau, g.fault_slew * dt, aa.angle()});
+            R_s_ = R_s_ * Eigen::AngleAxisd(step, aa.axis()).toRotationMatrix();
+            R_d = R_s_;
+        }
         diag_.mz_demand = mz_lp_;
         diag_.yaw_margin = solver_.yawMargin();
         diag_.heading_weight = hw;
@@ -1049,6 +1075,83 @@ public:
         return cmd;
     }
     const FaultDetector &faultDetector() const { return fdi_; }
+
+    // The fault-mode joint L2 (quad-plane redesign, ported): roll, pitch and the 9 actuators at the heading of R_sol,
+    // so that the actuators that remain make F_W (world) with the moments balanced against the measured bias tau_d,
+    // with motor margin. Residual: force [1/N]; moments [w per N m]; rotor speed above 80 % of its maximum [1 per
+    // fraction] plus a small power term; tilts and surfaces near zero [0.02/rad]; roll and pitch near the previous
+    // plan [0.5/rad: no branch jumps]. Box-constrained Gauss-Newton, warm-started; the first plan starts from the
+    // faulted trim when there is one.
+    Mat3 jointAttitude(const Mat3 &R_sol, const Vec3 &F_W, const Vec3 &v_air_W, const Vec3 &tau_d, const Act &x_act,
+                       const UnifiedGains &g) {
+        constexpr int N = kNumAct + 2, NR = 6 + 3 + 3 + kNumAct - 3 + 2;
+        using VecN = Eigen::Matrix<double, N, 1>;
+        using VecR = Eigen::Matrix<double, NR, 1>;
+        const VehicleModel &m = cfg_.model;
+        const double psi = std::atan2(R_sol(1, 0), R_sol(0, 0));
+        auto rot = [](double ph, double th, double ps) {
+            return Mat3((Eigen::AngleAxisd(ps, Vec3::UnitZ()) * Eigen::AngleAxisd(th, Vec3::UnitY()) *
+                         Eigen::AngleAxisd(ph, Vec3::UnitX())).toRotationMatrix());
+        };
+        VecN lo, hi, sc;
+        lo.head<kNumAct>() = alloc_.dynamics().lo; hi.head<kNumAct>() = alloc_.dynamics().hi;
+        lo(kNumAct) = -60.0 * M_PI / 180.0; hi(kNumAct) = 60.0 * M_PI / 180.0;
+        lo(kNumAct + 1) = -45.0 * M_PI / 180.0; hi(kNumAct + 1) = 45.0 * M_PI / 180.0;
+        for (int j = 0; j < kNumAct; ++j) { sc(j) = std::max(0.5 * (hi(j) - lo(j)), j < 3 ? 100.0 : 0.05); }
+        sc(kNumAct) = sc(kNumAct + 1) = 0.5;
+        if (!joint_init_) {
+            uj_ = x_act; phj_ = std::atan2(R_sol(2, 1), R_sol(2, 2)); thj_ = std::asin(std::clamp(-R_sol(2, 0), -1.0, 1.0));
+            if (trim_.ok) { uj_ = trim_.u(); phj_ = trim_.roll(); thj_ = trim_.pitch(); }
+            joint_init_ = true;
+        }
+        const double ph0 = phj_, th0 = thj_;
+        auto res = [&](const VecN &y) {
+            VecR r = VecR::Zero();
+            const Mat3 R = rot(y(kNumAct), y(kNumAct + 1), psi);
+            const Act u = y.head<kNumAct>();
+            const Wrench w = totalWrench(m, u, R.transpose() * v_air_W, Vec3::Zero());
+            r.head<3>() = R * w.F - F_W;
+            r.segment<3>(3) = g.fault_joint_w_moment * (w.M + tau_d);
+            int k = 6;
+            for (int i = 0; i < 3; ++i) {
+                const bool live = m.rotors[i].k > 0.0;
+                const double wm = m.rotors[i].w_max;
+                r(k++) = live ? std::max(0.0, u(i) - 0.8 * wm) / wm : 0.0;
+                r(k++) = live ? 0.05 * u(i) / wm : 0.0;
+            }
+            for (int j = 3; j < kNumAct; ++j) { r(k++) = 0.02 * u(j); }
+            r(k++) = 0.5 * (y(kNumAct) - ph0); r(k++) = 0.5 * (y(kNumAct + 1) - th0);
+            return r;
+        };
+        VecN y; y.head<kNumAct>() = uj_; y(kNumAct) = phj_; y(kNumAct + 1) = thj_;
+        y = y.cwiseMax(lo).cwiseMin(hi);
+        VecR r = res(y);
+        double c = r.squaredNorm();
+        for (int it = 0; it < g.fault_joint_iters; ++it) {
+            Eigen::Matrix<double, Eigen::Dynamic, N> A(NR, N);
+            for (int j = 0; j < N; ++j) {
+                if (lo(j) == hi(j)) { A.col(j).setZero(); continue; }
+                VecN yp = y; const double h = 1e-4 * sc(j); yp(j) += h;
+                A.col(j) = (res(yp) - r) / h * sc(j);
+            }
+            VecN dlo, dhi;
+            for (int j = 0; j < N; ++j) {
+                dlo(j) = std::max((lo(j) - y(j)) / sc(j), -0.3); dhi(j) = std::min((hi(j) - y(j)) / sc(j), 0.3);
+            }
+            const Eigen::VectorXd bvec = -r;
+            VecN d = solveBoxLS<N>(A, bvec, dlo, dhi, 1e-9);
+            bool ok = false;
+            for (int ls = 0; ls < 5; ++ls) {
+                const VecN yn = (y + d.cwiseProduct(sc)).cwiseMax(lo).cwiseMin(hi);
+                const VecR rn = res(yn);
+                if (rn.squaredNorm() < c) { y = yn; r = rn; c = rn.squaredNorm(); ok = true; break; }
+                d *= 0.5;
+            }
+            if (!ok) { break; }
+        }
+        uj_ = y.head<kNumAct>(); phj_ = y(kNumAct); thj_ = y(kNumAct + 1);
+        return rot(phj_, thj_, psi);
+    }
     const std::vector<FaultHypothesis> &declaredFaults() const { return declared_; }
     const std::vector<std::pair<int, double>> &lossRevisions() const { return revisions_; }
 
@@ -1062,6 +1165,10 @@ private:
     UnifiedConfig cfg_;
     VehicleModel configured_model_;   // the model before any fault reconfiguration
     bool fault_mode_ = false;
+    Act uj_ = Act::Zero();            // fault-mode joint L2 plan: actuators, roll, pitch
+    double phj_ = 0.0, thj_ = 0.0;
+    bool joint_init_ = false, slew_init_ = false;
+    Mat3 R_s_ = Mat3::Identity();     // fault-mode attitude command approaching L2's
     FaultTrim::Result trim_;
     TrimJob trim_job_;
     long fault_evals_ = 0;   // trim-work model evaluations in the last cycle
