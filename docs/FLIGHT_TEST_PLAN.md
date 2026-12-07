@@ -100,8 +100,8 @@ before the first flight.
   error > 3 m, link stalls (odometry age > 50 ms).
 
 ## 3. Test blocks
-Launch: `ros2 launch px4_offboard_lowlevel t2_unified_hw.launch.py scenario:=<name> [controller:=px4vtol]`
-(config `config/exp/t2_unified_hw.yaml`, every [BENCH] value filled first). The scenario starts where the
+Launch: `ros2 launch tiltrotor_unified_control t2_unified_hw.launch.py scenario:=<name> [controller:=px4vtol] (scenario:=rc: RC pilot mode)`
+(config `config/t2_unified_hw.yaml`, every [BENCH] value filled first). The scenario starts where the
 aircraft is when offboard engages (takeoff_alt 0) and a bag of the analysis topics is recorded.
 A. **Hover, PX4 vs unified** (calm day). PX4 Position hover 60 s; offboard unified hover 60 s
    (`scenario:=hover`, takeoff_alt 0, governor off). Go: unified hover RMS < 0.5 m, no oscillation.
