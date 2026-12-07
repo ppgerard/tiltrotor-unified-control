@@ -44,7 +44,8 @@ def generate_launch_description():
     args = [
         DeclareLaunchArgument('scenario', default_value='hover',
                               description='hover, slow_square, slow_circle, intermediate_c, transition_c, '
-                                          'cruise_turns_c (corridor-feasible library only)'),
+                                          'cruise_turns_c (corridor-feasible library only), or rc (RC '
+                                          'pilot mode: the sticks fly the unified controller)'),
         DeclareLaunchArgument('controller', default_value='unified',
                               description="unified, or px4vtol (PX4's own VTOL stack through the bridge)"),
         DeclareLaunchArgument('governor', default_value='true',
@@ -55,6 +56,8 @@ def generate_launch_description():
     ]
     unified = IfCondition(PythonExpression(["'", controller, "' == 'unified'"]))
     px4vtol = IfCondition(PythonExpression(["'", controller, "' == 'px4vtol'"]))
+    rc = IfCondition(PythonExpression(["'", scenario, "' == 'rc' and '", controller, "' == 'unified'"]))
+    envelope = IfCondition(PythonExpression(["'", scenario, "' != 'rc'"]))
 
     nodes = [
         Node(package='tiltrotor_unified_control', executable='unified_controller_node', name='unified_controller',
@@ -66,7 +69,9 @@ def generate_launch_description():
                           'gov_enable': PythonExpression(["'", governor, "' == 'true' and '", controller,
                                                           "' == 'unified'"]),
                           'gov_v_air_max': 22.0}],
-             output='screen'),
+             output='screen', condition=envelope),
+        Node(package='tiltrotor_stsmc_landing', executable='rc_pilot_node', name='rc_pilot',
+             parameters=[{'topics_names.status_topic': status_topic}], output='screen', condition=rc),
         ExecuteProcess(
             cmd=['ros2', 'bag', 'record', '-o', ['unified_', scenario, '_', controller],
                  '/unified/diag', '/unified/reference_info', '/command/trajectory',
