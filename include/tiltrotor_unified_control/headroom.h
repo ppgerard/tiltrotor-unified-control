@@ -85,6 +85,15 @@ struct HeadroomConfig {
     // Proposition 1 holds for ANY margin sequence, so this changes efficiency, not the guarantee; a margin
     // held below its calibrated value by the limit counts as a shortfall (it is not the calibrated one).
     double margin_rate_max = 0.0;
+    // Per-limit scale of the applied margin (lift, backward stop, thrust); 1 = the calibrated margin.
+    std::array<double, 3> scale{{1.0, 1.0, 1.0}};
+    // PRICED risk (score 1; 0 = off, every limit at eps). The calibration step is the subgradient step on
+    //     c m + max(0, s - m),   m = kappa sigma, s the deviation toward the limit,
+    // with c = eps: eps is the price of one newton of margin counted in newtons of missing force. With
+    // price_lambda > 0 the price is the configuration problem's own marginal rotor power [W/N]
+    // (ConfigDiagnostics::margin_price) over price_lambda, the power accepted to avoid one missing newton.
+    double price_lambda = 0.0;     // [W/N]
+    double price_eps_min = 0.01, price_eps_max = 0.3;
 };
 
 class Headroom {
@@ -108,7 +117,16 @@ public:
         exceed_count_.fill(0); short_count_.fill(0);
         n_cycles_ = 0;
         m_slew_.fill(0.0);
+        eps_.fill(cfg_.eps);
     }
+    // Priced risk: the marginal power [W/N] of each limit's margin this cycle.
+    void setPrices(const Eigen::Vector3d &p) {
+        if (cfg_.price_lambda <= 0.0 || !p.allFinite()) { return; }
+        for (int i = 0; i < 3; ++i) {
+            eps_[i] = std::clamp(p(i) / cfg_.price_lambda, cfg_.price_eps_min, cfg_.price_eps_max);
+        }
+    }
+    double risk(int i) const { return eps_[i]; }
     const HeadroomConfig &config() const { return cfg_; }
 
     // INWARD unit normals (body x-z coordinates) at backward-stop angle b [rad]
@@ -194,7 +212,7 @@ public:
             viol_[i] = plan_ok_ && distance(i, F_dem, b, t_max) < 0.0;
             if (viol_[i]) { ++viol_count_[i]; }
             if (cfg_.mode >= 2) {
-                kappa_[i] = std::clamp(kappa_[i] + cfg_.gamma * ((exceed_[i] ? 1.0 : 0.0) - cfg_.eps),
+                kappa_[i] = std::clamp(kappa_[i] + cfg_.gamma * ((exceed_[i] ? 1.0 : 0.0) - eps_[i]),
                                        cfg_.kappa_min, cfg_.kappa_max);
             }
         }
@@ -283,6 +301,7 @@ private:
     std::array<long, 3> exceed_count_{{0, 0, 0}}, short_count_{{0, 0, 0}};
     long n_cycles_ = 0;
     std::array<double, 3> m_slew_{{0.0, 0.0, 0.0}};
+    std::array<double, 3> eps_{{0.01, 0.01, 0.01}};
 };
 
 }  // namespace unified

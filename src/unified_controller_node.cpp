@@ -224,6 +224,10 @@ public:
         cfg.headroom.score = declare_parameter<int>("headroom_score", cfg.headroom.score);   // 1: deviation quantile
         cfg.headroom.shortfall_tol = declare_parameter<double>("headroom_shortfall_tol", cfg.headroom.shortfall_tol);
         cfg.headroom.margin_rate_max = declare_parameter<double>("headroom_rate_max", cfg.headroom.margin_rate_max);
+        cfg.headroom.price_lambda = declare_parameter<double>("headroom_price_lambda", cfg.headroom.price_lambda);
+        cfg.headroom.price_eps_min = declare_parameter<double>("headroom_price_eps_min", cfg.headroom.price_eps_min);
+        cfg.headroom.price_eps_max = declare_parameter<double>("headroom_price_eps_max", cfg.headroom.price_eps_max);
+        cfg.config.margin_prices = cfg.headroom.price_lambda > 0.0;
         // Headroom as a bounded secondary objective: attitude budget around the margin-free solve [deg]; 0 = off.
         cfg.config.margin_attitude_budget =
             declare_parameter<double>("margin_attitude_budget_deg", 0.0) * M_PI / 180.0;
@@ -343,6 +347,7 @@ public:
         cfg.gains.force_dob_hz = declare_parameter<double>("force_dob_hz", cfg.gains.force_dob_hz);
         cfg.gains.torque_dob_hz = declare_parameter<double>("torque_dob_hz", cfg.gains.torque_dob_hz);
         cfg.config.reserve_k = declare_parameter<double>("reserve_k", cfg.config.reserve_k);
+        cfg.config.reserve_max = declare_parameter<double>("reserve_max", cfg.config.reserve_max);
         cfg.config.joint = declare_parameter<bool>("config_joint", cfg.config.joint);
         cfg.alloc.invert_dynamics = declare_parameter<bool>("alloc_invert_dynamics", cfg.alloc.invert_dynamics);
         // Wing-borne vertical split (unified_controller.h, UnifiedGains): hi <= lo is off.

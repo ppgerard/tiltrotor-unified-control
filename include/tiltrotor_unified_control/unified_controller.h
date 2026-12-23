@@ -768,8 +768,10 @@ public:
             const Eigen::Vector2d F2(Fpl.x(), Fpl.z());
             const double bk = solver_.backAngle();
             const double up_scale = (g.wing_mode & 16) ? 1.0 : lift_keep;   // bit 16: already in the shape
-            solver_.setMargins(true, up_scale * headroom_.margin(Headroom::kUp, F2, bk),
-                               headroom_.margin(Headroom::kBack, F2, bk), headroom_.margin(Headroom::kMax, F2, bk));
+            const auto &hs = cfg_.headroom.scale;
+            solver_.setMargins(true, hs[0] * up_scale * headroom_.margin(Headroom::kUp, F2, bk),
+                               hs[1] * headroom_.margin(Headroom::kBack, F2, bk),
+                               hs[2] * headroom_.margin(Headroom::kMax, F2, bk));
         }
         if (fault_mode_) { solver_.setActuatorLimits(alloc_.dynamics().lo, alloc_.dynamics().hi); }
         if (fault_mode_ && g.fault_envelope) {
@@ -927,6 +929,7 @@ public:
             const Vec3 Fp_now = target.F - F_aero_b;
             // Headroom statistics: the fast channel's demand against the plan.
             if (!grounded_) {
+                headroom_.setPrices(solver_.diagnostics().margin_price);
                 const Vec3 &Fpl = solver_.diagnostics().F_p;
                 double z_dem = Fp_now.z();
                 if (s_w > 0.0 && (g.wing_mode & 24)) {   // only the vertical deviation the fast channel is asked for

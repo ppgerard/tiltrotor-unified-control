@@ -114,7 +114,7 @@ struct Options {
     int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1, brmax = -1, bdelay = -1, bkvs = -1, bslam = -1, bsk1 = -1, bsk2 = -1, bslamz = -1, bdtilt = -1; int bsta = 0, bhclamp = 0; int bhr = 0; int bcasc = 0, bftw = 1; double bhrw = -1, bhrhz = -1;
     int gov = 0; double gdb = -1, gspan = -1, gvmax = -1, gkmin = -1, gkmax = -1, gfeas = -1, gleak = -1, gcmax = -1;
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
-    int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1; int hscore = -1; double tbud = -1, wtrust = -1, hrate = -1;   // calibrated headroom (headroom.h)
+    int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1; std::string hscale; double hprice = 0, hemin = -1, hemax = -1; int hscore = -1; double tbud = -1, wtrust = -1, hrate = -1;   // calibrated headroom (headroom.h)
     std::string csv;
     std::string trace;   // per-cycle trace for figures: reference, airspeed, band, detector, actuators
     std::string fault;   // plant-side faults, see parseFaults()
@@ -339,6 +339,10 @@ Options parse(int argc, char **argv) {
         else if (k == "tbud") { o.tbud = std::stod(v); }
         else if (k == "wtrust") { o.wtrust = std::stod(v); }
         else if (k == "heps") { o.heps = std::stod(v); }
+        else if (k == "hscale") { o.hscale = v; }
+        else if (k == "hprice") { o.hprice = std::stod(v); }
+        else if (k == "hemin") { o.hemin = std::stod(v); }
+        else if (k == "hemax") { o.hemax = std::stod(v); }
         else if (k == "hgam") { o.hgam = std::stod(v); }
         else if (k == "htau") { o.htau = std::stod(v); }
         else if (k == "hkmax") { o.hkmax = std::stod(v); }
@@ -727,6 +731,13 @@ int main(int argc, char **argv) {
     if (o.htau > 0) { cfg.headroom.tau_cov = o.htau; }
     if (o.hkmax > 0) { cfg.headroom.kappa_max = o.hkmax; }
     if (o.hkmin >= 0) { cfg.headroom.kappa_min = o.hkmin; }
+    if (!o.hscale.empty()) {
+        auto &hs = cfg.headroom.scale;
+        if (std::sscanf(o.hscale.c_str(), "%lf,%lf,%lf", &hs[0], &hs[1], &hs[2]) != 3) { std::fprintf(stderr, "hscale\n"); return 1; }
+    }
+    if (o.hprice > 0) { cfg.headroom.price_lambda = o.hprice; cfg.config.margin_prices = true; }
+    if (o.hemin >= 0) { cfg.headroom.price_eps_min = o.hemin; }
+    if (o.hemax >= 0) { cfg.headroom.price_eps_max = o.hemax; }
     if (o.hcent >= 0) { cfg.headroom.centered = o.hcent != 0; }
     if (cfg.headroom.mode > 0 && cfg.headroom.mode != 3) { cfg.config.reserve_enable = false; }
     if (o.tailres >= 0) { cfg.gains.tail_reserve_n = o.tailres; }
