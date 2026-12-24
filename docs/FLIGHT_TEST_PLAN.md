@@ -102,6 +102,9 @@ before the first flight.
 - `stale_timeout_ms`: when the odometry stops, the node stops commanding and PX4 takes over after COM_OF_LOSS_T;
   when the reference stops, the node brakes it to a hold. Until PX4 takes over the actuators are uncontrolled, so
   this limits the damage of a lost link and does not replace the link check (1.6).
+- `takeover_latch_ms`: PX4 keeps "offboard" as the pilot's mode after a link loss and returns to it by itself when the
+  link comes back. With the latch the controller stays out until the mode switch has left offboard for at least half a second
+  (vehicle_status comes at 5 Hz); then offboard can be selected again. GO/NO-GO: simulated once with this configuration.
 - Transitions (block D) at >= 30 m AGL, into the wind, with the field long enough for the corridor
   deceleration (24 s from 16 m/s ~ 190 m of track).
 - Abort criteria (pilot takes over): attitude > 35 deg, altitude loss > 5 m, any oscillation, tracking

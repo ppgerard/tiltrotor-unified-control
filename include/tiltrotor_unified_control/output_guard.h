@@ -1,7 +1,7 @@
 #ifndef TILTROTOR_UNIFIED_CONTROL_OUTPUT_GUARD_H
 #define TILTROTOR_UNIFIED_CONTROL_OUTPUT_GUARD_H
 
-// Last checks between the control law and the actuators (ROS-free, test/output_guard_test.cpp).
+// Last checks between the control law, the link and the actuators (ROS-free, test/output_guard_test.cpp).
 
 #include <stdexcept>
 #include <string>
@@ -31,6 +31,23 @@ public:
 private:
     Act last_ = Act::Zero();
     int bad_ = 0;
+};
+
+// After a long loss of the odometry PX4 has taken over, but it keeps "offboard" as the mode the pilot asked for and goes
+// back to it by itself when the commands return: a flapping link would hand the aircraft back again and again, to a
+// controller whose states are seconds old. Latched from `limit` seconds without odometry, released only by a status
+// message saying that the pilot asks for another mode. limit <= 0: never latches.
+class TakeoverLatch {
+public:
+    bool update(double stale_s, double limit) {
+        if (limit > 0.0 && stale_s > limit) { latched_ = true; }
+        return latched_;
+    }
+    void onPilotMode(bool offboard) { if (!offboard) { latched_ = false; } }
+    bool latched() const { return latched_; }
+
+private:
+    bool latched_ = false;
 };
 
 // Servo indices: every one inside the message and used once. A surface may be absent (-1), a tilt servo may not.
