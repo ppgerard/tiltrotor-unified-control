@@ -43,8 +43,14 @@ thrust-scale states.
 | `contact_mode.h` | ground contact detection for the observers |
 | `reference_governor.h`, `trajectory.h` | L0 and the reference scenarios |
 | `indi_nca_controller.h` | re-implemented unified INDI baseline (attitude as a virtual actuator) |
+| `mpc_baseline.h` | re-implemented unified nonlinear MPC baseline (offline) |
+| `fault_detector.h` | actuator fault detection and isolation, no actuator feedback |
+| `fault_trim.h`, `survivable_band.h` | level trim with the remaining actuators; the airspeeds that keep one |
+| `quadplane/` | the same law and the INDI baseline on a tilt-rotor quad-plane (offline) |
 | `box_ls.h` | box-constrained least squares |
 | `common/` | frame conversions, super-twisting step, effectiveness estimator |
+
+Fault tolerance is off by default (`fdi_enable`).
 
 ## Nodes and launch files
 
@@ -66,6 +72,22 @@ must already run. The landing launch uses the guidance of
 which must be in the same workspace. Before any real flight, read
 `docs/FLIGHT_TEST_PLAN.md`.
 
+`scenario:=rc` in the SITL and hardware launches: the RC sticks fly the controller (`rc_pilot_node` of
+tiltrotor-stsmc-landing).
+
+Every parameter is declared with its default and a comment in `src/unified_controller_node.cpp`. The ones that decide a flight:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `law` | 0 | 0: the controller; 1: the INDI baseline |
+| `headroom_mode` | see code | margin to the actuator limits: 2 is the calibrated one, 0 the earlier heuristic reserve |
+| `indi_classical`, `eff_theta` | see code | incremental inner loop and the divisor of its gain |
+| `act_delay_ms`, `sync_age_ref_ms`, `att_predict_ref_ms` | see code | the loop delay and the age of the measurements (measure on the vehicle) |
+| `air_engage` | false | offboard entered in flight: start at hover thrust. **Must be true on the vehicle**: without it the rotors go to idle |
+| `stale_timeout_ms` | 0 (off) | lost odometry: stop commanding, PX4 takes over; lost reference: brake to a hold |
+
+`config/t2_unified_hw.yaml` is the vehicle's configuration; its `[BENCH]` values must be measured first.
+
 ## Offline tools
 
 Built with the package, ROS-free, run from the build directory:
@@ -73,6 +95,7 @@ Built with the package, ROS-free, run from the build directory:
 ```
 unified_sim transition_c turb=1.0 wind=5,90 seed=1 plant=0   # 6-DOF simulation
 unified_corridor tiltmin=-7                                  # conversion corridor
+unified_fault_envelope                                       # airspeeds with a level trim after each fault
 ```
 
 `unified_sim` lists its options at the top of `test/unified_sim.cpp`. It is

@@ -127,9 +127,12 @@ C. **Slow forward flight** (3-6 m/s): `slow_square`, `slow_circle`, `intermediat
 D. **Transition and back-transition** (`transition_c`: 16 m/s, decel 24 s): first with a reduced cruise
    speed (12 m/s, a `transition_c` variant), then 16 m/s; then cruise with turns (`cruise_turns_c`).
    **Corridor card**: the back-transition from 16 m/s with a deceleration time of 40 s (peak 0.75 m/s^2),
-   then 30 s (1.0), then 24 s (1.25): all three are inside the model's corridor with 2 N of headroom
-   (1.2-1.8 m/s^2 through 6-14 m/s). Do NOT fly the 14-18 s profiles of the first library (2.0-2.3 m/s^2):
-   they are on the edge and made every controller depart in simulation. Record pitch, angle of attack
+   then 30 s (1.0), then 24 s (1.25). All three are inside the model's steady corridor: at most 2.06 m/s^2 of
+   deceleration at 12 m/s with the angle of attack held to the controller's limit of 14.9 deg (the model's wing
+   stalls at 19.4 deg). Faster references (2.0-2.3 m/s^2 and above) go past that limit. They are NOT impossible: offline
+   the unified controller follows some of them at a high angle of attack. But that rests on the model of a stalled
+   wing, which neither the offline simulator nor Gazebo can validate. Do not fly them before the three above are clean
+   and the study of `docs/experiments/2026-12-24-why-it-tracks/BRAKING.md` (workspace) is scored. Record pitch, angle of attack
    estimate, elevator and nacelle angles through the 8-14 m/s band: the paper reports whether the real
    airframe's corridor is where the model puts it.
    Then the SAME path flown by PX4 VTOL through the bridge (transition at 12 m/s reference speed).
