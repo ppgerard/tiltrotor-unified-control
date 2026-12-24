@@ -47,6 +47,7 @@ thrust-scale states.
 | `fault_detector.h` | actuator fault detection and isolation, no actuator feedback |
 | `fault_trim.h`, `survivable_band.h` | level trim with the remaining actuators; the airspeeds that keep one |
 | `quadplane/` | the same law and the INDI baseline on a tilt-rotor quad-plane (offline) |
+| `output_guard.h` | last checks before the actuators: non-finite commands, servo indices |
 | `box_ls.h` | box-constrained least squares |
 | `common/` | frame conversions, super-twisting step, effectiveness estimator |
 

@@ -49,7 +49,7 @@ install(DIRECTORY launch config
   DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
-  foreach(_t headroom_test contact_mode_test)
+  foreach(_t headroom_test contact_mode_test output_guard_test)
     add_executable(${_t} test/${_t}.cpp)
     target_link_libraries(${_t} Eigen3::Eigen)
     add_test(NAME ${_t} COMMAND ${_t})

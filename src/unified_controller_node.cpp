@@ -46,6 +46,7 @@
 
 #include "tiltrotor_unified_control/common/px4_frame_conversions.h"
 #include "tiltrotor_unified_control/indi_nca_controller.h"
+#include "tiltrotor_unified_control/output_guard.h"
 #include "tiltrotor_unified_control/unified_controller.h"
 #include "tiltrotor_unified_control/velocity_debias.h"
 
@@ -95,6 +96,7 @@ public:
         tilt0_max_ = declare_parameter<double>("tilt0_max_deg", tilt_max_deg_);
         tilt1_min_ = declare_parameter<double>("tilt1_min_deg", tilt_min_deg_);
         tilt1_max_ = declare_parameter<double>("tilt1_max_deg", tilt_max_deg_);
+        checkOutputMapping();
         // Law configuration (defaults are the offline-validated ones).
         unified::UnifiedConfig cfg;
         cfg.dt = 0.01;
@@ -546,11 +548,18 @@ private:
         if (burst_on_) { hold([this, msg]() { handleAngularVelocity(msg); }); return; }
         handleAngularVelocity(msg);
     }
+    void rejected(const char *what) {
+        RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "Non-finite %s message ignored.", what);
+    }
     void handleOdometry(const px4_msgs::msg::VehicleOdometry::SharedPtr msg) {
         Eigen::Quaterniond q;
-        px4_frames::eigenOdometryFromPX4Msg(msg, p_, q, v_, omega_);
+        Eigen::Vector3d p, v, w;
+        px4_frames::eigenOdometryFromPX4Msg(msg, p, q, v, w);
+        // PX4 marks an invalid state with NaN: such a message counts as not received.
+        if (!p.allFinite() || !v.allFinite() || !w.allFinite() || !q.coeffs().allFinite()) { return rejected("odometry"); }
+        p_ = p; omega_ = w;
         odo_sample_us_ = msg->timestamp_sample;
-        v_ = debias_.update(p_, v_, 1e-6 * static_cast<double>(msg->timestamp_sample));
+        v_ = debias_.update(p_, v, 1e-6 * static_cast<double>(msg->timestamp_sample));
         q.normalize();
         R_ = q.toRotationMatrix();
         have_odom_ = true;
@@ -558,8 +567,10 @@ private:
         RCLCPP_INFO_ONCE(get_logger(), "First odometry.");
     }
     void handleSensorCombined(const px4_msgs::msg::SensorCombined::SharedPtr msg) {
-        a_spf_ = px4_frames::rotateVectorFromToFRD_FLU(Eigen::Vector3d(
+        const Eigen::Vector3d a = px4_frames::rotateVectorFromToFRD_FLU(Eigen::Vector3d(
             msg->accelerometer_m_s2[0], msg->accelerometer_m_s2[1], msg->accelerometer_m_s2[2]));
+        if (!a.allFinite()) { return rejected("accelerometer"); }
+        a_spf_ = a;
         accel_fresh_ = true;
         accel_stamp_ = now().seconds();
         RCLCPP_INFO_ONCE(get_logger(), "First specific force.");
@@ -580,9 +591,11 @@ private:
         rng_stamp_ = now().seconds();
     }
     void handleAngularVelocity(const px4_msgs::msg::VehicleAngularVelocity::SharedPtr msg) {
-        imu_sample_us_ = msg->timestamp_sample;
-        omega_dot_ = px4_frames::rotateVectorFromToFRD_FLU(
+        const Eigen::Vector3d wd = px4_frames::rotateVectorFromToFRD_FLU(
             Eigen::Vector3d(msg->xyz_derivative[0], msg->xyz_derivative[1], msg->xyz_derivative[2]));
+        if (!wd.allFinite()) { return rejected("angular acceleration"); }
+        imu_sample_us_ = msg->timestamp_sample;
+        omega_dot_ = wd;
         RCLCPP_INFO_ONCE(get_logger(), "First angular acceleration.");
     }
     void onStatus(const px4_msgs::msg::VehicleStatus::SharedPtr msg) {
@@ -597,6 +610,7 @@ private:
             controller_.reset(x0);
             baseline_.setState(p_, v_, R_, omega_);
             baseline_.reset(x0);
+            guard_.reset(x0);
             z_engage_ = p_.z();
             engaged_t_ = now().seconds();
             airborne_ = false;
@@ -608,6 +622,17 @@ private:
             RCLCPP_INFO(get_logger(), "Offboard + armed: unified controller engaged at z = %.2f m.", p_.z());
         }
         active_ = active;
+    }
+    // A wrong mapping would write outside the message or drive the wrong servo: refuse to start.
+    void checkOutputMapping() const {
+        unified::checkServoIndices({{"servo_tilt0", idx_tilt0_, true}, {"servo_tilt1", idx_tilt1_, true},
+                                    {"servo_ail_l", idx_ail_l_, false}, {"servo_ail_r", idx_ail_r_, false},
+                                    {"servo_elev", idx_elev_, false}, {"servo_rud", idx_rud_, false}},
+                                   static_cast<int>(px4_msgs::msg::ActuatorServos().control.size()));
+        if (!(ec_max_ > ec_min_) || !(tilt0_max_ > tilt0_min_) || !(tilt1_max_ > tilt1_min_) || !(travel_ail_ > 0.0) ||
+            !(travel_elev_ > 0.0) || !(travel_rud_ > 0.0)) {
+            throw std::invalid_argument("empty output range: check ec_min/max, tilt*_min/max_deg, surface_travel_*_deg");
+        }
     }
     // PX4 publishes the land detector at 1 Hz at least; without a recent message the pad is assumed.
     void engageInAir() {
@@ -623,6 +648,7 @@ private:
         z_engage_ = std::isfinite(ground_height_.z_ground) ? ground_height_.z_ground : -1e3;
         controller_.reset();   // hover thrust, nacelles up
         baseline_.reset();
+        guard_.reset(controller_.actuatorState());
         landed_ = false;
         airborne_ = true;
         if (t_airborne_ < 0.0) { t_airborne_ = now().seconds(); }
@@ -641,6 +667,15 @@ private:
     void onTrajectory(const trajectory_msgs::msg::MultiDOFJointTrajectoryPoint &msg) {
         if (msg.transforms.empty()) { return; }
         const auto &tr = msg.transforms[0];
+        double sum = tr.translation.x + tr.translation.y + tr.translation.z + tr.rotation.w + tr.rotation.x +
+                     tr.rotation.y + tr.rotation.z;
+        if (!msg.velocities.empty()) {
+            const auto &l = msg.velocities[0].linear; sum += l.x + l.y + l.z;
+        }
+        if (!msg.accelerations.empty()) {
+            const auto &l = msg.accelerations[0].linear; sum += l.x + l.y + l.z;
+        }
+        if (!std::isfinite(sum)) { return rejected("reference"); }   // the sum is NaN or inf if any term is
         p_r_ = Eigen::Vector3d(tr.translation.x, tr.translation.y, tr.translation.z);
         psi_r_ = yawOf(Eigen::Quaterniond(tr.rotation.w, tr.rotation.x, tr.rotation.y, tr.rotation.z));
         v_r_.setZero();
@@ -657,7 +692,7 @@ private:
     }
 
     void publishOffboardMode() {
-        if (have_odom_ && stale(odom_stamp_)) { return; }
+        if ((have_odom_ && stale(odom_stamp_)) || guard_.lost()) { return; }
         px4_msgs::msg::OffboardControlMode m;
         m.position = false; m.velocity = false; m.acceleration = false;
         m.attitude = false; m.body_rate = false; m.thrust_and_torque = false;
@@ -896,17 +931,30 @@ private:
         return u;
     }
 
+    // The command that may be published (output_guard.h).
+    const unified::Act &guarded(const unified::Act &u) {
+        const unified::Act &out = guard_.filter(u);
+        if (guard_.badCycles() > 0) {
+            RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 200, "Non-finite command (%d cycles in a row): %s.",
+                                  guard_.badCycles(),
+                                  guard_.lost() ? "commands stopped, PX4's offboard-loss failsafe takes over"
+                                                : "last finite command held");
+        }
+        if (guard_.restart()) { controller_.reset(out); baseline_.reset(out); }
+        return out;
+    }
+
     void publishActuators(const unified::Act &u_ctl) {
         using unified::ActIdx;
-        const unified::Act u = injected(u_ctl);
+        const unified::Act u = injected(guarded(u_ctl));
+        if (guard_.lost()) { return; }
         last_pub_ = u;
         const float nan = std::nanf("1");
         px4_msgs::msg::ActuatorMotors mm;
         const double span = ec_max_ - ec_min_;
         for (int i = 0; i < 12; ++i) { mm.control[i] = nan; }
         for (int i = 0; i < 3; ++i) {
-            const double thr = std::clamp((u(i) - ec_min_) / span, 0.0, 1.0);
-            mm.control[i] = std::isfinite(thr) ? static_cast<float>(thr) : 0.0f;
+            mm.control[i] = static_cast<float>(std::clamp((u(i) - ec_min_) / span, 0.0, 1.0));
         }
         mm.reversible_flags = 0;
         mm.timestamp = now().nanoseconds() / 1000;
@@ -916,13 +964,11 @@ private:
         px4_msgs::msg::ActuatorServos sm;
         for (int i = 0; i < 8; ++i) { sm.control[i] = nan; }
         auto surf = [&](double rad, double travel, double sign) {
-            const double n = sign * rad * 180.0 / M_PI / travel;
-            return static_cast<float>(std::isfinite(n) ? std::clamp(n, -1.0, 1.0) : 0.0);
+            return static_cast<float>(std::clamp(sign * rad * 180.0 / M_PI / travel, -1.0, 1.0));
         };
         auto tilt = [&](double rad, double lo, double hi, double sign) {
             const double deg = std::clamp(rad * 180.0 / M_PI, lo, hi);
-            const double n = sign * (2.0 * (deg - lo) / (hi - lo) - 1.0);
-            return static_cast<float>(std::isfinite(n) ? std::clamp(n, -1.0, 1.0) : 0.0);
+            return static_cast<float>(std::clamp(sign * (2.0 * (deg - lo) / (hi - lo) - 1.0), -1.0, 1.0));
         };
         if (idx_ail_l_ >= 0) { sm.control[idx_ail_l_] = surf(u(unified::AIL_L), travel_ail_, sign_ail_); }
         if (idx_ail_r_ >= 0) { sm.control[idx_ail_r_] = surf(u(unified::AIL_R), travel_ail_, sign_ail_); }
@@ -1069,6 +1115,7 @@ private:
     double psi_r_ = 0.0;
     bool have_odom_ = false, have_ref_ = false, accel_fresh_ = false, active_ = false, airborne_ = false;
     unified::Act last_pub_ = unified::Act::Zero();
+    unified::CommandGuard guard_;
     size_t fdi_reported_ = 0;
     double z_engage_ = 0.0;
     uint64_t odo_sample_us_ = 0;

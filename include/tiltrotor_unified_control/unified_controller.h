@@ -460,6 +460,7 @@ public:
     // the super-twisting integral stays at zero, the wind estimator is idle.
     void setGrounded(bool g) { grounded_ = g; }
     bool grounded() const { return grounded_; }
+    const Act &actuatorState() const { return alloc_.state(); }   // the modelled actuators
     // Height of the body origin above the ground (rangefinder, or its blind-zone upper bound); ok = fresh.
     void setHeightAboveGround(double h, bool ok) { h_ag_ = h; h_ok_ = ok; }
     bool contact() const { return contact_; }
