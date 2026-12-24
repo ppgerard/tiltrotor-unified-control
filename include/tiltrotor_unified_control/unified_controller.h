@@ -931,7 +931,6 @@ public:
             const Vec3 Fp_now = target.F - F_aero_b;
             // Headroom statistics: the fast channel's demand against the plan.
             if (!grounded_) {
-                headroom_.setPrices(solver_.diagnostics().margin_price);
                 const Vec3 &Fpl = solver_.diagnostics().F_p;
                 double z_dem = Fp_now.z();
                 if (s_w > 0.0 && (g.wing_mode & 24)) {   // only the vertical deviation the fast channel is asked for

@@ -59,7 +59,6 @@ struct ConfigSolverConfig {
     // layer's to report. Without it a 10 N backward-stop margin in hover was bought with 30 deg of nose-up
     // pitch, whose own deviations kept the margin pinned (mc8 d35). 0 = off (the previous law, bit-exact).
     double margin_attitude_budget = 0.0;
-    bool margin_prices = false;   // compute ConfigDiagnostics::margin_price each cycle
     double w_trust = 40.0;        // unused since the budget became a hard box (kept so the parameter still parses)
     double w_power = 0.05;        // |F_p| [1/N]: prefers wing lift when it is free
     double w_alpha = 40.0;        // angle-of-attack excess [1/rad]. 200 (near-hard) was tried after the solver
@@ -173,7 +172,6 @@ struct ConfigDiagnostics {
     double cost = 0.0;
     Vec3 shadow_euler = Vec3::Zero();   // attitude of the margin-free shadow solve (trust-region centre)
     bool trust_active = false;          // the margined solution sits on the attitude budget
-    Eigen::Vector3d margin_price = Eigen::Vector3d::Zero();   // d(rotor power)/d(margin) [W/N]: lift, stop, thrust
 };
 
 class ConfigSolver {
@@ -398,7 +396,6 @@ public:
         const Eigen::VectorXd rf = residual(z_, F_req_W, v_air_W, u_aero, true);
         diag_.cost = rf.squaredNorm();
         diag_.F_infeasible = infeasiblePart(diag_.F_p);
-        if (cfg_.margin_prices && use_margins_) { marginPrices(F_req_W, v_air_W, u_aero, decouple); }
         res_trust_ = false;
         res_prev_ = z_prev_;
         return rot(z_);
@@ -460,46 +457,6 @@ public:
     }
 
 private:
-    // Ideal rotor power [W] of the propulsive force at attitude z: thrust times (induced + axial inflow).
-    double rotorPower(const Vec3 &z, const Vec3 &F_req_W, const Vec3 &v_air_W, const Act &u) {
-        const Vec3 keep = diag_.F_p;
-        const double al = diag_.alpha, be = diag_.beta;
-        const auto te = diag_.terms;
-        residual(z, F_req_W, v_air_W, u, true);
-        const Vec3 Fp = diag_.F_p;
-        diag_.F_p = keep; diag_.alpha = al; diag_.beta = be; diag_.terms = te;
-        double area = 0.0;
-        for (const auto &r : model_.rotors) { area += 0.25 * M_PI * r.diameter * r.diameter; }
-        const double T = Fp.norm();
-        const double vin = std::max(0.0, (rot(z).transpose() * v_air_W).dot(Fp) / std::max(T, 1e-3));
-        return T * (0.5 * vin + std::sqrt(0.25 * vin * vin + T / (2.0 * model_.rho * area)));
-    }
-    // Sensitivity of the rotor power to each margin at the solution: dz/dm_i = -H^-1 J_i' dr_i/dm_i on the
-    // attitude axes that are free (an axis on its trust-region bound cannot move), dP/dm_i = grad P . dz/dm_i.
-    // Smoothness rows are left out: this is the settled configuration, not one cycle's step.
-    void marginPrices(const Vec3 &F_req_W, const Vec3 &v_air_W, const Act &u, bool decouple) {
-        const Eigen::VectorXd r0 = residual(z_, F_req_W, v_air_W, u);
-        Eigen::Matrix<double, Eigen::Dynamic, 3> J(r0.size(), 3);
-        Vec3 gP;
-        for (int j = 0; j < 3; ++j) {
-            Vec3 zp = z_, zm = z_;
-            zp(j) += 1e-4; zm(j) -= 1e-4;
-            J.col(j) = (residual(zp, F_req_W, v_air_W, u) - residual(zm, F_req_W, v_air_W, u)) / 2e-4;
-            gP(j) = (rotorPower(zp, F_req_W, v_air_W, u) - rotorPower(zm, F_req_W, v_air_W, u)) / 2e-4;
-        }
-        J.bottomRows(3).setZero();
-        const double bud = cfg_.margin_attitude_budget;
-        for (int j = 0; j < 3; ++j) {
-            const bool held = (j == 2) ? decouple : (trust_on_ && std::abs(z_(j) - z0_(j)) > bud - 1e-3);
-            if (held) { J.col(j).setZero(); gP(j) = 0.0; }
-        }
-        const Mat3 H = J.transpose() * J + 1e-3 * Mat3::Identity();
-        for (int i = 0; i < 3; ++i) {
-            if (r0(2 + i) <= 0.0) { diag_.margin_price(i) = 0.0; continue; }   // margin not binding: free
-            const Vec3 dz = -H.ldlt().solve(Vec3(J.row(2 + i).transpose() * cfg_.w_feasible));
-            diag_.margin_price(i) = gP.dot(dz);
-        }
-    }
     // Damped Gauss-Newton with a step scaled (not clipped per axis) to the slew limits and a backtracking line
     // search on the true cost. The residual reads the flags margins_off_ / res_trust_ and res_prev_.
     // The trust region is a HARD box: the margined attitude is projected into +-budget (roll, pitch) around
