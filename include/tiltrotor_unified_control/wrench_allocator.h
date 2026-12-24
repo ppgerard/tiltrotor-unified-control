@@ -326,6 +326,14 @@ public:
         return cmd_;
     }
 
+    // Study switch (planner run beside the controller that flies): the actuators are another allocation's.
+    void overrideState(const Act &x_seen, const Act &cmd) {
+        x_seen_ = x_seen;
+        cmd_ = cmd;
+        x_ = act_delay_ > 0.0 ? phys_.step(x_seen, cmd, dt_) : x_seen;
+        if (!cmd_hist_.empty()) { cmd_hist_.back() = cmd; }
+        if (!seen_hist_.empty()) { seen_hist_.back() = x_seen; }
+    }
     const Act &state() const { return x_; }
     // The actuator state the plant has NOW (state() delayed by the transport delay).
     // With an extra delay set (a measurement older than its nominal age), the state the plant had that much

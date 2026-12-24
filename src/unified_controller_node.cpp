@@ -397,6 +397,10 @@ public:
             // form), 1 always, 2 only after a fault is told.
             bg.cascaded = static_cast<int>(declare_parameter<int64_t>("b_cascaded", bg.cascaded));
             bg.ftc_weights = declare_parameter<bool>("b_ftc_weights", bg.ftc_weights);
+            bg.cas_plan_hz = declare_parameter<double>("b_cas_plan_hz", bg.cas_plan_hz);   // study switch, 0 = off
+            // The survivable airspeed band the baseline computes once told a fault is published, and the governor
+            // holds the reference inside it, as for our controller. false: the baseline as published.
+            b_band_ = declare_parameter<bool>("b_band", false);
             bg.outer_sta = declare_parameter<bool>("b_outer_sta", false);   // our L1 (same gains) as its outer loop
             bg.sta_lambda = cfg.gains.lambda; bg.sta_k1 = cfg.gains.k1; bg.sta_k2 = cfg.gains.k2;
             bg.sta_beta = cfg.gains.beta; bg.sta_w_limit = cfg.gains.sta_w_limit; bg.sta_accel_max = cfg.gains.accel_max;
@@ -983,12 +987,17 @@ private:
         }
         a.push_back(0.0);   // gust estimate / wing share: not in the baseline
         a.push_back(0.0);
+        if (b_band_ && baseline_.band().ready()) {   // fields 75, 76 as publishDiagnostics
+            a.push_back(baseline_.band().floor());
+            a.push_back(baseline_.band().ceiling());
+        }
         diag_pub_->publish(m);
     }
 
     static bool law_check_wing(const unified::UnifiedConfig &c) { return c.gains.wing_q_hi > c.gains.wing_q_lo; }
     unified::UnifiedController controller_;
     unified::IndiNcaController baseline_;
+    bool b_band_ = false;
     int law_ = 0;
     std::string odom_topic_, status_topic_, traj_topic_;
     double ec_min_ = 10.0, ec_max_ = 1139.0, surface_travel_deg_ = 45.0, tilt_min_deg_ = -7.0, tilt_max_deg_ = 90.0;

@@ -111,6 +111,9 @@ struct IndiNcaGains {
     // set, applied to ours): stage 1 motors x7, attitude x0.01, linear accelerations x10 (x, y) and x2 (z),
     // angular x0.1; stage 2 yaw acceleration x0.5.
     bool ftc_weights = true;
+    // Study switch, with `cascaded`: stage 1 plans the attitude for a low-passed linear demand (reference
+    // acceleration unfiltered, feedback low-passed at this frequency, as our configuration layer) [Hz]; 0 = off.
+    double cas_plan_hz = 0.0;
 };
 
 class IndiNcaController {
@@ -308,7 +311,7 @@ public:
             return r;
         };
         VecZ z;
-        const bool cas = g_.cascaded == 1 || (g_.cascaded == 2 && fault_);
+        const bool cas = ext_att_ || g_.cascaded == 1 || (g_.cascaded == 2 && fault_);
         if (cas) {
             z = cascadedSolve(z0, ydot0, a_des, r_cmd, Kv, eul, lo, hi, sc, wv, wu, ud, wdt, v_air_W, psi);
         } else {
@@ -392,6 +395,15 @@ public:
     }
 
     const Vec3 &attitudeCommand() const { return att_cmd_; }
+    // Study switches (off unless called): roll and pitch planned by another controller (the actuators are then
+    // allocated at the current attitude, stage 2 of the cascaded form), and the actuators driven by another
+    // allocation when this controller only plans.
+    void setExternalAttitude(double roll, double pitch) { ext_att_ = true; ext_roll_ = roll; ext_pitch_ = pitch; }
+    void overrideActuators(const Act &x, const Act &cmd) {
+        x_ = x; cmd_ = cmd;
+        if (!cmd_hist_.empty()) { cmd_hist_.back() = cmd; }
+    }
+    const Act &command() const { return cmd_; }
 
 private:
     // Box-constrained Gauss-Newton on ||wv (f(z) - target)||^2 + gamma ||wu (z - ud)||^2 (+ the differential-tilt
@@ -466,7 +478,13 @@ private:
         };
         // stage 1: the attitude, for the linear demand (angular demand zero)
         Eigen::Matrix<double, 6, 1> y1;
-        y1 << a_des, Vec3::Zero();
+        Vec3 a_plan = a_des;
+        if (g_.cas_plan_hz > 0.0) {
+            if (!cas_init_) { a_fb_lp_ = a_des - ar_; }
+            a_fb_lp_ += (1.0 - std::exp(-dt_ * 2.0 * M_PI * g_.cas_plan_hz)) * ((a_des - ar_) - a_fb_lp_);
+            a_plan = ar_ + a_fb_lp_;
+        }
+        y1 << a_plan, Vec3::Zero();
         Eigen::Matrix<double, 6, 1> wv1 = wv;
         VecZ wu1 = wu;
         if (fw) {
@@ -476,7 +494,8 @@ private:
             wv1.tail<3>() *= 0.1;
         }
         if (!cas_init_) { sol1_ = z0; sol2_ = z0; cas_init_ = true; }
-        sol1_ = gnSolve(sol1_, incr(y1), lo, hi, sc, wv1, wu1, ud, wdt, v_air_W, psi);
+        if (ext_att_) { sol1_(kNumAct) = ext_roll_; sol1_(kNumAct + 1) = ext_pitch_; }
+        else { sol1_ = gnSolve(sol1_, incr(y1), lo, hi, sc, wv1, wu1, ud, wdt, v_air_W, psi); }
         const double phi_c = sol1_(kNumAct), th_c = sol1_(kNumAct + 1);
         // attitude error controller: Euler rates, then body rates by the ZYX kinematics (their Eq. 11)
         const double phid = Kv * g_.k_att(0) * (phi_c - eul(0)), thd = Kv * g_.k_att(1) * (th_c - eul(1)), psid = r_cmd;
@@ -568,6 +587,9 @@ private:
     bool hr_init_ = false;
     VecZ sol1_ = VecZ::Zero(), sol2_ = VecZ::Zero();
     bool cas_init_ = false;
+    Vec3 a_fb_lp_ = Vec3::Zero();
+    bool ext_att_ = false;
+    double ext_roll_ = 0.0, ext_pitch_ = 0.0;
 };
 
 }  // namespace unified

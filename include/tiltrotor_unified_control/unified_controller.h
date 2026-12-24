@@ -808,6 +808,7 @@ public:
             R_s_ = R_s_ * Eigen::AngleAxisd(step, aa.axis()).toRotationMatrix();
             R_d = R_s_;
         }
+        if (ext_att_) { R_d = solver_.imposeRollPitch(ext_roll_, ext_pitch_, F_cfg_lp_, v_air_lp_, x_act); }
         diag_.mz_demand = mz_lp_;
         diag_.yaw_margin = solver_.yawMargin();
         diag_.heading_weight = hw;
@@ -1160,6 +1161,10 @@ public:
 
     const UnifiedDiagnostics &diagnostics() const { return diag_; }
     const ConfigDiagnostics &configDiagnostics() const { return solver_.diagnostics(); }
+    // Study switches (off unless called): roll and pitch planned by another controller, and the actuators driven
+    // by another allocation when this controller only plans.
+    void setExternalAttitude(double roll, double pitch) { ext_att_ = true; ext_roll_ = roll; ext_pitch_ = pitch; }
+    void overrideActuators(const Act &x_seen, const Act &cmd) { alloc_.overrideState(x_seen, cmd); }
     const WrenchAllocator &allocator() const { return alloc_; }
     const Vec3 &staState() const { return w_sta_; }
     const Headroom &headroom() const { return headroom_; }
@@ -1258,6 +1263,7 @@ public:
     int effectivenessUpdates() const { return eff_.updates(); }
 
 private:
+    bool ext_att_ = false; double ext_roll_ = 0.0, ext_pitch_ = 0.0;
     bool direct_init_ = false;
     bool gust_init_ = false;
     Vec3 Fd_slow_ = Vec3::Zero();

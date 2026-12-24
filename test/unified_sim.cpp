@@ -116,6 +116,10 @@ struct Options {
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
     int hm = -1; double heps = -1, hgam = -1, htau = -1, hkmax = -1, hkmin = -1; int hcent = -1; std::string hscale; double hprice = 0, hemin = -1, hemax = -1; int hscore = -1; double tbud = -1, wtrust = -1, hrate = -1;   // calibrated headroom (headroom.h)
     std::string csv;
+    double bcin = 0.0;     // baseline, cascaded: stage 1's feedback low-pass [Hz] (0 off)
+    int swap = 0;          // 1 (law=1): the baseline flies the roll and pitch our configuration layer plans;
+                           // 2 (law=0): our controller flies the roll and pitch the baseline plans
+    double lamz = -1.0;    // our outer loop's vertical surface slope alone, after lam
     std::string trace;   // per-cycle trace for figures: reference, airspeed, band, detector, actuators
     std::string fault;   // plant-side faults, see parseFaults()
     double ffdi = -1.0;  // tell the controller the true fault this long after it [s] (<0: never)
@@ -399,6 +403,9 @@ Options parse(int argc, char **argv) {
         else if (k == "bdelay") { o.bdelay = std::stod(v); }
         else if (k == "bsta") { o.bsta = std::stoi(v); }
         else if (k == "bcasc") { o.bcasc = std::stoi(v); }
+        else if (k == "bcin") { o.bcin = std::stod(v); }
+        else if (k == "swap") { o.swap = std::stoi(v); }
+        else if (k == "lamz") { o.lamz = std::stod(v); }
         else if (k == "bftw") { o.bftw = std::stoi(v); }
         else if (k == "bkvs") { o.bkvs = std::stod(v); }
         else if (k == "bslam") { o.bslam = std::stod(v); }
@@ -764,6 +771,7 @@ int main(int argc, char **argv) {
     cfg.att_predict_ref = o.apred < 0.0 ? -1.0 : o.apred * 1e-3;
     if (o.kr >= 0) { cfg.gains.K_R *= o.kr; }
     if (o.lam >= 0) { cfg.gains.lambda *= o.lam; }
+    if (o.lamz >= 0) { cfg.gains.lambda(2) *= o.lamz; }
     if (o.rel >= 0) { cfg.air.release_hold_s = o.rel; }
     if (o.k1s >= 0) { cfg.gains.k1 *= o.k1s; }
     if (o.k2s >= 0) { cfg.gains.k2 *= o.k2s; }
@@ -814,6 +822,7 @@ int main(int argc, char **argv) {
         if (o.bhrw >= 0) { bg.hr_weight = o.bhrw; }
         bg.cascaded = o.bcasc;   // the cascaded allocation (Mancinelli, Voss and Smeur 2025)
         bg.ftc_weights = o.bftw != 0;
+        bg.cas_plan_hz = o.bcin;
         if (o.bhrhz > 0) { bg.hr_plan_hz = o.bhrhz; }
         B.configure(cfg.model, cfg.dyn, cfg.air, bg, cfg.dt);
         B.setStateDelay(cfg.state_delay);
@@ -914,6 +923,7 @@ int main(int argc, char **argv) {
     Vec3 gyro_prev = Vec3::Zero(), wdot_f = Vec3::Zero(), wdot_f2 = Vec3::Zero();
     const double a30 = 1.0 - std::exp(-dt_sim * 2 * M_PI * (std::getenv("USIM_WDOT_HZ") ? std::atof(std::getenv("USIM_WDOT_HZ")) : 30.0));   // test only: the gyro-derivative filter
 
+    std::vector<double> plan_rate; double plan_lag2 = 0.0; long plan_n = 0; Vec3 plan_last = Vec3::Zero();
     FILE *csv = o.csv.empty() ? nullptr : std::fopen(o.csv.c_str(), "w");
     FILE *trc = o.trace.empty() ? nullptr : std::fopen(o.trace.c_str(), "w");
     if (trc) {
@@ -1132,7 +1142,27 @@ int main(int argc, char **argv) {
         }
         if (o.true_wind) { C.setWindOverride(true, o.true_wind == 2 ? Vec3(P.wind_mean) : Vec3(P.wind())); }   // 2: the mean wind only
         const auto tc0 = std::chrono::steady_clock::now();
+        if (o.swap == 1 && o.law == 1) {          // ours plans on the baseline's actuators, the baseline flies the plan
+            C.overrideActuators(B.actuatorState(), B.command());
+            C.update();
+            const Vec3 z = ConfigSolver::euler(C.diagnostics().R_d);
+            B.setExternalAttitude(z(0), z(1));
+        } else if (o.swap == 2 && o.law == 0) {   // the baseline plans on our actuators, ours flies the plan
+            B.overrideActuators(C.allocator().stateSeen(), C.allocator().command());
+            B.update();
+            C.setExternalAttitude(B.attitudeCommand()(0), B.attitudeCommand()(1));
+        }
         cmd = (o.law == 2) ? M.update() : (o.law == 1) ? B.update() : C.update();
+        {   // planned attitude (roll, pitch): how fast it moves, how far the aircraft is from it
+            const Vec3 pl = (o.law == 1) ? B.attitudeCommand() : ConfigSolver::euler(C.diagnostics().R_d);
+            const Vec3 at = ConfigSolver::euler(d.R);
+            if (t > 5.0) {
+                if (plan_n > 0) { plan_rate.push_back((pl - plan_last).head<2>().norm() / dt_ctl); }
+                plan_lag2 += (pl - at).head<2>().squaredNorm();
+                ++plan_n;
+            }
+            plan_last = pl;
+        }
         const double tc_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc0).count();
         ctl_us.push_back(tc_us);
         if (o.law != 1) { fault_evals_max = std::max(fault_evals_max, C.faultEvaluationsLastCycle()); }
@@ -1294,6 +1324,15 @@ int main(int argc, char **argv) {
     std::printf("  PATH rms %.1f cm, max %.1f cm, delay %.1f s, kappa min %.2f\n",
                 100 * std::sqrt(path_e2 / std::max(1, path_n)), 100 * path_emax, o.gov ? t_done - T : 0.0,
                 kappa_min_seen);
+    if (!plan_rate.empty()) {
+        double r2 = 0.0;
+        for (double x : plan_rate) { r2 += x * x; }
+        std::sort(plan_rate.begin(), plan_rate.end());
+        std::printf("  PLAN rate rms %.2f p99.9 %.2f deg/s, attitude minus plan rms %.3f deg\n",
+                    std::sqrt(r2 / plan_rate.size()) * 180 / M_PI,
+                    plan_rate[static_cast<size_t>(0.999 * (plan_rate.size() - 1))] * 180 / M_PI,
+                    std::sqrt(plan_lag2 / plan_n) * 180 / M_PI);
+    }
     std::printf("  AIRDATA rejected %d, gate recoveries %d\n", C.airData().rejected(), C.airData().recoveries());
     {
         const Headroom &H = (o.law == 1) ? B.headroom() : C.headroom();

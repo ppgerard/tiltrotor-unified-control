@@ -404,6 +404,18 @@ public:
         return rot(z_);
     }
 
+    // Study switch: replace the solution's roll and pitch by another planner's (heading kept) and price the
+    // configuration there, so that what reads the plan (propulsive force) is consistent with it.
+    Mat3 imposeRollPitch(double roll, double pitch, const Vec3 &F_req_W, const Vec3 &v_air_W, const Act &u) {
+        Act u_aero = u;
+        for (int i = AIL_L; i <= RUD; ++i) { u_aero(i) = 0.0; }
+        for (int i = W0; i <= W2; ++i) { u_aero(i) = 0.0; }
+        z_(0) = roll; z_(1) = pitch;
+        residual(z_, F_req_W, v_air_W, u_aero, true);
+        diag_.F_infeasible = infeasiblePart(diag_.F_p);
+        return rot(z_);
+    }
+
     const ConfigDiagnostics &diagnostics() const { return diag_; }
     const Vec3 &euler() const { return z_; }
     const Act &jointActuators() const { return uj_; }
