@@ -5,6 +5,7 @@
 
 Starts:
   unified_controller_node     the law (config/t2_unified_hw.yaml)   [controller:=unified]
+                              controller:=indi: the paper's INDI baseline (+ config/t2_indi_baseline.yaml)
   px4_vtol_bridge_node        the same reference flown by PX4's VTOL stack [controller:=px4vtol]
   envelope_trajectory_node    the scenario, starting WHERE THE AIRCRAFT IS when offboard is engaged
                               (takeoff_alt 0): take off manually, hand over at altitude
@@ -34,6 +35,7 @@ from launch_ros.actions import Node
 def generate_launch_description():
     share = get_package_share_directory('tiltrotor_unified_control')
     hw = os.path.join(share, 'config', 't2_unified_hw.yaml')
+    indi = os.path.join(share, 'config', 't2_indi_baseline.yaml')
 
     scenario = LaunchConfiguration('scenario')
     controller = LaunchConfiguration('controller')
@@ -47,7 +49,8 @@ def generate_launch_description():
                                           'cruise_turns_c (corridor-feasible library only), or rc (RC '
                                           'pilot mode: the sticks fly the unified controller)'),
         DeclareLaunchArgument('controller', default_value='unified',
-                              description="unified, or px4vtol (PX4's own VTOL stack through the bridge)"),
+                              description="unified, indi (the paper's INDI baseline, same node and guards), or px4vtol "
+                                          "(PX4's own VTOL stack through the bridge)"),
         DeclareLaunchArgument('governor', default_value='true',
                               description='Reference governor (our layer L0; ignored for px4vtol)'),
         DeclareLaunchArgument('record', default_value='true', description='ros2 bag record the analysis topics'),
@@ -55,19 +58,22 @@ def generate_launch_description():
                               description='vehicle_status topic name of the flashed firmware'),
     ]
     unified = IfCondition(PythonExpression(["'", controller, "' == 'unified'"]))
+    baseline = IfCondition(PythonExpression(["'", controller, "' == 'indi'"]))
     px4vtol = IfCondition(PythonExpression(["'", controller, "' == 'px4vtol'"]))
-    rc = IfCondition(PythonExpression(["'", scenario, "' == 'rc' and '", controller, "' == 'unified'"]))
+    rc = IfCondition(PythonExpression(["'", scenario, "' == 'rc' and '", controller, "' != 'px4vtol'"]))
     envelope = IfCondition(PythonExpression(["'", scenario, "' != 'rc'"]))
 
     nodes = [
         Node(package='tiltrotor_unified_control', executable='unified_controller_node', name='unified_controller',
              parameters=[hw, {'status_topic': status_topic}], output='screen', condition=unified),
+        Node(package='tiltrotor_unified_control', executable='unified_controller_node', name='unified_controller',
+             parameters=[hw, indi, {'status_topic': status_topic}], output='screen', condition=baseline),
         Node(package='tiltrotor_unified_control', executable='px4_vtol_bridge_node', name='px4_vtol_bridge',
              parameters=[{'fw_speed': 12.0, 'mc_speed': 9.0}], output='screen', condition=px4vtol),
         Node(package='tiltrotor_unified_control', executable='envelope_trajectory_node', name='envelope_trajectory',
              parameters=[{'scenario': scenario, 'takeoff_alt': 0.0, 'restart_on_reengage': True, 'status_topic': status_topic,
                           'gov_enable': PythonExpression(["'", governor, "' == 'true' and '", controller,
-                                                          "' == 'unified'"]),
+                                                          "' != 'px4vtol'"]),
                           'gov_v_air_max': 22.0}],
              output='screen', condition=envelope),
         Node(package='tiltrotor_stsmc_landing', executable='rc_pilot_node', name='rc_pilot',

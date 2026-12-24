@@ -1,0 +1,25 @@
+# The unified INDI baseline on the real T2 (t2_unified_hw.launch.py controller:=indi), loaded ON TOP of t2_unified_hw.yaml: the vehicle,
+# the outputs, the engagement and the lost-input guards are the same lines for both controllers.
+# Gains: the paper's baseline, arm `sota6` of tools/unified_mc_run.sh in the workspace (tuned offline by automatic search), unchanged.
+unified_controller:
+  ros__parameters:
+    law: 1
+    b_outer_sta: true
+    b_rmax_deg: 45.0
+    b_att: 2.0392
+    b_rate: 1.0384
+    b_wn: 27.193
+    b_gamma: 0.019079
+    b_wang: 13.596
+    b_kpsi: 0.95275
+    b_wtilt: 0.11094
+    b_watt: 0.12028
+    b_sta_lam_xy: 0.36637
+    b_sta_lam_z: 1.6291
+    b_sta_k1_xy: 0.82136
+    b_sta_k2_xy: 1.6626
+    b_wdtilt: 4.2146
+    b_kv_sched: 0.0043914
+    # [BENCH] The simulator's value was 5.9309 when ours was 8.0 (act_delay_ms). Move it by the same amount as act_delay_ms
+    # (10.0 in the hardware file: + 2.0), so that a longer real delay is modelled for both.
+    b_act_delay_ms: 7.9309
