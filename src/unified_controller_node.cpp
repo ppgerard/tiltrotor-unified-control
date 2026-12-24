@@ -39,6 +39,7 @@
 #include <px4_msgs/msg/sensor_combined.hpp>
 #include <px4_msgs/msg/vehicle_angular_velocity.hpp>
 #include <px4_msgs/msg/vehicle_odometry.hpp>
+#include <px4_msgs/msg/vehicle_land_detected.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <trajectory_msgs/msg/multi_dof_joint_trajectory_point.hpp>
@@ -248,6 +249,13 @@ public:
         // weight on the rotors, and in a 9 m/s crosswind the unloaded gear skidded 1.5 m.
         touchdown_idle_ = declare_parameter<bool>("touchdown_idle", true);
         takeoff_idle_ = declare_parameter<bool>("takeoff_idle", true);
+        // Engagement in the air (offboard entered while PX4 reports the vehicle flying): start at hover thrust with
+        // the observers running, instead of the pad's idle rotors, which drop the aircraft 1 m (SITL, 6 Dec).
+        air_engage_ = declare_parameter<bool>("air_engage", false);
+        // Odometry older than this: stop commanding, so that PX4's offboard-loss failsafe takes over. A reference
+        // older than this: brake it to a hold. A stale IMU sample is not used. 0: no guard.
+        stale_timeout_ = 1e-3 * declare_parameter<double>("stale_timeout_ms", 0.0);
+        ref_brake_ = declare_parameter<double>("ref_loss_decel", 1.0);
         // Structural / gain variants (exploration; the defaults are the shipped law).
         cfg.gains.K_R *= declare_parameter<double>("att_kr_scale", 1.0);
         cfg.gains.K_W *= declare_parameter<double>("att_kw_scale", 1.0);
@@ -431,6 +439,13 @@ public:
             odom_topic_, qos, std::bind(&UnifiedControllerNode::onOdometry, this, _1));
         status_sub_ = create_subscription<px4_msgs::msg::VehicleStatus>(
             status_topic_, qos, std::bind(&UnifiedControllerNode::onStatus, this, _1));
+        if (air_engage_) {
+            land_sub_ = create_subscription<px4_msgs::msg::VehicleLandDetected>(
+                "/fmu/out/vehicle_land_detected", qos, [this](const px4_msgs::msg::VehicleLandDetected::SharedPtr m) {
+                    px4_flying_ = !m->landed && !m->maybe_landed && !m->ground_contact;
+                    land_stamp_ = now().seconds();
+                });
+        }
         accel_sub_ = create_subscription<px4_msgs::msg::SensorCombined>(
             "/fmu/out/sensor_combined", qos, std::bind(&UnifiedControllerNode::onSensorCombined, this, _1));
         wdot_sub_ = create_subscription<px4_msgs::msg::VehicleAngularVelocity>(
@@ -539,12 +554,14 @@ private:
         q.normalize();
         R_ = q.toRotationMatrix();
         have_odom_ = true;
+        odom_stamp_ = now().seconds();
         RCLCPP_INFO_ONCE(get_logger(), "First odometry.");
     }
     void handleSensorCombined(const px4_msgs::msg::SensorCombined::SharedPtr msg) {
         a_spf_ = px4_frames::rotateVectorFromToFRD_FLU(Eigen::Vector3d(
             msg->accelerometer_m_s2[0], msg->accelerometer_m_s2[1], msg->accelerometer_m_s2[2]));
         accel_fresh_ = true;
+        accel_stamp_ = now().seconds();
         RCLCPP_INFO_ONCE(get_logger(), "First specific force.");
     }
     // Height of the body origin above the ground. Inside the minimum range the beam is silent (inf): the body
@@ -587,10 +604,40 @@ private:
             // at hover thrust with nothing climbing, the aircraft is weightless on the pad and
             // a steady wind slides it metres before lift-off (measured 1.9-2.5 m in 4 s at 3 m/s).
             landed_ = takeoff_idle_;
+            if (air_engage_) { engageInAir(); }
             RCLCPP_INFO(get_logger(), "Offboard + armed: unified controller engaged at z = %.2f m.", p_.z());
         }
         active_ = active;
     }
+    // PX4 publishes the land detector at 1 Hz at least; without a recent message the pad is assumed.
+    void engageInAir() {
+        p_r_ = p_; v_r_.setZero(); a_r_.setZero(); psi_r_ = yawOf(Eigen::Quaterniond(R_));
+        ref_stamp_ = now().seconds();
+        if (land_stamp_ < 0.0 || now().seconds() - land_stamp_ > 2.5) {
+            RCLCPP_ERROR(get_logger(), "No recent vehicle_land_detected: engaging as on the pad (rotors idle).");
+            return;
+        }
+        if (!px4_flying_) { return; }
+        // The engagement height is not the ground: touchdown and contact use the rangefinder's ground level, and stay
+        // off if it never saw the ground.
+        z_engage_ = std::isfinite(ground_height_.z_ground) ? ground_height_.z_ground : -1e3;
+        controller_.reset();   // hover thrust, nacelles up
+        baseline_.reset();
+        landed_ = false;
+        airborne_ = true;
+        if (t_airborne_ < 0.0) { t_airborne_ = now().seconds(); }
+        RCLCPP_INFO(get_logger(), "Engaged in the air: hover thrust, observers running.");
+    }
+    // A reference that stopped arriving: keep its direction, bring its speed to zero, hold there.
+    void brakeReference(double dt) {
+        const double v = v_r_.norm();
+        const double a = std::min(ref_brake_, v / dt);
+        a_r_ = v > 1e-6 ? Eigen::Vector3d(-a * v_r_ / v) : Eigen::Vector3d::Zero();
+        p_r_ += v_r_ * dt + 0.5 * a_r_ * dt * dt;
+        v_r_ += a_r_ * dt;
+        RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "Reference lost: braking to a hold.");
+    }
+    bool stale(double stamp) const { return stale_timeout_ > 0.0 && now().seconds() - stamp > stale_timeout_; }
     void onTrajectory(const trajectory_msgs::msg::MultiDOFJointTrajectoryPoint &msg) {
         if (msg.transforms.empty()) { return; }
         const auto &tr = msg.transforms[0];
@@ -606,9 +653,11 @@ private:
                                    msg.accelerations[0].linear.z);
         }
         have_ref_ = true;
+        ref_stamp_ = now().seconds();
     }
 
     void publishOffboardMode() {
+        if (have_odom_ && stale(odom_stamp_)) { return; }
         px4_msgs::msg::OffboardControlMode m;
         m.position = false; m.velocity = false; m.acceleration = false;
         m.attitude = false; m.body_rate = false; m.thrust_and_torque = false;
@@ -624,6 +673,16 @@ private:
             return;
         }
         if (!active_) { return; }
+        if (stale(odom_stamp_)) {
+            RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
+                                  "Odometry lost for %.0f ms: commands stopped, PX4's offboard-loss failsafe takes over.",
+                                  1e3 * (now().seconds() - odom_stamp_));
+            return;
+        }
+        if (stale_timeout_ > 0.0) {
+            accel_fresh_ = !stale(accel_stamp_);
+            if (have_ref_ && stale(ref_stamp_)) { brakeReference(0.01); }
+        }
         if (!have_ref_) {   // hold where engaged until a reference arrives
             p_r_ = p_; v_r_.setZero(); a_r_.setZero(); psi_r_ = yawOf(Eigen::Quaterniond(R_));
         }
@@ -999,6 +1058,9 @@ private:
     double tilt0_min_ = -7.0, tilt0_max_ = 90.0, tilt1_min_ = -7.0, tilt1_max_ = 90.0;
     double touchdown_hold_ = 0.2, touchdown_timer_ = 0.0, a_z_lp_ = 0.0;
     bool touchdown_idle_ = true, takeoff_idle_ = true, landed_ = false;
+    bool air_engage_ = false, px4_flying_ = false;
+    double land_stamp_ = -1.0, odom_stamp_ = 0.0, accel_stamp_ = 0.0, ref_stamp_ = 0.0;
+    double stale_timeout_ = 0.0, ref_brake_ = 1.0;
 
     Eigen::Vector3d p_ = Eigen::Vector3d::Zero(), v_ = Eigen::Vector3d::Zero(), omega_ = Eigen::Vector3d::Zero();
     Eigen::Matrix3d R_ = Eigen::Matrix3d::Identity();
@@ -1027,6 +1089,7 @@ private:
 
     rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_sub_;
+    rclcpp::Subscription<px4_msgs::msg::VehicleLandDetected>::SharedPtr land_sub_;
     rclcpp::Subscription<px4_msgs::msg::SensorCombined>::SharedPtr accel_sub_;
     rclcpp::Subscription<px4_msgs::msg::VehicleAngularVelocity>::SharedPtr wdot_sub_;
     rclcpp::Subscription<px4_msgs::msg::DistanceSensor>::SharedPtr rng_sub_;

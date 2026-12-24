@@ -65,7 +65,7 @@ def generate_launch_description():
         Node(package='tiltrotor_unified_control', executable='px4_vtol_bridge_node', name='px4_vtol_bridge',
              parameters=[{'fw_speed': 12.0, 'mc_speed': 9.0}], output='screen', condition=px4vtol),
         Node(package='tiltrotor_unified_control', executable='envelope_trajectory_node', name='envelope_trajectory',
-             parameters=[{'scenario': scenario, 'takeoff_alt': 0.0, 'status_topic': status_topic,
+             parameters=[{'scenario': scenario, 'takeoff_alt': 0.0, 'restart_on_reengage': True, 'status_topic': status_topic,
                           'gov_enable': PythonExpression(["'", governor, "' == 'true' and '", controller,
                                                           "' == 'unified'"]),
                           'gov_v_air_max': 22.0}],

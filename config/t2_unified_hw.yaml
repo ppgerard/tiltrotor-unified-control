@@ -96,5 +96,9 @@ unified_controller:
     ec_min: 10.0
     ec_max: 1139.0
 
+    # ---- engagement and lost inputs (offboard is entered in flight on the real T2) ----
+    air_engage: true               # hover thrust and observers on at once when PX4 reports the vehicle flying
+    stale_timeout_ms: 300.0        # [BENCH] well above the largest message age the node logs on the bench
+
     # ---- topics (check the names the flashed firmware publishes: ros2 topic list) ----
     status_topic: /fmu/out/vehicle_status_v1

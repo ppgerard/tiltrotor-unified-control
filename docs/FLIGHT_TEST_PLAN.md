@@ -2,7 +2,7 @@
 
 Purpose: validate, on the real aircraft, the claims the paper makes in simulation, safely and in an
 order where every step can only fail in ways the previous step already ruled out.
-Status: hardware launch `t2_unified_hw.launch.py` and config `config/exp/t2_unified_hw.yaml` exist; the
+Status: hardware launch `t2_unified_hw.launch.py` and config `config/t2_unified_hw.yaml` exist; the
 config was brought to the paper's frozen controller on 16 Nov (arm `pap` of the Gazebo campaign mc12:
 calibrated headroom, wing-borne split, incremental inner loop with a modelled loop delay, contact mode),
 with eff_theta 1.3 for the first flights. The values marked [BENCH] must be measured on the aircraft
@@ -90,10 +90,18 @@ before the first flight.
    real span 1.20 m) and `rangefinder_offset`.
 
 ## 2. Safety configuration
-- Safety pilot with RC override (COM_RC_OVERRIDE 1), a mode switch to PX4 Position/VTOL modes, and a
-  motor kill on a switch. Offboard loss -> COM_OBL_RC_ACT (Position). Geofence (GF_ACTION 2,
-  GF_MAX_HOR_DIST set for the field; it is 0 = off on the 1 Sep dump).
+- Safety pilot with a mode switch to PX4 Position/VTOL modes and a motor kill on a switch. The mode switch is
+  the way out of offboard: with COM_RC_OVERRIDE 1 (auto modes only) moving the sticks does not leave it.
+  Offboard loss -> COM_OBL_RC_ACT (Position) after COM_OF_LOSS_T 1 s. RC loss -> Land (NAV_RCL_ACT 3). No
+  geofence (workspace decision 0018).
 - Take off and land MANUALLY (or with PX4) for blocks A-C; hand over to offboard at altitude.
+  **`air_engage` must be true** (it is in the hardware config). Without it the node engages as on the pad, with
+  the rotors at idle: in simulation the aircraft dropped 1.0 m at both handovers of the 6 Dec RC-pilot check.
+  GO/NO-GO: a simulated handover at altitude with this exact configuration loses less than 0.2 m. First real
+  handover at 10 m or higher, in hover, no wind.
+- `stale_timeout_ms`: when the odometry stops, the node stops commanding and PX4 takes over after COM_OF_LOSS_T;
+  when the reference stops, the node brakes it to a hold. Until PX4 takes over the actuators are uncontrolled, so
+  this limits the damage of a lost link and does not replace the link check (1.6).
 - Transitions (block D) at >= 30 m AGL, into the wind, with the field long enough for the corridor
   deceleration (24 s from 16 m/s ~ 190 m of track).
 - Abort criteria (pilot takes over): attitude > 35 deg, altitude loss > 5 m, any oscillation, tracking

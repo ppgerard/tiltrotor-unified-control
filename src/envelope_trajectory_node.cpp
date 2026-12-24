@@ -31,6 +31,8 @@ public:
         scenario_ = declare_parameter<std::string>("scenario", "hover");
         takeoff_alt_ = declare_parameter<double>("takeoff_alt", 25.0);
         climb_rate_ = declare_parameter<double>("climb_rate", 1.5);
+        // Offboard left and entered again: start the scenario again from the vehicle's position (off: it runs on).
+        restart_ = declare_parameter<bool>("restart_on_reengage", false);
         // Reference governor (reference_governor.h): time-scales the scenario so an
         // infeasible demand becomes lag along the path. Off by default.
         {
@@ -57,8 +59,15 @@ public:
         status_sub_ = create_subscription<px4_msgs::msg::VehicleStatus>(
             declare_parameter<std::string>("status_topic", "/fmu/out/vehicle_status_v1"), qos,
             [this](px4_msgs::msg::VehicleStatus::SharedPtr m) {
-                active_ = m->nav_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD &&
-                          m->arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+                const bool active = m->nav_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD &&
+                                    m->arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+                if (restart_ && active_ && !active && started_) {
+                    // Without this the clock runs on while PX4 flies, and the next engagement gets a reference far away.
+                    started_ = false; done_reported_ = false; t_prev_ = 0.0; t_end_wall_ = -1.0;
+                    gov_.reset();
+                    RCLCPP_WARN(get_logger(), "Left offboard: the scenario restarts at the next engagement.");
+                }
+                active_ = active;
             });
         // The controller's wind estimate (indices 44..46 of /unified/diag), for the
         // governor's airspeed cap.
@@ -136,7 +145,7 @@ private:
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr diag_sub_;
     Eigen::Vector3d p_ = Eigen::Vector3d::Zero();
     double yaw_ = 0.0;
-    bool have_odom_ = false, active_ = false, started_ = false, done_reported_ = false;
+    bool have_odom_ = false, active_ = false, started_ = false, done_reported_ = false, restart_ = false;
     rclcpp::Time t0_;
     rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_sub_;
