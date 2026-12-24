@@ -80,9 +80,9 @@ Every parameter is declared with its default and a comment in `src/unified_contr
 | Parameter | Default | Meaning |
 |---|---|---|
 | `law` | 0 | 0: the controller; 1: the INDI baseline |
-| `headroom_mode` | see code | margin to the actuator limits: 2 is the calibrated one, 0 the earlier heuristic reserve |
-| `indi_classical`, `eff_theta` | see code | incremental inner loop and the divisor of its gain |
-| `act_delay_ms`, `sync_age_ref_ms`, `att_predict_ref_ms` | see code | the loop delay and the age of the measurements (measure on the vehicle) |
+| `headroom_mode` | 0 | margin to the actuator limits: 2 is the calibrated one, 0 the earlier heuristic reserve |
+| `indi_classical`, `eff_theta` | false, 1.0 | incremental inner loop and the divisor of its gain |
+| `act_delay_ms`, `sync_age_ref_ms`, `att_predict_ref_ms` | 0, 0, -1 (all off) | the loop delay and the age of the measurements (measure on the vehicle) |
 | `air_engage` | false | offboard entered in flight: start at hover thrust. **Must be true on the vehicle**: without it the rotors go to idle |
 | `stale_timeout_ms` | 0 (off) | lost odometry: stop commanding, PX4 takes over; lost reference: brake to a hold |
 
