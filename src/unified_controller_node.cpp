@@ -1088,9 +1088,13 @@ private:
         }
         a.push_back(0.0);   // gust estimate / wing share: not in the baseline
         a.push_back(0.0);
-        if (b_band_ && baseline_.band().ready()) {   // fields 75, 76 as publishDiagnostics
-            a.push_back(baseline_.band().floor());
-            a.push_back(baseline_.band().ceiling());
+        if (b_band_) {   // fields 75 to 79 as publishDiagnostics; the recorder drops a message of any other length
+            const bool ready = baseline_.band().ready();
+            a.push_back(ready ? baseline_.band().floor() : 0.0);
+            a.push_back(ready ? baseline_.band().ceiling() : 0.0);
+            a.push_back(baseline_.band().started() ? 1.0 : 0.0);
+            a.push_back(0.0);   // it has no detector: faults declared, statistic
+            a.push_back(0.0);
         }
         diag_pub_->publish(m);
     }
