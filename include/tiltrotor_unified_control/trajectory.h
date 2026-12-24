@@ -182,6 +182,15 @@ public:
             t.hold(3.0).seg(15.0, 20.0).seg(15.0, 20.0).seg(16.0, 0.0).hold(5.0);
         } else if (name == "vmax") {                // 22 m/s: the factory ARSPD_FBW_MAX, highest tilt
             t.hold(3.0).seg(16.0, 22.0).seg(12.0, 22.0).seg(18.0, 0.0).hold(5.0);
+        // HARD braking (suffix _h): the same cruises with decelerations peaking at 3.2 m/s^2, beyond what the
+        // configuration plans under its angle-of-attack limit.
+        } else if (name == "transition_h") {
+            t.hold(5.0).seg(12.0, 16.0, 0, 0, "accel").seg(15.0, 16.0, 0, 0, "cruise")
+             .seg(9.4, 0.0, 0, 0, "decel").hold(8.0);
+        } else if (name == "fast_h") {
+            t.hold(3.0).seg(15.0, 20.0).seg(15.0, 20.0).seg(11.7, 0.0).hold(8.0);
+        } else if (name == "vmax_h") {
+            t.hold(3.0).seg(16.0, 22.0).seg(12.0, 22.0).seg(12.9, 0.0).hold(8.0);
         } else {
             t.hold(10.0);
         }
