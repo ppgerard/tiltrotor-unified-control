@@ -395,6 +395,7 @@ public:
             bg.k_psi = declare_parameter<double>("b_kpsi", bg.k_psi);
             bg.w_tilt = declare_parameter<double>("b_wtilt", bg.w_tilt);
             bg.w_att = declare_parameter<double>("b_watt", bg.w_att);
+            bg.alpha_max = declare_parameter<double>("b_alpha_max_deg", bg.alpha_max * 180.0 / M_PI) * M_PI / 180.0;
             bg.r_max = declare_parameter<double>("b_rmax_deg", bg.r_max * 180.0 / M_PI) * M_PI / 180.0;
             bg.act_delay = 1e-3 * declare_parameter<double>("b_act_delay_ms", 0.0);
             bg.kv_sched = declare_parameter<double>("b_kv_sched", bg.kv_sched);

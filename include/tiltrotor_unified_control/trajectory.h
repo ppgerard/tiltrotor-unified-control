@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -191,6 +192,11 @@ public:
             t.hold(3.0).seg(15.0, 20.0).seg(15.0, 20.0).seg(11.7, 0.0).hold(8.0);
         } else if (name == "vmax_h") {
             t.hold(3.0).seg(16.0, 22.0).seg(12.0, 22.0).seg(12.9, 0.0).hold(8.0);
+        // Stopping distance: "stop_<V>_<a>", from V [m/s] to a hover with the deceleration peaking at a [m/s^2]. The
+        // quintic ramp peaks at 1.875 V / T, so it takes T = 1.875 V / a and V T / 2 metres.
+        } else if (double V = 0.0, a = 0.0; std::sscanf(name.c_str(), "stop_%lf_%lf", &V, &a) == 2 && V > 0.0 && a > 0.0) {
+            t.hold(5.0).seg(std::max(8.0, 0.75 * V), V, 0, 0, "accel").seg(12.0, V, 0, 0, "cruise")
+             .seg(1.875 * V / a, 0.0, 0, 0, "decel").hold(8.0);
         } else {
             t.hold(10.0);
         }
