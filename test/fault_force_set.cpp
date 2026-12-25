@@ -7,7 +7,7 @@
 // Quasi-static: no body rate, no actuator dynamics, no rotation time. Whatever keeps its attitude under control needs
 // at least the height computed from these sets; a recovery that lets the aircraft spin is not covered.
 //
-//   fault_force_set fault=loss:0:0 | stuck:3:90 [vmax=20] [dv=1] > set.csv
+//   fault_force_set fault=loss:0:0 | stuck:3:90 [vmax=30] [dv=1] > set.csv
 //   (loss:ROTOR:KEPT  or  stuck:ACTUATOR:DEG)
 // CSV: V,alpha_deg,beta_deg,dir_deg,F_along,F_normal,moment_residual   (only solutions within the tolerance)
 #include <cmath>
@@ -88,7 +88,7 @@ Act solve(const Problem &p, Act u) {
 
 int main(int argc, char **argv) {
     std::string fault = "loss:0:0";
-    double vmax = 20.0, dv = 1.0;
+    double vmax = 30.0, dv = 1.0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i]; const auto e = a.find('=');
         if (e == std::string::npos) { std::fprintf(stderr, "key=value expected: %s\n", a.c_str()); return 2; }
