@@ -45,6 +45,14 @@ int main() {
     l.onPilotMode(false);
     check(!l.latched() && !l.update(0.0, 0.8), "released once the pilot asks for another mode");
 
+    // 16 m/s, the last reference 0.3 s old: it has moved on by 4.8 m, and by nothing when messages are on time.
+    unified::ReferenceCoast c, c0;
+    double x = 0.0, x0 = 0.0;
+    for (int i = 1; i <= 30; ++i) { x += 16.0 * c.advance(0.01 * i, 0.01, 0.05); x0 += 16.0 * c0.advance(0.01 * i, 0.01, 0.0); }
+    check(std::abs(x - 4.8) < 1e-6 && x0 == 0.0, "a late reference moves on by speed x age; off by default");
+    check(c.advance(0.01, 0.01, 0.05) == 0.0, "a new message stops it");
+    check(std::abs(c.advance(0.06, 0.01, 0.05) - 0.06) < 1e-12, "late again: the whole age once more");
+
     check(accepted({{"tilt0", 4, true}, {"tilt1", 5, true}, {"ail_l", 0, false}, {"ail_r", 1, false}, {"elev", 2, false},
                     {"rud", 3, false}}), "simulator mapping accepted");
     check(accepted({{"tilt0", 3, true}, {"tilt1", 4, true}, {"ail_l", 0, false}, {"ail_r", -1, false}, {"elev", 1, false},

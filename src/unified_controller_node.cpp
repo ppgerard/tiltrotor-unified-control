@@ -254,6 +254,9 @@ public:
         // older than this: brake it to a hold. A stale IMU sample is not used. 0: no guard.
         stale_timeout_ = 1e-3 * declare_parameter<double>("stale_timeout_ms", 0.0);
         ref_brake_ = declare_parameter<double>("ref_loss_decel", 1.0);
+        // A reference older than this moves on at its last velocity until it returns or is declared lost (ReferenceCoast,
+        // output_guard.h). 0: it stays where it was.
+        ref_coast_ = 1e-3 * declare_parameter<double>("ref_coast_ms", 0.0);
         // Odometry lost for longer than this while engaged: stay out until the pilot has left offboard once (TakeoverLatch,
         // output_guard.h). Below PX4's COM_OF_LOSS_T, above stale_timeout_ms. 0: no latch.
         takeover_latch_ = 1e-3 * declare_parameter<double>("takeover_latch_ms", 0.0);
@@ -493,7 +496,10 @@ public:
         // as it does with the multirotor laws' external-force estimate.
         f_ext_pub_ = create_publisher<geometry_msgs::msg::WrenchStamped>("/landing/f_ext", 10);
 
-        offboard_timer_ = create_wall_timer(100ms, [this]() { publishOffboardMode(); });
+        // PX4 takes over COM_OF_LOSS_T after the last of these messages: a short timeout needs a fast stream.
+        const double mode_hz = declare_parameter<double>("offboard_mode_hz", 10.0);
+        if (!(mode_hz >= 2.0 && mode_hz <= 100.0)) { throw std::invalid_argument("offboard_mode_hz must be 2 to 100"); }
+        offboard_timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / mode_hz), [this]() { publishOffboardMode(); });
         control_timer_ = create_wall_timer(10ms, [this]() { step(); });
         clamp_timer_ = create_wall_timer(10s, [this]() {
             RCLCPP_INFO(get_logger(), "Observer bound active: force %.2f%%, torque %.2f%% of airborne cycles; "
@@ -743,7 +749,13 @@ private:
         }
         if (stale_timeout_ > 0.0) {
             accel_fresh_ = !stale(accel_stamp_);
-            if (have_ref_ && stale(ref_stamp_)) { brakeReference(0.01); }
+            const double late = have_ref_ ? coast_.advance(now().seconds() - ref_stamp_, 0.01, ref_coast_) : 0.0;
+            if (have_ref_ && stale(ref_stamp_)) {
+                brakeReference(0.01);
+            } else if (late > 0.0) {
+                p_r_ += v_r_ * late;
+                a_r_.setZero();
+            }
         }
         if (!have_ref_) {   // hold where engaged until a reference arrives
             p_r_ = p_; v_r_.setZero(); a_r_.setZero(); psi_r_ = yawOf(Eigen::Quaterniond(R_));
@@ -1147,7 +1159,8 @@ private:
     bool touchdown_idle_ = true, takeoff_idle_ = true, landed_ = false;
     bool air_engage_ = false, px4_flying_ = false;
     double land_stamp_ = -1.0, odom_stamp_ = 0.0, accel_stamp_ = 0.0, ref_stamp_ = 0.0;
-    double stale_timeout_ = 0.0, ref_brake_ = 1.0, takeover_latch_ = 0.0;
+    double stale_timeout_ = 0.0, ref_brake_ = 1.0, takeover_latch_ = 0.0, ref_coast_ = 0.0;
+    unified::ReferenceCoast coast_;
     unified::TakeoverLatch latch_;
 
     Eigen::Vector3d p_ = Eigen::Vector3d::Zero(), v_ = Eigen::Vector3d::Zero(), omega_ = Eigen::Vector3d::Zero();
