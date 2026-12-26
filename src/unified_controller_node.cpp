@@ -360,6 +360,8 @@ public:
         cfg.config.iterations = declare_parameter<int>("config_iterations", cfg.config.iterations);
         cfg.gains.config_input_hz = declare_parameter<double>("config_input_hz", cfg.gains.config_input_hz);
         cfg.gains.lambda *= declare_parameter<double>("sta_lambda_scale", 1.0);
+        cfg.gains.lambda(2) *= declare_parameter<double>("sta_lambda_z_scale", 1.0);
+        cfg.gains.omega_ref_hz = declare_parameter<double>("omega_ref_hz", cfg.gains.omega_ref_hz);   // rate feedforward of the planned attitude
         cfg.gains.k1 *= declare_parameter<double>("sta_k1_scale", 1.0);
         cfg.gains.k2 *= declare_parameter<double>("sta_k2_scale", 1.0);
         cfg.gains.force_dob_hz = declare_parameter<double>("force_dob_hz", cfg.gains.force_dob_hz);
@@ -411,6 +413,7 @@ public:
             bg.r_max = declare_parameter<double>("b_rmax_deg", bg.r_max * 180.0 / M_PI) * M_PI / 180.0;
             bg.act_delay = 1e-3 * declare_parameter<double>("b_act_delay_ms", 0.0);
             bg.kv_sched = declare_parameter<double>("b_kv_sched", bg.kv_sched);
+            bg.att_ff_hz = declare_parameter<double>("b_att_ff_hz", bg.att_ff_hz);   // rate feedforward of the planned attitude (0 = published: none)
             bg.w_dtilt = declare_parameter<double>("b_wdtilt", bg.w_dtilt);   // differential-tilt regulariser (0 = published)   // K_v = 1 - kv_sched * V_a (published 0.03)
             // The cascaded allocation and failure weights of Mancinelli, Voss and Smeur (2025): 0 off (the combined
             // form), 1 always, 2 only after a fault is told.
