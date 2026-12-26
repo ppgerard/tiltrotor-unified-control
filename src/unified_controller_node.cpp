@@ -254,6 +254,12 @@ public:
         // older than this: brake it to a hold. A stale IMU sample is not used. 0: no guard.
         stale_timeout_ = 1e-3 * declare_parameter<double>("stale_timeout_ms", 0.0);
         ref_brake_ = declare_parameter<double>("ref_loss_decel", 1.0);
+        // Odometry lost for longer than this while engaged: stay out until the pilot has left offboard once (TakeoverLatch,
+        // output_guard.h). Below PX4's COM_OF_LOSS_T, above stale_timeout_ms. 0: no latch.
+        takeover_latch_ = 1e-3 * declare_parameter<double>("takeover_latch_ms", 0.0);
+        if (takeover_latch_ > 0.0 && !(stale_timeout_ > 0.0 && takeover_latch_ > stale_timeout_)) {
+            throw std::invalid_argument("takeover_latch_ms needs stale_timeout_ms > 0 and must be larger than it");
+        }
         // Structural / gain variants (exploration; the defaults are the shipped law).
         cfg.gains.K_R *= declare_parameter<double>("att_kr_scale", 1.0);
         cfg.gains.K_W *= declare_parameter<double>("att_kw_scale", 1.0);
@@ -605,7 +611,8 @@ private:
     void onStatus(const px4_msgs::msg::VehicleStatus::SharedPtr msg) {
         const bool offboard = msg->nav_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD;
         const bool armed = msg->arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
-        const bool active = offboard && armed;
+        latch_.onPilotMode(msg->nav_state_user_intention == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD);
+        const bool active = offboard && armed && !latch_.latched();
         if (active && !active_) {
             // Engage from the pad: rotors idle, nacelles up, surfaces centred.
             unified::Act x0 = unified::Act::Zero();
@@ -706,7 +713,7 @@ private:
     }
 
     void publishOffboardMode() {
-        if ((have_odom_ && stale(odom_stamp_)) || guard_.lost()) { return; }
+        if ((have_odom_ && stale(odom_stamp_)) || guard_.lost() || latch_.latched()) { return; }
         px4_msgs::msg::OffboardControlMode m;
         m.position = false; m.velocity = false; m.acceleration = false;
         m.attitude = false; m.body_rate = false; m.thrust_and_torque = false;
@@ -722,6 +729,11 @@ private:
             return;
         }
         if (!active_) { return; }
+        if (latch_.update(now().seconds() - odom_stamp_, takeover_latch_)) {
+            active_ = false;   // the next engagement starts from fresh states
+            RCLCPP_ERROR(get_logger(), "Odometry lost for more than %.0f ms: out until the pilot leaves offboard.", 1e3 * takeover_latch_);
+            return;
+        }
         if (stale(odom_stamp_)) {
             RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
                                   "Odometry lost for %.0f ms: commands stopped, PX4's offboard-loss failsafe takes over.",
@@ -1134,7 +1146,8 @@ private:
     bool touchdown_idle_ = true, takeoff_idle_ = true, landed_ = false;
     bool air_engage_ = false, px4_flying_ = false;
     double land_stamp_ = -1.0, odom_stamp_ = 0.0, accel_stamp_ = 0.0, ref_stamp_ = 0.0;
-    double stale_timeout_ = 0.0, ref_brake_ = 1.0;
+    double stale_timeout_ = 0.0, ref_brake_ = 1.0, takeover_latch_ = 0.0;
+    unified::TakeoverLatch latch_;
 
     Eigen::Vector3d p_ = Eigen::Vector3d::Zero(), v_ = Eigen::Vector3d::Zero(), omega_ = Eigen::Vector3d::Zero();
     Eigen::Matrix3d R_ = Eigen::Matrix3d::Identity();

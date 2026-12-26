@@ -1,4 +1,4 @@
-// CommandGuard and checkServoIndices (output_guard.h).
+// CommandGuard, TakeoverLatch and checkServoIndices (output_guard.h).
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -34,6 +34,16 @@ int main() {
     check(g.lost() && g.last() == u, "10th bad cycle: lost");
     g.filter(hover);
     check(!g.lost() && !g.restart() && g.last() == hover, "a finite command recovers");
+
+    unified::TakeoverLatch off, l;
+    check(!off.update(100.0, 0.0), "latch off by default");
+    check(!l.update(0.7, 0.8), "a loss shorter than the limit does not latch");
+    check(l.update(0.9, 0.8), "a longer loss latches");
+    check(l.update(0.0, 0.8), "still latched when the odometry returns");
+    l.onPilotMode(true);
+    check(l.latched(), "still latched while the pilot's mode is offboard");
+    l.onPilotMode(false);
+    check(!l.latched() && !l.update(0.0, 0.8), "released once the pilot asks for another mode");
 
     check(accepted({{"tilt0", 4, true}, {"tilt1", 5, true}, {"ail_l", 0, false}, {"ail_r", 1, false}, {"elev", 2, false},
                     {"rud", 3, false}}), "simulator mapping accepted");

@@ -65,6 +65,9 @@ unified_controller:
     # [BENCH] set it to the p99 of the IMU age the node logs over 10 min of the full stack (FLIGHT_TEST_PLAN
     # 1.7b; Gazebo: 20-25 ms). 0 disables it -- do not fly with 0.
     sync_age_ref_ms: 25.0
+    # Attitude prediction over the state age in excess of this [ms]. [BENCH] set it to the p99 of the STATE age the node logs
+    # (FLIGHT_TEST_PLAN 1.7b; Gazebo: 35 ms). Negative disables it -- do not fly wing-borne without it.
+    att_predict_ref_ms: 35.0
 
     # ---- actuator outputs (offboard direct actuators) ----
     # Servo functions on the real T2 (CA_SV_CS_COUNT 3, then the tilts): Servo1 aileron (one channel),
@@ -99,6 +102,7 @@ unified_controller:
     # ---- engagement and lost inputs (offboard is entered in flight on the real T2) ----
     air_engage: true               # hover thrust and observers on at once when PX4 reports the vehicle flying
     stale_timeout_ms: 300.0        # [BENCH] well above the largest message age the node logs on the bench
+    takeover_latch_ms: 800.0       # after a longer loss the pilot must leave offboard before the controller can fly again
 
     # ---- topics (check the names the flashed firmware publishes: ros2 topic list) ----
     status_topic: /fmu/out/vehicle_status_v1

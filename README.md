@@ -86,6 +86,7 @@ Every parameter is declared with its default and a comment in `src/unified_contr
 | `act_delay_ms`, `sync_age_ref_ms`, `att_predict_ref_ms` | 0, 0, -1 (all off) | the loop delay and the age of the measurements (measure on the vehicle) |
 | `air_engage` | false | offboard entered in flight: start at hover thrust. **Must be true on the vehicle**: without it the rotors go to idle |
 | `stale_timeout_ms` | 0 (off) | lost odometry: stop commanding, PX4 takes over; lost reference: brake to a hold |
+| `takeover_latch_ms` | 0 (off) | odometry lost for longer: stay out until the pilot has left offboard once (PX4 returns to offboard by itself) |
 
 `config/t2_unified_hw.yaml` is the vehicle's configuration; its `[BENCH]` values must be measured first.
 
