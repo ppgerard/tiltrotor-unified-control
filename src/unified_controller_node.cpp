@@ -284,6 +284,7 @@ public:
         cfg.gains.fault_map_outward = declare_parameter<bool>("fault_map_outward", false);
         cfg.gains.fault_trim_stagnation = declare_parameter<int>("fault_trim_stagnation", 0);
         cfg.gains.dive_force_weight = declare_parameter<double>("dive_force_weight", cfg.gains.dive_force_weight);
+        cfg.gains.dive_path_heading = declare_parameter<double>("dive_path_heading", cfg.gains.dive_path_heading);
         dive_force_weight_ = cfg.gains.dive_force_weight;
         cfg.gains.fdi.threshold = declare_parameter<double>("fdi_threshold", cfg.gains.fdi.threshold);
         // Evidence that opens a test (baseline frozen while one is open); independent of the threshold, so a
