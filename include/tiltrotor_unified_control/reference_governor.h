@@ -42,6 +42,22 @@
 // the aircraft pitches up, loses more speed and stalls (seen after a front-rotor
 // loss on the downwind leg of a turn: 11.7 m/s against a 10 m/s trim limit).
 //
+// Dive recovery (off by default): below the LOWEST airspeed the faulted aircraft can trim, no reference in steady
+// flight exists and a slow sink gains almost no airspeed: the remaining actuators cannot hold the weight with the
+// moments balanced, and the aircraft rolls over (every front-rotor loss in hover). The reference is then the manoeuvre
+// that reaches a trimmable airspeed with the least height:
+//   dive      accelerate forward and down, until the airspeed is dive_speed times the lowest trimmable one;
+//   pull-out  turn the airspeed vector up at the normal acceleration the lift allows. The lowest trim carries the
+//             weight, so at V the lift is worth g (V / V_trim)^2; dive_lift of it is used;
+//   then envelope protection takes over, level, from where the aircraft is.
+// The reference is re-anchored to the aircraft at every cycle (no position or velocity error to chase): only the
+// acceleration is commanded. The attitude is imposed with it, wings level at a given pitch (nose down in the dive, then
+// the path plus an angle of attack): left to itself, the configuration layer keeps the nose up and the aircraft falls
+// flat. The heading is free: the controller takes the one of least rotation (config_solver.h, exitHeading), because by
+// the time the fault is known the aircraft has rolled past 60 deg and rolling back to a given heading costs the height
+// the dive has. The moments go before the forces meanwhile (UnifiedGains::dive_force_weight). The height is the price of the airspeed; the least
+// height from each airspeed is the aircraft's height-velocity diagram after the fault.
+//
 // Disabled (the default), r(t) is returned unchanged. ROS-free, header-only.
 
 #include <algorithm>
@@ -79,6 +95,19 @@ struct GovernorConfig {
     double protect_margin = 1.0;  // airspeed above the floor [m/s]
     double protect_delay = 0.5;   // reference below the floor this long before it engages [s]
     double protect_tau = 1.5;     // velocity ramp toward the protected speed [s]
+    // Dive recovery (acts only while an airspeed floor is set).
+    bool dive = false;
+    double floor_margin = 1.3;    // the floor over the lowest trimmable airspeed (SurvivableBandConfig::speed_margin)
+    double dive_fwd = 4.0;        // forward acceleration asked for in the dive [m/s^2]
+    double dive_down = 6.0;       // downward acceleration asked for in the dive [m/s^2]
+    double dive_speed = 1.2;      // airspeed that ends the dive, over the lowest trimmable airspeed
+    double dive_lift = 0.8;       // share of the lift available used by the pull-out
+    double dive_level = 0.1;      // sin of the descent angle at which the pull-out ends
+    double dive_timeout = 6.0;    // [s]
+    double dive_pitch = 60.0 * M_PI / 180.0;   // nose-down attitude held in the dive (0: the configuration layer decides) [rad]
+    double dive_alpha = 10.0 * M_PI / 180.0;   // angle of attack held in the pull-out [rad]
+    double dive_exit_accel = 1.5;   // change of the reference velocity after the pull-out [m/s^2]
+    double dive_rate = 3.0;       // slew of the imposed pitch [rad/s]
 };
 
 class ReferenceGovernor {
@@ -86,7 +115,7 @@ public:
     void configure(const GovernorConfig &c) { cfg_ = c; reset(); }
     void reset() {
         tau_ = 0.0; kappa_ = 1.0; kappa_dot_ = 0.0; c_ = 0.0; a_inf_.setZero(); dz_ = dz_rate_ = 0.0;
-        protect_on_ = false; low_t_ = 0.0;
+        protect_on_ = false; low_t_ = 0.0; dive_ = kNoDive; dive_t_ = 0.0;
     }
     // The plan's infeasible propulsive force divided by the mass, world [m/s^2].
     void setInfeasibleAccel(const Eigen::Vector3d &a) { a_inf_ = a; }
@@ -99,6 +128,7 @@ public:
     // The vehicle's velocity (world), for entering envelope protection without a step.
     void setVehicleVelocity(const Eigen::Vector3d &v) { v_veh_ = v; }
     bool protecting() const { return protect_on_; }
+    int divePhase() const { return dive_; }   // 0 none, 1 dive, 2 pull-out, 3 done
     const GovernorConfig &config() const { return cfg_; }
     double tau() const { return tau_; }
     double kappa() const { return kappa_; }
@@ -153,6 +183,7 @@ public:
         r.v = kappa_ * r.v;
         r.speed *= kappa_;
         const double vmin_e = std::max(cfg_.v_air_min, band_min_);
+        if (cfg_.dive && vmin_e > 0.0 && diveStep(dt, vmin_e / cfg_.floor_margin, p, wind, r)) { return r; }
         // Envelope protection: replace a reference below the floor by straight flight above it.
         if (cfg_.protect && vmin_e > 0.0) {
             if (!protect_on_) {
@@ -160,13 +191,7 @@ public:
                 low_t_ = (v_ref_air < vmin_e) ? low_t_ + dt : 0.0;
                 if (low_t_ > cfg_.protect_delay) {
                     protect_on_ = true;
-                    // along the track when moving; from a hover, into the wind (the floor airspeed is then
-                    // reached at a lower ground speed), else along the heading
-                    const Eigen::Vector2d vh = v_veh_.head<2>(), wh = wind.head<2>();
-                    const Eigen::Vector2d u2 = (vh.norm() > 3.0) ? Eigen::Vector2d(vh.normalized())
-                                             : (wh.norm() > 1.0) ? Eigen::Vector2d(-wh.normalized())
-                                                                 : Eigen::Vector2d(std::cos(r.psi), std::sin(r.psi));
-                    pu_ = Eigen::Vector3d(u2.x(), u2.y(), 0.0);
+                    pu_ = protectDirection(wind, r.psi);
                     pp_ = Eigen::Vector3d(p.x(), p.y(), r.p.z());
                     pv_ = Eigen::Vector3d(v_veh_.x(), v_veh_.y(), 0.0);
                 }
@@ -175,7 +200,9 @@ public:
                 const double vg = std::max(vmin_e + cfg_.protect_margin + wind.dot(pu_), 0.0);
                 const double ap = 1.0 - std::exp(-dt / std::max(cfg_.protect_tau, 1e-3));
                 const Eigen::Vector3d v_prev = pv_;
-                pv_ += ap * (vg * pu_ - pv_);
+                Eigen::Vector3d dv = ap * (vg * pu_ - pv_);
+                if (dive_ == kDiveDone && dv.norm() > cfg_.dive_exit_accel * dt) { dv *= cfg_.dive_exit_accel * dt / dv.norm(); }
+                pv_ += dv;
                 pp_ += pv_ * dt;
                 r.p = pp_;
                 r.v = pv_;
@@ -205,12 +232,68 @@ public:
     }
 
 private:
+    enum Dive { kNoDive = 0, kDive, kPullOut, kDiveDone };
+    // The horizontal direction flown after the fault: along the track when moving; from a hover, into the wind (the
+    // floor airspeed is then reached at a lower ground speed), else along the heading.
+    Eigen::Vector3d protectDirection(const Eigen::Vector3d &wind, double psi) const {
+        const Eigen::Vector2d vh = v_veh_.head<2>(), wh = wind.head<2>();
+        const Eigen::Vector2d u2 = (vh.norm() > 3.0) ? Eigen::Vector2d(vh.normalized())
+                                 : (wh.norm() > 1.0) ? Eigen::Vector2d(-wh.normalized())
+                                                     : Eigen::Vector2d(std::cos(psi), std::sin(psi));
+        return Eigen::Vector3d(u2.x(), u2.y(), 0.0);
+    }
+    // The dive recovery's reference; false when it is not (or no longer) flying.
+    bool diveStep(double dt, double v_trim, const Eigen::Vector3d &p, const Eigen::Vector3d &wind, RefPoint &r) {
+        if (dive_ == kDiveDone || v_air_ < 0.0) { return false; }
+        if (dive_ == kNoDive) {
+            if (v_air_ >= v_trim) { return false; }
+            dive_ = kDive; dive_t_ = 0.0;
+            pu_ = protectDirection(wind, r.psi);
+            dive_pitch_ref_ = 0.0;
+        }
+        dive_t_ += dt;
+        const double g = 9.81;
+        const Eigen::Vector3d va = v_veh_ - wind;
+        const double V = std::max(va.norm(), 0.1);
+        const Eigen::Vector3d ua = va / V;   // direction of the airspeed
+        if (dive_ == kDive && v_air_ >= cfg_.dive_speed * v_trim) { dive_ = kPullOut; }
+        if ((dive_ == kPullOut && -ua.z() <= cfg_.dive_level) || dive_t_ > cfg_.dive_timeout) {
+            dive_ = kDiveDone;
+            // envelope protection from here: level, at the aircraft's own position, height and velocity
+            protect_on_ = true;
+            pp_ = p;
+            pv_ = Eigen::Vector3d(v_veh_.x(), v_veh_.y(), 0.0);
+            pu_ = protectDirection(wind, r.psi);   // on along the track it came out on, not back to the old one
+            dz_ = dz_rate_ = 0.0;
+            return false;
+        }
+        r.p = p;
+        r.v = v_veh_;
+        r.psi = std::atan2(pu_.y(), pu_.x());
+        r.speed = v_veh_.norm();
+        if (dive_ == kDive) {
+            r.a = cfg_.dive_fwd * pu_ - cfg_.dive_down * Eigen::Vector3d::UnitZ();
+        } else {   // normal to the airspeed, upward, in its vertical plane: the lift available less the weight it carries
+            const Eigen::Vector3d n = (Eigen::Vector3d::UnitZ() - ua.z() * ua).normalized();
+            const double lift = cfg_.dive_lift * g * (v_air_ / v_trim) * (v_air_ / v_trim);
+            r.a = std::max(lift - g * n.z(), 0.0) * n;
+        }
+        if (cfg_.dive_pitch > 0.0) {   // nose-down positive: held in the dive, then the path plus an angle of attack
+            const double path = std::asin(std::clamp(-ua.z(), -1.0, 1.0));
+            const double goal = dive_ == kDive ? cfg_.dive_pitch : std::min(path - cfg_.dive_alpha, cfg_.dive_pitch);
+            dive_pitch_ref_ += std::clamp(goal - dive_pitch_ref_, -cfg_.dive_rate * dt, cfg_.dive_rate * dt);
+            r.pitch = dive_pitch_ref_;
+        }
+        return true;
+    }
     GovernorConfig cfg_;
     double tau_ = 0.0, kappa_ = 1.0, kappa_dot_ = 0.0, c_ = 0.0;
     double band_min_ = 0.0, band_max_ = 0.0;
     double v_air_ = -1.0, dz_ = 0.0, dz_rate_ = 0.0;
     Eigen::Vector3d v_veh_ = Eigen::Vector3d::Zero();
     bool protect_on_ = false;
+    int dive_ = kNoDive;
+    double dive_t_ = 0.0, dive_pitch_ref_ = 0.0;
     double low_t_ = 0.0;
     Eigen::Vector3d pp_ = Eigen::Vector3d::Zero(), pv_ = Eigen::Vector3d::Zero(), pu_ = Eigen::Vector3d::UnitX();
     Eigen::Vector3d a_inf_ = Eigen::Vector3d::Zero();

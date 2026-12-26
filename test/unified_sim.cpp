@@ -129,6 +129,12 @@ struct Options {
     int fgov = 1;        // the governor takes the survivable airspeed band after a fault
     int fyield = 1;      // ... and yields height below its floor (underspeed protection)
     int fband = 1;       // gains.fault_envelope
+    int fdive = 0;       // governor dive recovery after a fault (GovernorConfig::dive)
+    double dexa = -1;    // governor dive_exit_accel
+    double dkh = -1;     // gains.dive_path_heading
+    double dfw = -1;     // gains.dive_force_weight
+    double dpit = -1, dalp = -99, drate = -1;   // imposed pitch in the dive, angle of attack in the pull-out [deg], slew [rad/s]
+    double dfwd = -1, ddown = -1, dspd = -1, dlift = -1;   // its settings (< 0: the defaults)
     int fprot = 1;       // governor envelope protection after a fault
     int fbl0 = 0;        // law=1: the baseline gets our fault-aware governor layer (band, yield, protection)
     int fdi = 0;         // our law detects and isolates the fault itself (fault_detector.h)
@@ -206,6 +212,17 @@ Options parse(int argc, char **argv) {
         else if (k == "fgov") { o.fgov = std::stoi(v); }
         else if (k == "fyield") { o.fyield = std::stoi(v); }
         else if (k == "fband") { o.fband = std::stoi(v); }
+        else if (k == "fdive") { o.fdive = std::stoi(v); }
+        else if (k == "dfwd") { o.dfwd = std::stod(v); }
+        else if (k == "dexa") { o.dexa = std::stod(v); }
+        else if (k == "dkh") { o.dkh = std::stod(v); }
+        else if (k == "dfw") { o.dfw = std::stod(v); }
+        else if (k == "dpit") { o.dpit = std::stod(v); }
+        else if (k == "dalp") { o.dalp = std::stod(v); }
+        else if (k == "drate") { o.drate = std::stod(v); }
+        else if (k == "ddown") { o.ddown = std::stod(v); }
+        else if (k == "dspd") { o.dspd = std::stod(v); }
+        else if (k == "dlift") { o.dlift = std::stod(v); }
         else if (k == "fprot") { o.fprot = std::stoi(v); }
         else if (k == "fbl0") { o.fbl0 = std::stoi(v); }
         else if (k == "fdi") { o.fdi = std::stoi(v); }
@@ -631,6 +648,8 @@ int main(int argc, char **argv) {
     cfg.gains.lockin = g_lockin != 0;
     cfg.gains.lockin_lag = g_llag != 0;
     cfg.gains.fault_sideslip = o.fslip != 0;
+    if (o.dkh >= 0) { cfg.gains.dive_path_heading = o.dkh; }
+    if (o.dfw >= 0) { cfg.gains.dive_force_weight = o.dfw; }
     cfg.gains.fault_envelope = o.fband != 0;
     if (o.fenv_m > 0) { cfg.gains.envelope.m_tol = o.fenv_m; }
     cfg.gains.fdi_enable = o.fdi != 0;
@@ -871,6 +890,16 @@ int main(int argc, char **argv) {
         if (o.gleak > 0) { gc.feas_leak = o.gleak; }
         if (o.gcmax > 0) { gc.feas_c_max = o.gcmax; }
         gc.protect = o.fprot != 0;
+        gc.dive = o.fdive != 0;
+        gc.floor_margin = cfg.gains.fault_speed_margin;
+        if (o.dfwd >= 0) { gc.dive_fwd = o.dfwd; }
+        if (o.ddown >= 0) { gc.dive_down = o.ddown; }
+        if (o.dexa > 0) { gc.dive_exit_accel = o.dexa; }
+        if (o.dpit >= 0) { gc.dive_pitch = o.dpit * M_PI / 180.0; }
+        if (o.dalp > -90) { gc.dive_alpha = o.dalp * M_PI / 180.0; }
+        if (o.drate > 0) { gc.dive_rate = o.drate; }
+        if (o.dspd > 0) { gc.dive_speed = o.dspd; }
+        if (o.dlift > 0) { gc.dive_lift = o.dlift; }
         G.configure(gc);
     }
     // The planned PATH (geometry only), for the path error every arm is scored on.
@@ -902,7 +931,8 @@ int main(int argc, char **argv) {
         }
         return std::sqrt(best);
     };
-    double pf_h2 = 0.0, pf_hmax = 0.0, yield_max = 0.0, pf_t2 = 0.0, pf_tmax = 0.0, t_protect = 1e9;
+    double pf_h2 = 0.0, pf_hmax = 0.0, yield_max = 0.0, z_fault = std::nan(""), drop_max = 0.0, end_vair = 0.0, end_vz = 0.0, end_up = 1.0, pf_t2 = 0.0, pf_tmax = 0.0, t_protect = 1e9;
+    int dive_seen = 0;
     const double T_end = o.gov ? 2.5 * T : T;
     double t_done = T;
 
@@ -1121,9 +1151,11 @@ int main(int argc, char **argv) {
         C.setState(d.p, v_db, d.R, d.omega);
         C.setImu(d.a_spf, d.omega_dot, true);
         C.setReference(r.p, r.v, r.a, r.psi);
+        C.setReferencePitch(r.pitch);
         B.setState(d.p, v_db, d.R, d.omega);
         B.setImu(d.a_spf, d.omega_dot, true);
         B.setReference(r.p, r.v, r.a, r.psi);
+        B.setReferencePitch(r.pitch, cfg.gains.dive_force_weight);
         if (o.law == 2) {
             M.setState(d.p, v_db, d.R, d.omega);
             M.setImu(d.a_spf, d.omega_dot, true);
@@ -1266,6 +1298,10 @@ int main(int argc, char **argv) {
                 const double ph = pathErrorH(P.p, G.tau());
                 pf_h2 += ph * ph; pf_hmax = std::max(pf_hmax, ph);
                 yield_max = std::max(yield_max, -G.heightYield());
+                if (std::isnan(z_fault)) { z_fault = P.p.z(); }
+                drop_max = std::max(drop_max, z_fault - P.p.z());
+                dive_seen = std::max(dive_seen, G.divePhase());
+                end_vair = (P.v - P.wind()).norm(); end_vz = P.v.z(); end_up = P.q.toRotationMatrix()(2, 2);
             }
         }
         if (!P.p.allFinite() || e.norm() > 25.0) { failed = true; fail_t = t; break; }
@@ -1314,6 +1350,8 @@ int main(int argc, char **argv) {
         if (t_protect < 1e8) { std::printf("  envelope protection from t=%.1f s\n", t_protect); }
         std::printf("  AFTER FAULT horizontal: rms %.1f cm, max %.1f cm; height yielded max %.2f m\n",
                     100 * std::sqrt(pf_h2 / std::max(1, pf_n)), 100 * pf_hmax, yield_max);
+        std::printf("  AFTER FAULT height: lost max %.2f m; dive phase %d; at the end airspeed %.1f m/s, climb %.1f m/s, body z up %.2f\n",
+                    drop_max, dive_seen, end_vair, end_vz, end_up);
     }
     double energy = 0.0;
     for (auto &kv : stats) { energy += kv.second.power * 0.01; }

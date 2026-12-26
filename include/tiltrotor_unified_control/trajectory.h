@@ -30,6 +30,7 @@ struct RefPoint {
     double psi = 0.0;
     double speed = 0.0;
     int segment = 0;
+    double pitch = std::nan("");   // finite: the attitude is imposed, wings level at this pitch (dive recovery)
 };
 
 class EnvelopeTrajectory {

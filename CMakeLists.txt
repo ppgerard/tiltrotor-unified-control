@@ -36,6 +36,9 @@ add_executable(unified_sim test/unified_sim.cpp)
 target_link_libraries(unified_sim Eigen3::Eigen)
 add_executable(unified_corridor test/unified_corridor.cpp)
 target_link_libraries(unified_corridor Eigen3::Eigen)
+# Forces a faulted aircraft can make with its moments balanced (height-velocity bound).
+add_executable(fault_force_set test/fault_force_set.cpp)
+target_link_libraries(fault_force_set Eigen3::Eigen)
 add_executable(unified_fault_envelope test/unified_fault_envelope.cpp)
 target_link_libraries(unified_fault_envelope Eigen3::Eigen)
 
@@ -49,7 +52,7 @@ install(DIRECTORY launch config
   DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
-  foreach(_t headroom_test contact_mode_test output_guard_test)
+  foreach(_t headroom_test contact_mode_test output_guard_test dive_recovery_test)
     add_executable(${_t} test/${_t}.cpp)
     target_link_libraries(${_t} Eigen3::Eigen)
     add_test(NAME ${_t} COMMAND ${_t})
