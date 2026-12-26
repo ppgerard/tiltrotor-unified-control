@@ -57,7 +57,6 @@ int main(int argc, char **argv) {
         return Mat3((Eigen::AngleAxisd(y, Vec3::UnitZ()) * Eigen::AngleAxisd(p, Vec3::UnitY()) * Eigen::AngleAxisd(r, Vec3::UnitX())).toRotationMatrix());
     };
     const VehicleModel m = makeT2Model();
-    const Vec3 g3 = m.gravity * Vec3::UnitZ();
     const double closure = 1.0 - std::exp(-0.01 / 0.04);
 
     enum { K = 6 };   // T1, T2, T3, T4, T1+T2, sum

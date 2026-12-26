@@ -955,19 +955,22 @@ int main(int argc, char **argv) {
     }
 
     // ---- Force-error budget ----
-    // T1 not allocated, T2 attitude not there, T3 actuators not there, T4 disturbance not known; [4] T1+T2, [5] the sum.
+    // T1 not allocated, T2 attitude not there, T3 actuators not there, T4 disturbance not known; [4] T1+T2, [5] the sum of the
+    // five terms; [6] T5, state not known: the demand made minus what the same law asks on the true state, at every instant.
     struct Budget {
-        enum { K = 7 };                        // six signals through the arm's own law, the sum through the other arm's
-        Vec3 T[6];                             // [m/s^2], world
+        enum { K = 8 };                        // six signals through the arm's own law, [6] the sum through the other arm's, [7] T5
+        Vec3 T[7];                             // [m/s^2], world
+        Vec3 p_r = Vec3::Zero(), v_r = Vec3::Zero(), a_r = Vec3::Zero(), w_true = Vec3::Zero();
+        double h = 0.0;                        // time since the control cycle [s]
         Vec3 e[K], ev[K], w[K];                // position error each one makes alone
-        double t2[6] = {0}, p2[K] = {0}, pp2[K] = {0}, act2 = 0, actp2 = 0, diff2 = 0;
+        double t2[7] = {0}, p2[K] = {0}, pp2[K] = {0}, act2 = 0, actp2 = 0, diff2 = 0;
         long n = 0;
         bool on = false;
         Vec3 a_cmd = Vec3::Zero(), F_req = Vec3::Zero(), wind = Vec3::Zero(), u_dir = Vec3::Zero();
         Act u = Act::Zero();
         Mat3 Rs = Mat3::Identity();
     } bu;
-    for (int k = 0; k < 6; ++k) { bu.T[k].setZero(); }
+    for (int k = 0; k < 7; ++k) { bu.T[k].setZero(); }
     for (int k = 0; k < Budget::K; ++k) { bu.e[k].setZero(); bu.ev[k].setZero(); bu.w[k].setZero(); }
     bud_gains[0].sta_lambda = cfg.gains.lambda; bud_gains[0].sta_k1 = cfg.gains.k1; bud_gains[0].sta_k2 = cfg.gains.k2;
     bud_gains[0].sta_beta = cfg.gains.beta; bud_gains[0].sta_w_limit = cfg.gains.sta_w_limit;
@@ -976,7 +979,7 @@ int main(int argc, char **argv) {
     if (bcsv) {
         std::fprintf(bcsv, "t,seg,vref,airspeed");
         for (const char *n : {"t1", "t2", "t3", "t4", "t12", "sum"}) { std::fprintf(bcsv, ",%s_a,%s_c,%s_z", n, n, n); }
-        for (const char *n : {"t1", "t2", "t3", "t4", "t12", "sum", "sumx"}) { std::fprintf(bcsv, ",e_%s_a,e_%s_c,e_%s_z", n, n, n); }
+        for (const char *n : {"t1", "t2", "t3", "t4", "t12", "sum", "sumx", "t5"}) { std::fprintf(bcsv, ",e_%s_a,e_%s_c,e_%s_z", n, n, n); }
         std::fprintf(bcsv, ",e_a,e_c,e_z\n");
     }
     // along the horizontal reference velocity, across it, up (world axes below 0.5 m/s)
@@ -995,17 +998,29 @@ int main(int argc, char **argv) {
         bu.T[1] = (f2 - f1) / mc.mass;
         bu.T[2] = (f3 - f2) / mc.mass;
         bu.T[3] = R * P.a_spf - (f3 + Fd) / mc.mass;
+        {   // T5: the law on the true state, with an integral state of its own
+            bu.h += dt_sim;
+            const IndiNcaGains &G1 = bud_gains[o.law == 1 ? 1 : 0];
+            px4_offboard::StaGains sg;
+            sg.k1 = G1.sta_k1; sg.k2 = G1.sta_k2; sg.beta = G1.sta_beta;
+            const Vec3 et = P.p - (bu.p_r + bu.v_r * bu.h + 0.5 * bu.a_r * bu.h * bu.h), ev = P.v - (bu.v_r + bu.a_r * bu.h);
+            const Vec3 al = bu.a_r - G1.sta_lambda.cwiseProduct(ev) +
+                            px4_offboard::staReachingStep(ev + G1.sta_lambda.cwiseProduct(et), bu.w_true, sg, G1.sta_w_limit, false, dt_sim);
+            bu.T[6] = bu.a_cmd - al;
+        }
         P.a_ext.setZero();
-        for (int k = 0; k < 4; ++k) { if (o.canc & (1 << k)) { P.a_ext -= bu.T[k]; bu.T[k].setZero(); } }
+        for (const int k : {0, 1, 2, 3, 6}) {   // bit 16 for T5
+            if (o.canc & (k == 6 ? 16 : 1 << k)) { P.a_ext -= bu.T[k]; bu.T[k].setZero(); }
+        }
         bu.T[4] = bu.T[0] + bu.T[1];
-        bu.T[5] = bu.T[4] + bu.T[2] + bu.T[3];
+        bu.T[5] = bu.T[4] + bu.T[2] + bu.T[3] + bu.T[6];
         for (int k = 0; k < Budget::K; ++k) {
             const IndiNcaGains &G1 = bud_gains[(o.law == 1) != (k == 6) ? 1 : 0];
             px4_offboard::StaGains sg;
             sg.k1 = G1.sta_k1; sg.k2 = G1.sta_k2; sg.beta = G1.sta_beta;
             const Vec3 s = bu.ev[k] + G1.sta_lambda.cwiseProduct(bu.e[k]);
             const Vec3 a = px4_offboard::staReachingStep(s, bu.w[k], sg, G1.sta_w_limit, false, dt_sim) -
-                           G1.sta_lambda.cwiseProduct(bu.ev[k]) + bu.T[k < 6 ? k : 5];
+                           G1.sta_lambda.cwiseProduct(bu.ev[k]) + bu.T[k < 6 ? k : k == 6 ? 5 : 6];
             bu.ev[k] += a * dt_sim;
             bu.e[k] += bu.ev[k] * dt_sim;
         }
@@ -1243,10 +1258,11 @@ int main(int argc, char **argv) {
             } else {
                 bu.Rs = dg.R_alloc; bu.a_cmd = dg.a_cmd; bu.F_req = dg.F_req; bu.u = C.allocator().solution();
             }
+            bu.p_r = r.p; bu.v_r = r.v; bu.a_r = r.a; bu.h = 0.0;
             const Vec3 ea = P.p - r.p;
             if (bu.on) {
                 ++bu.n;
-                for (int k = 0; k < 6; ++k) { bu.t2[k] += bu.T[k].squaredNorm(); }
+                for (int k = 0; k < 7; ++k) { bu.t2[k] += bu.T[k].squaredNorm(); }
                 for (int k = 0; k < Budget::K; ++k) {
                     bu.p2[k] += bu.e[k].squaredNorm();
                     bu.pp2[k] += bu.u_dir.norm() < 0.5 ? bu.e[k].squaredNorm() : pathFrame(bu.e[k]).tail<2>().squaredNorm();
@@ -1448,7 +1464,7 @@ int main(int argc, char **argv) {
     if (budget) {   // order: T1, T2, T3, T4, T1+T2, sum (and the sum through the other controller's law)
         const double n = std::max(1L, bu.n);
         std::printf("  BUDGET acc [m/s2]");
-        for (int k = 0; k < 6; ++k) { std::printf(" %.4f", std::sqrt(bu.t2[k] / n)); }
+        for (int k = 0; k < 7; ++k) { std::printf(" %.4f", std::sqrt(bu.t2[k] / n)); }
         std::printf("\n  BUDGET pos [cm]");
         for (int k = 0; k < Budget::K; ++k) { std::printf(" %.3f", 100 * std::sqrt(bu.p2[k] / n)); }
         std::printf("\n  BUDGET path [cm]");
