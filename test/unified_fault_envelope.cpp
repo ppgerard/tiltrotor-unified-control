@@ -10,7 +10,7 @@
 // box-constrained Levenberg-Marquardt from several starts; a cell is feasible when
 // the residual falls below 0.05 N and 0.01 N m.
 //
-//   unified_fault_envelope [vmax=22] [dv=2] [starts=12] [plant=v3|thesis]
+//   unified_fault_envelope [vmin=0] [vmax=22] [dv=2] [starts=12] [plant=v3|thesis] [gwing=1] [gmass=1]
 //
 // Output, one line per fault: per airspeed,
 //   o  trim found, every rotor below 85 % of its maximum speed (~28 % of the thrust left for control)
@@ -55,7 +55,7 @@ FaultTrim::Result trimAt(const VehicleModel &m0, const Fault &f, double V, int s
 }  // namespace
 
 int main(int argc, char **argv) {
-    double vmax = 22.0, dv = 2.0;
+    double vmin = 0.0, vmax = 22.0, dv = 2.0, wing = 1.0, mass = 1.0;
     int starts = 12;
     std::string plant = "v3";
     std::string show;   // print the trim of the faults whose name contains this
@@ -66,11 +66,15 @@ int main(int argc, char **argv) {
         const std::string k = a.substr(0, eq), v = a.substr(eq + 1);
         if (k == "vmax") { vmax = std::stod(v); }
         else if (k == "dv") { dv = std::stod(v); }
+        else if (k == "vmin") { vmin = std::stod(v); }
+        else if (k == "gwing") { wing = std::stod(v); }
+        else if (k == "gmass") { mass = std::stod(v); }
         else if (k == "starts") { starts = std::stoi(v); }
         else if (k == "plant") { plant = v; }
         else if (k == "show") { show = v; }
     }
-    const VehicleModel m = (plant == "thesis") ? makeT2ModelThesis() : makeT2Model();
+    VehicleModel m = (plant == "thesis") ? makeT2ModelThesis() : makeT2Model();
+    scaleAircraft(m, wing, mass);
     const double d2r = M_PI / 180.0;
     std::vector<Fault> faults = {
         {"none"},
@@ -89,12 +93,12 @@ int main(int argc, char **argv) {
     std::printf("plant %s, still air, level flight; o = trim with rotor margin, s = trim with a rotor >= 85%%, x = none\n",
                 plant.c_str());
     std::printf("%-24s", "fault \\ V [m/s]");
-    for (double V = 0; V <= vmax + 1e-9; V += dv) { std::printf("%4.0f", V); }
+    for (double V = vmin; V <= vmax + 1e-9; V += dv) { std::printf("%4.0f", V); }
     std::printf("\n");
     for (const Fault &f : faults) {
         std::printf("%-24s", f.name.c_str());
         std::string worst;
-        for (double V = 0; V <= vmax + 1e-9; V += dv) {
+        for (double V = vmin; V <= vmax + 1e-9; V += dv) {
             const FaultTrim::Result t = trimAt(m, f, V, starts);
             char c = 'x';
             if (t.ok) {
@@ -115,7 +119,7 @@ int main(int argc, char **argv) {
         if (!show.empty() && f.name.find(show) != std::string::npos) {
             std::printf("    %5s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s\n", "V", "w0", "w1", "w2", "chi0", "chi1",
                         "ail", "elev", "rud", "roll", "pitch", "slip");
-            for (double V = 0; V <= vmax + 1e-9; V += dv) {
+            for (double V = vmin; V <= vmax + 1e-9; V += dv) {
                 const FaultTrim::Result t = trimAt(m, f, V, starts);
                 if (!t.ok) { continue; }
                 const FaultTrim::VecN &z = t.z;

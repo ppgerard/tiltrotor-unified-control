@@ -108,6 +108,8 @@ struct GovernorConfig {
     double dive_alpha = 10.0 * M_PI / 180.0;   // angle of attack held in the pull-out [rad]
     double dive_exit_accel = 1.5;   // change of the reference velocity after the pull-out [m/s^2]
     double dive_rate = 3.0;       // slew of the imposed pitch [rad/s]
+    double dive_min_height = 0.0;   // no dive is started closer to the ground than this [m]; 0: no check. With too little height the dive costs
+                                    // aircraft (offline, 25 m used from hover: worse than no dive at 15 m, better from 25 m on)
 };
 
 class ReferenceGovernor {
@@ -122,6 +124,8 @@ public:
     double feasibilityCorrection() const { return c_; }
     // Run-time airspeed band (after an actuator fault); 0 leaves the configured value.
     void setAirspeedBand(double v_min, double v_max) { band_min_ = v_min; band_max_ = v_max; }
+    // The vehicle's height above the ground, for dive_min_height; never given, no dive starts when the check is on.
+    void setHeightAboveGround(double h) { height_ = h; }
     // The vehicle's estimated airspeed (magnitude), for the underspeed protection.
     void setAirspeed(double v) { v_air_ = v; }
     double heightYield() const { return dz_; }
@@ -247,6 +251,7 @@ private:
         if (dive_ == kDiveDone || v_air_ < 0.0) { return false; }
         if (dive_ == kNoDive) {
             if (v_air_ >= v_trim) { return false; }
+            if (cfg_.dive_min_height > 0.0 && !(height_ >= cfg_.dive_min_height)) { return false; }   // not given (NaN): no dive
             dive_ = kDive; dive_t_ = 0.0;
             pu_ = protectDirection(wind, r.psi);
             dive_pitch_ref_ = 0.0;
@@ -293,7 +298,7 @@ private:
     Eigen::Vector3d v_veh_ = Eigen::Vector3d::Zero();
     bool protect_on_ = false;
     int dive_ = kNoDive;
-    double dive_t_ = 0.0, dive_pitch_ref_ = 0.0;
+    double dive_t_ = 0.0, dive_pitch_ref_ = 0.0, height_ = std::nan("");
     double low_t_ = 0.0;
     Eigen::Vector3d pp_ = Eigen::Vector3d::Zero(), pv_ = Eigen::Vector3d::Zero(), pu_ = Eigen::Vector3d::UnitX();
     Eigen::Vector3d a_inf_ = Eigen::Vector3d::Zero();

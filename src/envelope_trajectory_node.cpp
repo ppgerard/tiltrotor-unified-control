@@ -48,6 +48,7 @@ public:
             gc.dive_alpha = declare_parameter<double>("gov_dive_alpha_deg", gc.dive_alpha * 180.0 / M_PI) * M_PI / 180.0;
             gc.dive_speed = declare_parameter<double>("gov_dive_speed", gc.dive_speed);
             gc.dive_rate = declare_parameter<double>("gov_dive_rate", gc.dive_rate);
+            gc.dive_min_height = declare_parameter<double>("gov_dive_min_height", gc.dive_min_height);
             gov_.configure(gc);
         }
         const auto qp = rmw_qos_profile_sensor_data;
@@ -100,12 +101,14 @@ private:
             traj_ = unified::EnvelopeTrajectory::scenario(scenario_, p_, takeoff_alt_, climb_rate_, yaw_);
             t0_ = now();
             started_ = true;
+            z_ground_ = p_.z();   // where the scenario starts; engaged in the air, the height is under-estimated and the dive refused
             RCLCPP_INFO(get_logger(), "Started at (%.2f, %.2f, %.2f), heading %.1f deg, %.1f s long.",
                         p_.x(), p_.y(), p_.z(), yaw_ * 180.0 / M_PI, traj_.duration());
         }
         const double t_wall = (now() - t0_).seconds();
         const double dt = std::clamp(t_wall - t_prev_, 0.0, 0.05);
         t_prev_ = t_wall;
+        gov_.setHeightAboveGround(p_.z() - z_ground_);
         const unified::RefPoint r = gov_.step(traj_, t_wall, dt, p_, wind_);
         // Scenario clock (= wall clock when the governor is off). Governed, it stops
         // at the end of the trajectory; past that it runs on with the wall clock so
@@ -155,6 +158,7 @@ private:
     unified::EnvelopeTrajectory traj_;
     unified::ReferenceGovernor gov_;
     int dive_reported_ = 0;
+    double z_ground_ = 0.0;
     Eigen::Vector3d wind_ = Eigen::Vector3d::Zero();
     double t_prev_ = 0.0, t_end_wall_ = -1.0;
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr diag_sub_;
