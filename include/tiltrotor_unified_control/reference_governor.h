@@ -102,6 +102,7 @@ struct GovernorConfig {
     double dive_timeout = 6.0;    // [s]
     double dive_pitch = 60.0 * M_PI / 180.0;   // nose-down attitude held in the dive (0: the configuration layer decides) [rad]
     double dive_alpha = 10.0 * M_PI / 180.0;   // angle of attack held in the pull-out [rad]
+    double dive_exit_accel = 1.5;   // change of the reference velocity after the pull-out [m/s^2]
     double dive_rate = 3.0;       // slew of the imposed pitch [rad/s]
 };
 
@@ -195,7 +196,9 @@ public:
                 const double vg = std::max(vmin_e + cfg_.protect_margin + wind.dot(pu_), 0.0);
                 const double ap = 1.0 - std::exp(-dt / std::max(cfg_.protect_tau, 1e-3));
                 const Eigen::Vector3d v_prev = pv_;
-                pv_ += ap * (vg * pu_ - pv_);
+                Eigen::Vector3d dv = ap * (vg * pu_ - pv_);
+                if (dive_ == kDiveDone && dv.norm() > cfg_.dive_exit_accel * dt) { dv *= cfg_.dive_exit_accel * dt / dv.norm(); }
+                pv_ += dv;
                 pp_ += pv_ * dt;
                 r.p = pp_;
                 r.v = pv_;
@@ -256,6 +259,7 @@ private:
             protect_on_ = true;
             pp_ = p;
             pv_ = Eigen::Vector3d(v_veh_.x(), v_veh_.y(), 0.0);
+            pu_ = protectDirection(wind, r.psi);   // on along the track it came out on, not back to the old one
             dz_ = dz_rate_ = 0.0;
             return false;
         }

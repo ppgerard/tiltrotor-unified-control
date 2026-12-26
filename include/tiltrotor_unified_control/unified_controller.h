@@ -112,6 +112,7 @@ struct UnifiedGains {
     Vec3 k4 = Vec3::Zero();
     Vec3 beta = Vec3(1.05, 1.05, 0.0);
     Vec3 sta_w_limit = Vec3(3.0, 3.0, 3.0);      // [m/s^2]
+    double dive_force_weight = 1.0;              // force rows of the allocator while the attitude is imposed
     Vec3 accel_max = Vec3(6.0, 6.0, 6.0);        // bound on a_cmd [m/s^2]
     Vec3 K_R = Vec3(25.0, 25.0, 6.0);            // attitude [rad/s^2 per rad]
     Vec3 K_W = Vec3(8.0, 8.0, 4.0);              // rate [rad/s^2 per rad/s]
@@ -651,7 +652,7 @@ public:
         // only by the slow outer integral -- a 68 cm balloon.
         const double hb_tau = (s_w > 0.0 && g.wing_hb_tau > 0.0)
                                   ? g.handback_tau + s_w * (g.wing_hb_tau - g.handback_tau) : g.handback_tau;
-        if (g.handback_tau > 0.0 && !grounded_) {
+        if (g.handback_tau > 0.0 && !grounded_ && !std::isfinite(pitch_r_)) {   // an imposed attitude leaves force unmet on purpose
             // Body z only: the lift the fast channel cannot shed (or add). The
             // body-y side force can never be made fast -- rolling into it is
             // already this layer's job -- and handing it back double-counted
@@ -810,7 +811,7 @@ public:
             R_d = R_s_;
         }
         if (ext_att_) { R_d = solver_.imposeRollPitch(ext_roll_, ext_pitch_, F_cfg_lp_, v_air_lp_, x_act); }
-        if (std::isfinite(pitch_r_)) { R_d = R_s_ = solver_.imposeRollPitch(0.0, pitch_r_, F_cfg_lp_, v_air_lp_, x_act); }
+        if (std::isfinite(pitch_r_)) { R_d = R_s_ = solver_.imposePitch(R_, pitch_r_, F_cfg_lp_, v_air_lp_, x_act); }
         diag_.mz_demand = mz_lp_;
         diag_.yaw_margin = solver_.yawMargin();
         diag_.heading_weight = hw;
@@ -826,6 +827,7 @@ public:
             const Mat3 W = 0.5 * (R_d.transpose() * Rdot - Rdot.transpose() * R_d);
             omega_ref = Vec3(W(2, 1), W(0, 2), W(1, 0));
         }
+        if (std::isfinite(pitch_r_)) { omega_ref.setZero(); }   // the nearest heading follows the aircraft: its rate is not a reference
         first_ = false;
         R_d_prev_ = R_d;
         const double ar = 1.0 - std::exp(-dt * 2.0 * M_PI * g.omega_ref_hz);
@@ -987,6 +989,7 @@ public:
         // -44.7 deg through turbulent cruise. All three rotors in hover
         // proportion (2:1 about the CG) make lift with no pitching moment.
         AllocatorWeights aw = cfg_.alloc;
+        if (std::isfinite(pitch_r_)) { aw.wrench.head<3>() *= g.dive_force_weight; }   // the moments first while the attitude is imposed
         const double v_plan = v_r_.norm();
         const double q = 0.5 * m.rho * std::min(v_air_b.squaredNorm(), v_plan * v_plan);
         const double reserve_hold = std::clamp(solver_.diagnostics().reserve_z / g.tail_reserve_n, 0.0, 1.0);

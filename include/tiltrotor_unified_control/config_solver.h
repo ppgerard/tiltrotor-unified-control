@@ -413,6 +413,23 @@ public:
         return rot(z_);
     }
 
+    // The heading of the wings-level attitude at this pitch that is nearest to R (least rotation angle): the maximum of
+    // trace(R_d(psi)^T R) over psi, in closed form.
+    static double nearestHeading(const Mat3 &R, double pitch) {
+        const Mat3 M = Eigen::AngleAxisd(pitch, Vec3::UnitY()).toRotationMatrix() * R.transpose();
+        return std::atan2(M(0, 1) - M(1, 0), M(0, 0) + M(1, 1));
+    }
+    // Wings level at this pitch, at the nearest heading.
+    Mat3 imposePitch(const Mat3 &R, double pitch, const Vec3 &F_req_W, const Vec3 &v_air_W, const Act &u) {
+        z_(2) = nearestHeading(R, pitch);
+        const Mat3 R_d = imposeRollPitch(0.0, pitch, F_req_W, v_air_W, u);
+        // The search that follows is local, and near the stall excess lift has two exits: less angle of attack, or more.
+        // It restarts from none, on the attached side; so does the shadow solution, which bounds it.
+        shadow_init_ = false;
+        z_(1) = std::asin(std::clamp(-v_air_W.z() / std::max(v_air_W.norm(), 1.0), -1.0, 1.0));
+        return R_d;
+    }
+
     const ConfigDiagnostics &diagnostics() const { return diag_; }
     const Vec3 &euler() const { return z_; }
     const Act &jointActuators() const { return uj_; }
