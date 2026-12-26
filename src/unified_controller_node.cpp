@@ -667,6 +667,7 @@ private:
     }
     // A reference that stopped arriving: keep its direction, bring its speed to zero, hold there.
     void brakeReference(double dt) {
+        pitch_r_ = std::nan("");   // a dive whose governor is gone is not held: the controller plans its own attitude again
         const double v = v_r_.norm();
         const double a = std::min(ref_brake_, v / dt);
         a_r_ = v > 1e-6 ? Eigen::Vector3d(-a * v_r_ / v) : Eigen::Vector3d::Zero();
