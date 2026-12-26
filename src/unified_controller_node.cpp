@@ -910,7 +910,10 @@ private:
         if (inject_.empty() || t_airborne_ < 0.0) { return u; }
         // the scenario clock when the trajectory node publishes it (the same time base as the offline
         // simulator's fault times), else seconds after the first airborne cycle
-        const double t = (inject_clock_scenario_ && t_scenario_ >= 0.0) ? t_scenario_ : now().seconds() - t_airborne_;
+        // (a published scenario clock is negative during the takeoff prefix: the fault waits for it. Before 26 Dec the
+        // airborne clock was used meanwhile, and a fault due under about 22 s struck in the climb or the hover before the scenario)
+        const bool scenario = inject_clock_scenario_ && std::isfinite(t_scenario_);
+        const double t = scenario ? t_scenario_ : now().seconds() - t_airborne_;
         for (auto &in : inject_) {
             if (t < in.t) { continue; }
             if (!in.on) {
@@ -918,7 +921,7 @@ private:
                 in.t_on = now().seconds();
                 if (!in.loss && !in.has_value) { in.value = last_pub_(in.act); in.has_value = true; }
                 RCLCPP_WARN(get_logger(), "TEST: fault ON at %.2f s (%s clock): %s on actuator %d (%.3f)", t,
-                            (inject_clock_scenario_ && t_scenario_ >= 0.0) ? "scenario" : "airborne",
+                            scenario ? "scenario" : "airborne",
                             in.loss ? "loss" : "stuck", in.act, in.value);
             }
             if (in.loss) {
@@ -1155,7 +1158,7 @@ private:
     long rng_count_ = 0;
     rclcpp::Subscription<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>::SharedPtr traj_sub_;
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr ref_info_sub_;
-    double t_scenario_ = -1.0;   // the trajectory node's scenario clock (after its takeoff prefix) [s]
+    double t_scenario_ = std::numeric_limits<double>::quiet_NaN();   // the trajectory node's scenario clock (after its takeoff prefix) [s], NaN = not published
     rclcpp::Publisher<px4_msgs::msg::ActuatorMotors>::SharedPtr motors_pub_;
     rclcpp::Publisher<px4_msgs::msg::ActuatorServos>::SharedPtr servos_pub_;
     rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_pub_;
