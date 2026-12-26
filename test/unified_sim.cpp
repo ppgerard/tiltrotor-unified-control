@@ -112,6 +112,7 @@ struct Options {
     // law=2: the model-predictive baseline (mpc_baseline.h); m* are scale factors on its gains (< 0: default)
     double mkpos = -1, mkpa = -1, mkpr = -1, mkdr = -1, mtau = -1, mtauy = -1, mqv = -1, mqatt = -1, mqrate = -1,
            mrth = -1, mrtr = -1, mrsp = -1, msoft = -1, mvsoft = -1, mit = -1, malam = -1, mastep = -1, mqm = -1; int malloc_ours = 0, mpref = 0;
+    double balpha = -1;   // law=1: the baseline's angle-of-attack protection [deg] (< 0: its default)
     int law = 0; double bkp = -1, bkv = -1, batt = -1, brate = -1, bwn = -1, bgam = -1, bwang = -1, bamax = -1, bkpsi = -1, bit = -1, btilt = -1, btpref = -1, batw = -1, brmax = -1, bdelay = -1, bkvs = -1, bslam = -1, bsk1 = -1, bsk2 = -1, bslamz = -1, bdtilt = -1; int bsta = 0, bhclamp = 0; int bhr = 0; int bcasc = 0, bftw = 1; double bhrw = -1, bhrhz = -1;
     int gov = 0; double gdb = -1, gspan = -1, gvmax = -1, gkmin = -1, gkmax = -1, gfeas = -1, gleak = -1, gcmax = -1;
     int joint = -1, jtb = -1, jit_iters = -1; double jwf = -1, jwm = -1, jmv = -1, preview = -1;
@@ -432,6 +433,7 @@ Options parse(int argc, char **argv) {
         else if (k == "bhclamp") { o.bhclamp = std::stoi(v); }
         else if (k == "btilt") { o.btilt = std::stod(v); }
         else if (k == "btpref") { o.btpref = std::stod(v); }
+        else if (k == "balpha") { o.balpha = std::stod(v); }
         else if (k == "batw") { o.batw = std::stod(v); }
         else if (k == "rel") { o.rel = std::stod(v); }
         else if (k == "k1s") { o.k1s = std::stod(v); }
@@ -818,6 +820,7 @@ int main(int argc, char **argv) {
         if (o.btilt >= 0) { bg.w_tilt = o.btilt; }
         if (o.btpref >= 0) { bg.tilt_pref = o.btpref * M_PI / 180.0; }
         if (o.batw >= 0) { bg.w_att = o.batw; }
+        if (o.balpha > 0) { bg.alpha_max = o.balpha * M_PI / 180.0; }
         if (o.brmax >= 0) { bg.r_max = o.brmax * M_PI / 180.0; }
         if (o.bdelay >= 0) { bg.act_delay = o.bdelay * 1e-3; }
         if (o.bkvs >= 0) { bg.kv_sched = o.bkvs; }
