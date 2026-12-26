@@ -138,6 +138,10 @@ public:
             for (const auto &r : cfg.model.rotors) { spin0.push_back(r.spin); }
             const std::vector<double> spin = declare_parameter<std::vector<double>>("rotor_spin", spin0);
             for (size_t i = 0; i < 3 && i < spin.size(); ++i) { cfg.model.rotors[i].spin = (spin[i] >= 0.0) ? 1.0 : -1.0; }
+            for (auto &r : cfg.model.rotors) {   // no thrust is counted on that the output cannot command
+                r.w_min = std::max(r.w_min, ec_min_);
+                r.w_max = std::min(r.w_max, ec_max_);
+            }
             cfg.dyn = unified::ActuatorDynamics::t2(cfg.model, servo_tau);
         }
         cfg.state_delay = declare_parameter<double>("state_delay", 0.01);
