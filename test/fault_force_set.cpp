@@ -7,7 +7,7 @@
 // Quasi-static: no body rate, no actuator dynamics, no rotation time. Whatever keeps its attitude under control needs
 // at least the height computed from these sets; a recovery that lets the aircraft spin is not covered.
 //
-//   fault_force_set fault=loss:0:0 | stuck:3:90 [vmax=30] [dv=1] [gwing=1] [gmass=1] > set.csv
+//   fault_force_set fault=loss:0:0 | stuck:3:90 [vmax=30] [dv=1] [gwing=1] [gmass=1] [fine=1] > set.csv
 //   (loss:ROTOR:KEPT  or  stuck:ACTUATOR:DEG)
 // CSV: V,alpha_deg,beta_deg,dir_deg,F_along,F_normal,moment_residual   (only solutions within the tolerance)
 #include <cmath>
@@ -88,13 +88,13 @@ Act solve(const Problem &p, Act u) {
 
 int main(int argc, char **argv) {
     std::string fault = "loss:0:0";
-    double vmax = 30.0, dv = 1.0, wing = 1.0, mass = 1.0;
+    double vmax = 30.0, dv = 1.0, wing = 1.0, mass = 1.0; int fine = 1;   // fine: the angles' steps divided by it
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i]; const auto e = a.find('=');
         if (e == std::string::npos) { std::fprintf(stderr, "key=value expected: %s\n", a.c_str()); return 2; }
         const std::string k = a.substr(0, e), v = a.substr(e + 1);
         if (k == "fault") { fault = v; } else if (k == "vmax") { vmax = std::stod(v); } else if (k == "dv") { dv = std::stod(v); }
-        else if (k == "gwing") { wing = std::stod(v); } else if (k == "gmass") { mass = std::stod(v); }
+        else if (k == "gwing") { wing = std::stod(v); } else if (k == "gmass") { mass = std::stod(v); } else if (k == "fine") { fine = std::max(1, std::stoi(v)); }
         else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
     }
     Problem p; p.m = makeT2Model(); scaleAircraft(p.m, wing, mass);
@@ -112,11 +112,11 @@ int main(int argc, char **argv) {
     std::printf("V,alpha_deg,beta_deg,dir_deg,F_along,F_normal,moment_residual\n");
     const double r2 = M_PI / 180.0;
     for (double V = 0.0; V <= vmax + 1e-9; V += dv) {
-        for (int al = -20; al <= 100; al += 5) {
-            for (int be : {-30, -15, 0, 15, 30}) {
+        for (double al = -20; al <= 100 + 1e-9; al += 5.0 / fine) {
+            for (double be = -30; be <= 30 + 1e-9; be += 15.0 / fine) {
                 p.e_v = Vec3(std::cos(al * r2) * std::cos(be * r2), std::sin(be * r2), -std::sin(al * r2) * std::cos(be * r2));
                 p.v_b = V * p.e_v;
-                for (int di = -90; di <= 180; di += 30) {
+                for (double di = -90; di <= 180 + 1e-9; di += 30.0 / fine) {
                     p.dir = di * r2;
                     double best = -1e9, Fa_b = 0, Fn_b = 0, m_b = 0;
                     for (int s = 0; s < 4; ++s) {   // starts: rotors idle or high, nacelles up or forward
@@ -129,7 +129,7 @@ int main(int argc, char **argv) {
                         const double reach = Fa * std::cos(p.dir) + Fn * std::sin(p.dir);
                         if (reach > best) { best = reach; Fa_b = Fa; Fn_b = Fn; m_b = M.cwiseAbs().maxCoeff(); }
                     }
-                    if (best > -1e8) { std::printf("%.2f,%d,%d,%d,%.3f,%.3f,%.4f\n", V, al, be, di, Fa_b, Fn_b, m_b); }
+                    if (best > -1e8) { std::printf("%.2f,%g,%g,%g,%.3f,%.3f,%.4f\n", V, al, be, di, Fa_b, Fn_b, m_b); }
                 }
             }
         }
