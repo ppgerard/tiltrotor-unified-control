@@ -1283,7 +1283,7 @@ int main(int argc, char **argv) {
                 if (std::isnan(z_fault)) { z_fault = P.p.z(); }
                 drop_max = std::max(drop_max, z_fault - P.p.z());
                 dive_seen = std::max(dive_seen, G.divePhase());
-                end_vair = (P.v - P.wind()).norm(); end_vz = P.v.z(); end_up = P.R(2, 2);
+                end_vair = (P.v - P.wind()).norm(); end_vz = P.v.z(); end_up = P.q.toRotationMatrix()(2, 2);
             }
         }
         if (!P.p.allFinite() || e.norm() > 25.0) { failed = true; fail_t = t; break; }
