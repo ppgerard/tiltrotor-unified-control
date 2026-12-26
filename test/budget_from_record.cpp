@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
     if (!std::getline(f, line)) { std::fprintf(stderr, "empty file\n"); return 1; }
     std::map<std::string, size_t> H;
     { std::stringstream ss(line); std::string c; size_t i = 0; while (std::getline(ss, c, ',')) { while (!c.empty() && (c.back() == '\r')) { c.pop_back(); } H[c] = i++; } }
-    for (const char *k : {"t", "px", "vx", "pxr", "vxr", "arx", "cmd_w0", "x_w0", "Frx", "wex", "grounded", "sat", "roll_d", "pitch_d", "aroll", "apitch", "ayaw", "gvx", "odo_ts", "ref_t"}) {
+    for (const char *k : {"t", "px", "vx", "pxr", "vxr", "arx", "cmd_w0", "x_w0", "Frx", "wex", "grounded", "sat", "roll_d", "pitch_d", "aroll", "apitch", "ayaw", "gvx", "odo_ts", "ref_t", "tgx_raw", "Fdx", "segment"}) {
         if (!H.count(k)) { std::fprintf(stderr, "missing column %s\n", k); return 1; }
     }
     std::vector<std::vector<double>> D;
@@ -59,31 +59,41 @@ int main(int argc, char **argv) {
     const VehicleModel m = makeT2Model();
     const double closure = 1.0 - std::exp(-0.01 / 0.04);
 
-    enum { K = 6 };   // T1, T2, T3, T4, T1+T2, sum
+    enum { K = 7 };   // T1, T2, T3, T4, T1+T2, sum of the five, T5
     Vec3 e[K], ev[K], w[K];
+    double da2 = 0.0; long nda = 0;
     double t2[K] = {0}, p2[K] = {0}, act2 = 0.0, d2 = 0.0;
     for (int k = 0; k < K; ++k) { e[k].setZero(); ev[k].setZero(); w[k].setZero(); }
-    Vec3 w_sta = Vec3::Zero();
+    Vec3 w_sta = Vec3::Zero(), w_true = Vec3::Zero(), pr_prev = Vec3::Zero(), vr_prev = Vec3::Zero(), ar_prev = Vec3::Zero();
     long n = 0;
     double t_prev = NAN;
     bool started = false;
     for (size_t i = 6; i + 6 < D.size(); ++i) {
         const auto &r = D[i];
         const double t = r[H["t"]], ref_t = r[H["ref_t"]];
-        if (r[H["grounded"]] > 0.5 || !std::isfinite(ref_t) || !std::isfinite(r[H["aroll"]]) || !std::isfinite(r[H["gvx"]])) { if (!started) { w_sta.setZero(); } continue; }
-        const double dt = std::isfinite(t_prev) ? std::min(std::max(t - t_prev, 0.0), 0.05) : 0.01;
-        t_prev = t;
+        if (r[H["grounded"]] > 0.5 || !std::isfinite(ref_t) || !std::isfinite(r[H["aroll"]]) || !std::isfinite(r[H["gvx"]])) { if (!started) { w_sta.setZero(); w_true.setZero(); } continue; }
+        // the clock is the stamp of the state: position and velocity agree on it to 0.01 cm per step, against 4 cm on the recorder's own clock
+        const double ts = r[H["odo_ts"]];
+        if (!std::isfinite(ts) || (std::isfinite(t_prev) && ts <= t_prev)) { continue; }
+        const double dt = std::isfinite(t_prev) ? std::min(ts - t_prev, 0.05) : 0.01;
+        t_prev = ts;
         // the state the controller used, predicted over its age (its accelerometer term left out: 0.5 a d^2 < 1 cm)
         double age = t - r[H["odo_ts"]];
         if (!(std::isfinite(age) && age > 0.0 && age < 0.2)) { age = 0.02; }
         const auto &ra = D[i - 5], &rb = D[i + 5];
-        const Vec3 a_true = (v3(rb, "gvx") - v3(ra, "gvx")) / std::max(rb[H["t"]] - ra[H["t"]], 1e-3);
+        const Vec3 a_true = (v3(rb, "gvx") - v3(ra, "gvx")) / std::max(rb[H["odo_ts"]] - ra[H["odo_ts"]], 1e-3);
         const Vec3 v = v3(r, "vx") + a_true * age, p = v3(r, "px") + v3(r, "vx") * age;
         const Vec3 pr = v3(r, "pxr"), vr = v3(r, "vxr"), ar = v3(r, "arx");
         const Vec3 e_p = p - pr, e_v = v - vr, s = e_v + lam.cwiseProduct(e_p);
         const Vec3 u = px4_offboard::staReachingStep(s, w_sta, sg, wlim, ours && r[H["sat"]] > 0.5, dt);
         Vec3 a_cmd = ar - lam.cwiseProduct(e_v) + u;
         for (int j = 0; j < 3; ++j) { a_cmd(j) = std::clamp(a_cmd(j), -a_max, a_max); }
+        if (ours) {   // recorded: m (a_cmd + g) = F_req + F_d. The baseline's is not, and is computed again above; both are compared on ours
+            const Vec3 rec = (v3(r, "Frx") + v3(r, "Fdx")) / m.mass - m.gravity * Vec3::UnitZ();
+            if (r[H["segment"]] >= 4) { da2 += (rec - a_cmd).squaredNorm(); ++nda; }
+            a_cmd = rec;
+        }
+        if (!(r[H["segment"]] >= 4)) { w_true = w_sta; continue; }   // the paper's metric starts after the takeoff
 
         const Mat3 R = rot(r[H["aroll"]], r[H["apitch"]], r[H["ayaw"]]);
         const Vec3 va = v3(r, "vx") - v3(r, "wex");
@@ -100,12 +110,26 @@ int main(int argc, char **argv) {
             const Vec3 f1 = Fm(us, Rs), f2 = Fm(us, R), f3 = Fm(x, R);
             T[0].setZero(); T[1] = (f2 - f1) / m.mass; T[2] = (f3 - f2) / m.mass;
         }
+        // T5, state not known: the demand minus the same law on the true state (the scorer's: truth horizontally, the estimate's height, brought to now)
+        const double kx = 0.9970678852281013, ky = 1.0001468437355776;   // unified_mc_score.py: PX4's local frame against Gazebo's
+        const Vec3 gp = v3(r, "tgx_raw"), gv = v3(r, "gvx");
+        const Vec3 pt(kx * gp.x(), ky * gp.y(), v3(r, "px").z());
+        const Vec3 prs = pr - vr * age + 0.5 * ar * age * age, vrs = vr - ar * age;
+        const Vec3 et = pt - prs, evt = gv - vrs;
+        const Vec3 a_law = ar - lam.cwiseProduct(evt) + px4_offboard::staReachingStep(Vec3(evt + lam.cwiseProduct(et)), w_true, sg, wlim, false, dt);
         T[4] = T[0] + T[1];
-        T[5] = a_true - a_cmd;
-        T[3] = T[5] - T[4] - T[2];
+        T[3] = a_true - a_cmd - T[4] - T[2];
+        T[6] = a_cmd - a_law;
+        T[5] = a_true - a_law;
         bool ok = true;
         for (int k = 0; k < K; ++k) { ok = ok && T[k].allFinite(); }
         if (!ok) { continue; }
+        if (!started) { e[5] = et; ev[5] = evt; w[5] = w_true; }   // the sum starts from the flight's own error
+        else {   // the reference as received is not the integral of its own velocity and acceleration (jitter of its arrival): its steps enter the error
+            e[5] -= prs - pr_prev - 0.5 * (vrs + vr_prev) * dt;
+            ev[5] -= vrs - vr_prev - 0.5 * (ar + ar_prev) * dt;
+        }
+        pr_prev = prs; vr_prev = vrs; ar_prev = ar;
         started = true;
         const Vec3 vh(vr.x(), vr.y(), 0.0);
         const double sp = vh.norm();
@@ -124,7 +148,7 @@ int main(int argc, char **argv) {
             }
             t2[k] += T[k].squaredNorm(); p2[k] += perp2(e[k]);
         }
-        act2 += perp2(e_p); d2 += perp2(Vec3(e_p - e[5]));
+        act2 += perp2(et); d2 += perp2(Vec3(et - e[5]));
         ++n;
     }
     if (n < 1000) { std::fprintf(stderr, "only %ld usable cycles in %s\n", n, argv[1]); return 1; }
@@ -132,6 +156,6 @@ int main(int argc, char **argv) {
     for (int k = 0; k < K; ++k) { std::printf(" %.4f", std::sqrt(t2[k] / n)); }
     std::printf(" path");
     for (int k = 0; k < K; ++k) { std::printf(" %.3f", 100 * std::sqrt(p2[k] / n)); }
-    std::printf(" actual %.3f diff %.3f\n", 100 * std::sqrt(act2 / n), 100 * std::sqrt(d2 / n));
+    std::printf(" actual %.3f diff %.3f demand %.3f\n", 100 * std::sqrt(act2 / n), 100 * std::sqrt(d2 / n), nda ? std::sqrt(da2 / nda) : 0.0);
     return 0;
 }
