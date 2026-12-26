@@ -93,11 +93,12 @@ unified_controller:
     tilt0_max_deg: 90.0
     tilt1_min_deg: -5.0
     tilt1_max_deg: 90.0
-    # Rotor speed <-> normalised motor command, linear between ec_min and ec_max [rad/s]. Consistent
-    # with the measured 60 % hover throttle (10 + 0.61 * 1129 = 699 rad/s, the model's hover speed).
-    # [BENCH] confirm from a hover log (actuator_motors at hover).
-    ec_min: 10.0
-    ec_max: 1139.0
+    # Rotor speed <-> normalised motor command, linear between ec_min and ec_max [rad/s]. Two measurements of the 12 Sep flights:
+    # hover at a command of 0.61 (= 699 rad/s, the model's hover speed) and a thrust that changes there by a relative s = 2.3 per
+    # unit of command (1.9 to 2.7; roll, pitch and heave of 271 s in Position mode): ec_max - ec_min = s 699 / 2. The simulator's
+    # 10 to 1139 is s = 3.2. [BENCH] after any change of motors, ESCs or PWM range: tools/t2_bench/motor_slope_bag.py.
+    ec_min: 209.0
+    ec_max: 1013.0
 
     # ---- engagement and lost inputs (offboard is entered in flight on the real T2) ----
     air_engage: true               # hover thrust and observers on at once when PX4 reports the vehicle flying
