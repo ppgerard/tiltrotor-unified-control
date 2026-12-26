@@ -100,6 +100,9 @@ struct GovernorConfig {
     double dive_lift = 0.8;       // share of the lift available used by the pull-out
     double dive_level = 0.1;      // sin of the descent angle at which the pull-out ends
     double dive_timeout = 6.0;    // [s]
+    double dive_pitch = 60.0 * M_PI / 180.0;   // nose-down attitude held in the dive (0: the configuration layer decides) [rad]
+    double dive_alpha = 10.0 * M_PI / 180.0;   // angle of attack held in the pull-out [rad]
+    double dive_rate = 3.0;       // slew of the imposed pitch [rad/s]
 };
 
 class ReferenceGovernor {
@@ -239,6 +242,7 @@ private:
             if (v_air_ >= v_trim) { return false; }
             dive_ = kDive; dive_t_ = 0.0;
             pu_ = protectDirection(wind, r.psi);
+            dive_pitch_ref_ = 0.0;
         }
         dive_t_ += dt;
         const double g = 9.81;
@@ -266,6 +270,12 @@ private:
             const double lift = cfg_.dive_lift * g * (v_air_ / v_trim) * (v_air_ / v_trim);
             r.a = std::max(lift - g * n.z(), 0.0) * n;
         }
+        if (cfg_.dive_pitch > 0.0) {   // nose-down positive: held in the dive, then the path plus an angle of attack
+            const double path = std::asin(std::clamp(-ua.z(), -1.0, 1.0));
+            const double goal = dive_ == kDive ? cfg_.dive_pitch : std::min(path - cfg_.dive_alpha, cfg_.dive_pitch);
+            dive_pitch_ref_ += std::clamp(goal - dive_pitch_ref_, -cfg_.dive_rate * dt, cfg_.dive_rate * dt);
+            r.pitch = dive_pitch_ref_;
+        }
         return true;
     }
     GovernorConfig cfg_;
@@ -275,7 +285,7 @@ private:
     Eigen::Vector3d v_veh_ = Eigen::Vector3d::Zero();
     bool protect_on_ = false;
     int dive_ = kNoDive;
-    double dive_t_ = 0.0;
+    double dive_t_ = 0.0, dive_pitch_ref_ = 0.0;
     double low_t_ = 0.0;
     Eigen::Vector3d pp_ = Eigen::Vector3d::Zero(), pv_ = Eigen::Vector3d::Zero(), pu_ = Eigen::Vector3d::UnitX();
     Eigen::Vector3d a_inf_ = Eigen::Vector3d::Zero();

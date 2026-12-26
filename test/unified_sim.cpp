@@ -130,6 +130,7 @@ struct Options {
     int fyield = 1;      // ... and yields height below its floor (underspeed protection)
     int fband = 1;       // gains.fault_envelope
     int fdive = 0;       // governor dive recovery after a fault (GovernorConfig::dive)
+    double dpit = -1, dalp = -99, drate = -1;   // imposed pitch in the dive, angle of attack in the pull-out [deg], slew [rad/s]
     double dfwd = -1, ddown = -1, dspd = -1, dlift = -1;   // its settings (< 0: the defaults)
     int fprot = 1;       // governor envelope protection after a fault
     int fbl0 = 0;        // law=1: the baseline gets our fault-aware governor layer (band, yield, protection)
@@ -210,6 +211,9 @@ Options parse(int argc, char **argv) {
         else if (k == "fband") { o.fband = std::stoi(v); }
         else if (k == "fdive") { o.fdive = std::stoi(v); }
         else if (k == "dfwd") { o.dfwd = std::stod(v); }
+        else if (k == "dpit") { o.dpit = std::stod(v); }
+        else if (k == "dalp") { o.dalp = std::stod(v); }
+        else if (k == "drate") { o.drate = std::stod(v); }
         else if (k == "ddown") { o.ddown = std::stod(v); }
         else if (k == "dspd") { o.dspd = std::stod(v); }
         else if (k == "dlift") { o.dlift = std::stod(v); }
@@ -882,6 +886,9 @@ int main(int argc, char **argv) {
         gc.floor_margin = cfg.gains.fault_speed_margin;
         if (o.dfwd >= 0) { gc.dive_fwd = o.dfwd; }
         if (o.ddown >= 0) { gc.dive_down = o.ddown; }
+        if (o.dpit >= 0) { gc.dive_pitch = o.dpit * M_PI / 180.0; }
+        if (o.dalp > -90) { gc.dive_alpha = o.dalp * M_PI / 180.0; }
+        if (o.drate > 0) { gc.dive_rate = o.drate; }
         if (o.dspd > 0) { gc.dive_speed = o.dspd; }
         if (o.dlift > 0) { gc.dive_lift = o.dlift; }
         G.configure(gc);
@@ -1135,6 +1142,7 @@ int main(int argc, char **argv) {
         C.setState(d.p, v_db, d.R, d.omega);
         C.setImu(d.a_spf, d.omega_dot, true);
         C.setReference(r.p, r.v, r.a, r.psi);
+        C.setReferencePitch(r.pitch);
         B.setState(d.p, v_db, d.R, d.omega);
         B.setImu(d.a_spf, d.omega_dot, true);
         B.setReference(r.p, r.v, r.a, r.psi);
