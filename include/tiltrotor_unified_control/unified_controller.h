@@ -112,6 +112,7 @@ struct UnifiedGains {
     Vec3 k4 = Vec3::Zero();
     Vec3 beta = Vec3(1.05, 1.05, 0.0);
     Vec3 sta_w_limit = Vec3(3.0, 3.0, 3.0);      // [m/s^2]
+    double dive_path_heading = 0.0;              // pull of the path on the imposed attitude's heading (config_solver.h, exitHeading)
     double dive_force_weight = 1.0;              // force rows of the allocator while the attitude is imposed
     Vec3 accel_max = Vec3(6.0, 6.0, 6.0);        // bound on a_cmd [m/s^2]
     Vec3 K_R = Vec3(25.0, 25.0, 6.0);            // attitude [rad/s^2 per rad]
@@ -776,7 +777,10 @@ public:
                                hs[2] * headroom_.margin(Headroom::kMax, F2, bk));
         }
         if (fault_mode_) { solver_.setActuatorLimits(alloc_.dynamics().lo, alloc_.dynamics().hi); }
-        if (fault_mode_ && g.fault_envelope) {
+        if (std::isfinite(pitch_r_)) {   // the sector of the attitudes flown before does not apply after an imposed one: found again
+            envelope_.clear();
+            solver_.setTiltBand(std::nan(""), std::nan(""));
+        } else if (fault_mode_ && g.fault_envelope) {
             // the sector of propulsive directions the faulted actuators reach with the moments balanced, searched
             // from the current plan's direction toward the tilt stops
             Vec3 Fp = solver_.diagnostics().F_p;
@@ -811,7 +815,7 @@ public:
             R_d = R_s_;
         }
         if (ext_att_) { R_d = solver_.imposeRollPitch(ext_roll_, ext_pitch_, F_cfg_lp_, v_air_lp_, x_act); }
-        if (std::isfinite(pitch_r_)) { R_d = R_s_ = solver_.imposePitch(R_, pitch_r_, F_cfg_lp_, v_air_lp_, x_act); }
+        if (std::isfinite(pitch_r_)) { R_d = R_s_ = solver_.imposePitch(R_, pitch_r_, F_cfg_lp_, v_air_lp_, x_act, g.dive_path_heading); }
         diag_.mz_demand = mz_lp_;
         diag_.yaw_margin = solver_.yawMargin();
         diag_.heading_weight = hw;

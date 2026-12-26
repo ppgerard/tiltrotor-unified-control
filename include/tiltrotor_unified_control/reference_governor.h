@@ -51,7 +51,11 @@
 //             weight, so at V the lift is worth g (V / V_trim)^2; dive_lift of it is used;
 //   then envelope protection takes over, level, from where the aircraft is.
 // The reference is re-anchored to the aircraft at every cycle (no position or velocity error to chase): only the
-// acceleration is commanded, and every layer below keeps its law. The height is the price of the airspeed; the least
+// acceleration is commanded. The attitude is imposed with it, wings level at a given pitch (nose down in the dive, then
+// the path plus an angle of attack): left to itself, the configuration layer keeps the nose up and the aircraft falls
+// flat. The heading is free: the controller takes the one of least rotation (config_solver.h, exitHeading), because by
+// the time the fault is known the aircraft has rolled past 60 deg and rolling back to a given heading costs the height
+// the dive has. The moments go before the forces meanwhile (UnifiedGains::dive_force_weight). The height is the price of the airspeed; the least
 // height from each airspeed is the aircraft's height-velocity diagram after the fault.
 //
 // Disabled (the default), r(t) is returned unchanged. ROS-free, header-only.

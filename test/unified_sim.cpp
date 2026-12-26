@@ -131,6 +131,7 @@ struct Options {
     int fband = 1;       // gains.fault_envelope
     int fdive = 0;       // governor dive recovery after a fault (GovernorConfig::dive)
     double dexa = -1;    // governor dive_exit_accel
+    double dkh = -1;     // gains.dive_path_heading
     double dfw = -1;     // gains.dive_force_weight
     double dpit = -1, dalp = -99, drate = -1;   // imposed pitch in the dive, angle of attack in the pull-out [deg], slew [rad/s]
     double dfwd = -1, ddown = -1, dspd = -1, dlift = -1;   // its settings (< 0: the defaults)
@@ -214,6 +215,7 @@ Options parse(int argc, char **argv) {
         else if (k == "fdive") { o.fdive = std::stoi(v); }
         else if (k == "dfwd") { o.dfwd = std::stod(v); }
         else if (k == "dexa") { o.dexa = std::stod(v); }
+        else if (k == "dkh") { o.dkh = std::stod(v); }
         else if (k == "dfw") { o.dfw = std::stod(v); }
         else if (k == "dpit") { o.dpit = std::stod(v); }
         else if (k == "dalp") { o.dalp = std::stod(v); }
@@ -646,6 +648,7 @@ int main(int argc, char **argv) {
     cfg.gains.lockin = g_lockin != 0;
     cfg.gains.lockin_lag = g_llag != 0;
     cfg.gains.fault_sideslip = o.fslip != 0;
+    if (o.dkh >= 0) { cfg.gains.dive_path_heading = o.dkh; }
     if (o.dfw >= 0) { cfg.gains.dive_force_weight = o.dfw; }
     cfg.gains.fault_envelope = o.fband != 0;
     if (o.fenv_m > 0) { cfg.gains.envelope.m_tol = o.fenv_m; }

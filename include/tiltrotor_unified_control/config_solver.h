@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include <eigen3/Eigen/Eigen>
 
@@ -413,20 +414,33 @@ public:
         return rot(z_);
     }
 
-    // The heading of the wings-level attitude at this pitch that is nearest to R (least rotation angle): the maximum of
-    // trace(R_d(psi)^T R) over psi, in closed form.
-    static double nearestHeading(const Mat3 &R, double pitch) {
+    // The heading of the imposed wings-level attitude: the maximum over psi of
+    //     trace(R_d(psi)^T R) + k u_h . (cos psi, sin psi),   u_h: horizontal part of the airspeed's direction,
+    // in closed form. In a steep dive u_h vanishes and it is the heading nearest to the aircraft (least rotation
+    // angle); as the path levels it becomes the heading of the path (no sideslip).
+    static double exitHeading(const Mat3 &R, double pitch, const Vec3 &v_air_W, double k) {
         const Mat3 M = Eigen::AngleAxisd(pitch, Vec3::UnitY()).toRotationMatrix() * R.transpose();
-        return std::atan2(M(0, 1) - M(1, 0), M(0, 0) + M(1, 1));
+        const Vec3 u = v_air_W / std::max(v_air_W.norm(), 1.0);
+        return std::atan2(M(0, 1) - M(1, 0) + k * u.y(), M(0, 0) + M(1, 1) + k * u.x());
     }
-    // Wings level at this pitch, at the nearest heading.
-    Mat3 imposePitch(const Mat3 &R, double pitch, const Vec3 &F_req_W, const Vec3 &v_air_W, const Act &u) {
-        z_(2) = nearestHeading(R, pitch);
+    // Wings level at this pitch, at that heading.
+    Mat3 imposePitch(const Mat3 &R, double pitch, const Vec3 &F_req_W, const Vec3 &v_air_W, const Act &u, double k_path) {
+        z_(2) = exitHeading(R, pitch, v_air_W, k_path);
         const Mat3 R_d = imposeRollPitch(0.0, pitch, F_req_W, v_air_W, u);
-        // The search that follows is local, and near the stall excess lift has two exits: less angle of attack, or more.
-        // It restarts from none, on the attached side; so does the shadow solution, which bounds it.
+        // The search that follows is local, and near the stall excess lift has two exits: less angle of attack, or
+        // more. It restarts from the best attitude on the attached side; so does the shadow solution, which bounds it.
         shadow_init_ = false;
-        z_(1) = std::asin(std::clamp(-v_air_W.z() / std::max(v_air_W.norm(), 1.0), -1.0, 1.0));
+        Act u_aero = u;
+        for (int i = AIL_L; i <= RUD; ++i) { u_aero(i) = 0.0; }
+        for (int i = W0; i <= W2; ++i) { u_aero(i) = 0.0; }
+        const double path = std::asin(std::clamp(-v_air_W.z() / std::max(v_air_W.norm(), 1.0), -1.0, 1.0));
+        double best = std::numeric_limits<double>::infinity(), z1 = path;
+        for (int i = 0; i <= 7; ++i) {
+            Vec3 z(0.0, path - cfg_.alpha_max * i / 7.0, z_(2));
+            const double c = residual(z, F_req_W, v_air_W, u_aero, false).squaredNorm();
+            if (c < best) { best = c; z1 = z(1); }
+        }
+        z_(1) = z1;
         return R_d;
     }
 
