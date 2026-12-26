@@ -2,6 +2,7 @@
 
     ros2 launch tiltrotor_unified_control t2_unified_hw.launch.py scenario:=hover
     ros2 launch tiltrotor_unified_control t2_unified_hw.launch.py scenario:=slow_square controller:=px4vtol
+    ros2 launch tiltrotor_unified_control t2_unified_hw.launch.py scenario:=landing      # AprilTag landing
 
 Starts:
   unified_controller_node     the law (config/t2_unified_hw.yaml)   [controller:=unified]
@@ -9,6 +10,11 @@ Starts:
   px4_vtol_bridge_node        the same reference flown by PX4's VTOL stack [controller:=px4vtol]
   envelope_trajectory_node    the scenario, starting WHERE THE AIRCRAFT IS when offboard is engaged
                               (takeoff_alt 0): take off manually, hand over at altitude
+  landing_trajectory_node     scenario:=landing: the thesis package's landing guidance, with its hardware parameters
+                              (t2_hw_param.yaml, exp_params.yaml), the camera and detector (camera:=false if they
+                              already run) and extrinsic_check_node. Take off manually, tag in view, hand over at
+                              altitude. The STSMC flies the same landing with t2_hw.launch.py trajectory:=landing
+                              controller_type:=stsmc, PX4 with trajectory:=px4_landing.
   ros2 bag record             the analysis topics (record:=true)
 
 It does NOT start the uXRCE-DDS agent (that belongs to the link):
@@ -26,16 +32,27 @@ import os
 from ament_index_python.packages import get_package_share_directory
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
+from launch.launch_description_sources import AnyLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+
+
+def _refuse_unsupported(context):
+    if (context.perform_substitution(LaunchConfiguration('scenario')) == 'landing' and
+            context.perform_substitution(LaunchConfiguration('controller')) != 'unified'):
+        raise RuntimeError('scenario:=landing flies controller:=unified only; for the STSMC or PX4 use t2_hw.launch.py')
 
 
 def generate_launch_description():
     share = get_package_share_directory('tiltrotor_unified_control')
     hw = os.path.join(share, 'config', 't2_unified_hw.yaml')
     indi = os.path.join(share, 'config', 't2_indi_baseline.yaml')
+    hw_landing = os.path.join(share, 'config', 't2_unified_hw_landing.yaml')
+    landing_share = get_package_share_directory('tiltrotor_stsmc_landing')
+    guidance = [os.path.join(landing_share, 'config', 'exp', f) for f in ('t2_hw_param.yaml', 'exp_params.yaml')]
+    camera_launch = os.path.join(get_package_share_directory('apriltag_ros'), 'launch', 'camera_36h11.launch.yml')
 
     scenario = LaunchConfiguration('scenario')
     controller = LaunchConfiguration('controller')
@@ -47,7 +64,11 @@ def generate_launch_description():
         DeclareLaunchArgument('scenario', default_value='hover',
                               description='hover, slow_square, slow_circle, intermediate_c, transition_c, '
                                           'cruise_turns_c (corridor-feasible library only), or rc (RC '
-                                          'pilot mode: the sticks fly the unified controller)'),
+                                          'pilot mode: the sticks fly the unified controller), or landing '
+                                          '(the AprilTag landing; controller:=unified only)'),
+        DeclareLaunchArgument('camera', default_value='true', description='scenario:=landing: start the camera and detector'),
+        DeclareLaunchArgument('device', default_value='0', description='camera_ros device index'),
+        DeclareLaunchArgument('estimator', default_value='ekf', description='Landing estimator that steers'),
         DeclareLaunchArgument('controller', default_value='unified',
                               description="unified, indi (the paper's INDI baseline, same node and guards), or px4vtol "
                                           "(PX4's own VTOL stack through the bridge)"),
@@ -57,11 +78,14 @@ def generate_launch_description():
         DeclareLaunchArgument('status_topic', default_value='/fmu/out/vehicle_status_v1',
                               description='vehicle_status topic name of the flashed firmware'),
     ]
-    unified = IfCondition(PythonExpression(["'", controller, "' == 'unified'"]))
-    baseline = IfCondition(PythonExpression(["'", controller, "' == 'indi'"]))
-    px4vtol = IfCondition(PythonExpression(["'", controller, "' == 'px4vtol'"]))
+    is_landing = ["'", scenario, "' == 'landing'"]
+    unified = IfCondition(PythonExpression(["'", controller, "' == 'unified' and '", scenario, "' != 'landing'"]))
+    landing = IfCondition(PythonExpression(is_landing))
+    with_camera = IfCondition(PythonExpression(is_landing + [" and '", LaunchConfiguration('camera'), "' == 'true'"]))
+    baseline = IfCondition(PythonExpression(["'", controller, "' == 'indi' and '", scenario, "' != 'landing'"]))
+    px4vtol = IfCondition(PythonExpression(["'", controller, "' == 'px4vtol' and '", scenario, "' != 'landing'"]))
     rc = IfCondition(PythonExpression(["'", scenario, "' == 'rc' and '", controller, "' != 'px4vtol'"]))
-    envelope = IfCondition(PythonExpression(["'", scenario, "' != 'rc'"]))
+    envelope = IfCondition(PythonExpression(["'", scenario, "' not in ('rc', 'landing')"]))
 
     nodes = [
         Node(package='tiltrotor_unified_control', executable='unified_controller_node', name='unified_controller',
@@ -78,6 +102,19 @@ def generate_launch_description():
              output='screen', condition=envelope),
         Node(package='tiltrotor_stsmc_landing', executable='rc_pilot_node', name='rc_pilot',
              parameters=[{'topics_names.status_topic': status_topic}], output='screen', condition=rc),
+        Node(package='tiltrotor_unified_control', executable='unified_controller_node', name='unified_controller',
+             parameters=[hw, hw_landing, {'status_topic': status_topic}], output='screen', condition=landing),
+        IncludeLaunchDescription(AnyLaunchDescriptionSource(camera_launch),
+                                 launch_arguments={'device': LaunchConfiguration('device')}.items(), condition=with_camera),
+        Node(package='tiltrotor_stsmc_landing', executable='extrinsic_check_node', name='extrinsic_check',
+             parameters=[guidance[0]], output='screen', condition=landing),
+        Node(package='tiltrotor_stsmc_landing', executable='landing_trajectory_node', name='landing_trajectory_publisher',
+             parameters=guidance + [{'landing_parameters.estimator': LaunchConfiguration('estimator'),
+                                     'topics_names.status_topic': status_topic}], output='screen', condition=landing),
+        ExecuteProcess(
+            cmd=['ros2', 'bag', 'record', '--regex', '/landing/.*|/apriltag/detections|/fmu/out/distance_sensor|'
+                 '/fmu/out/vehicle_local_position.*|/fmu/out/vehicle_land_detected', '-o', 'unified_landing_guidance'],
+            output='screen', condition=IfCondition(PythonExpression(is_landing + [" and '", record, "' == 'true'"]))),
         ExecuteProcess(
             cmd=['ros2', 'bag', 'record', '-o', ['unified_', scenario, '_', controller],
                  '/unified/diag', '/unified/reference_info', '/command/trajectory',
@@ -87,4 +124,4 @@ def generate_launch_description():
                  '/fmu/out/vehicle_status_v1', '/fmu/out/vehicle_status', '/fmu/out/vtol_vehicle_status'],
             output='screen', condition=IfCondition(record)),
     ]
-    return LaunchDescription(args + nodes)
+    return LaunchDescription(args + [OpaqueFunction(function=_refuse_unsupported)] + nodes)
