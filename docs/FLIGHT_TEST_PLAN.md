@@ -92,18 +92,20 @@ before the first flight.
 ## 2. Safety configuration
 - Safety pilot with a mode switch to PX4 Position/VTOL modes and a motor kill on a switch. The mode switch is
   the way out of offboard: with COM_RC_OVERRIDE 1 (auto modes only) moving the sticks does not leave it.
-  Offboard loss -> COM_OBL_RC_ACT (Position) after COM_OF_LOSS_T 1 s. RC loss -> Land (NAV_RCL_ACT 3). No
+  Offboard loss -> COM_OBL_RC_ACT (Position) after COM_OF_LOSS_T 0.3 s. RC loss -> Land (NAV_RCL_ACT 3). No
   geofence (workspace decision 0018).
 - Take off and land MANUALLY (or with PX4) for blocks A-C; hand over to offboard at altitude.
   **`air_engage` must be true** (it is in the hardware config). Without it the node engages as on the pad, with
   the rotors at idle: in simulation the aircraft dropped 1.0 m at both handovers of the 6 Dec RC-pilot check.
   GO/NO-GO: a simulated handover at altitude with this exact configuration loses less than 0.2 m. First real
   handover at 10 m or higher, in hover, no wind.
-- `stale_timeout_ms`: when the odometry stops, the node stops commanding and PX4 takes over after COM_OF_LOSS_T;
-  when the reference stops, the node brakes it to a hold. Until PX4 takes over the actuators are uncontrolled, so
-  this limits the damage of a lost link and does not replace the link check (1.6).
+- Late or lost measurements. `late_hold_ms` (60): the last command is held, because the law must not run on a measurement that no
+  longer moves. `stale_timeout_ms` (250): the node stops commanding and asks PX4 for Position mode (`position_mode_on_loss`); if
+  that request does not get through either, PX4 takes over after COM_OF_LOSS_T. Position was then chosen by command: to fly
+  offboard again, move the mode switch out of offboard and back. When the reference stops, the node brakes it to a hold. This
+  limits the damage of a lost link and does not replace the link check (1.6).
 - `takeover_latch_ms`: PX4 keeps "offboard" as the pilot's mode after a link loss and returns to it by itself when the
-  link comes back. With the latch the controller stays out until the mode switch has left offboard for at least half a second
+  link comes back. With the latch (which also covers a computer that froze) the controller stays out until the mode switch has left offboard for at least half a second
   (vehicle_status comes at 5 Hz); then offboard can be selected again. GO/NO-GO: simulated once with this configuration.
 - Transitions (block D) at >= 30 m AGL, into the wind, with the field long enough for the corridor
   deceleration (24 s from 16 m/s ~ 190 m of track).

@@ -3,6 +3,7 @@
 
 // Last checks between the control law, the link and the actuators (ROS-free, test/output_guard_test.cpp).
 
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -50,6 +51,17 @@ private:
     bool latched_ = false;
 };
 
+// What to do with measurements of this age (s). The law is incremental: run on a measurement that no longer moves, it adds
+// the same increment every cycle (SITL, 26 Dec, link cut in 6 m/s: 17 to 76 deg of lean before PX4 took over). So the last
+// command is held from `hold` on, and the odometry counts as lost from `lost` on. An IMU that stays silent is a case of its
+// own (the law then flies without it, accel_fresh): it only holds up to `lost`. hold or lost <= 0: that step is off.
+enum class Measurements { Use, Hold, Lost };
+inline Measurements judge(double odom_age, double imu_age, double hold, double lost) {
+    if (lost > 0.0 && odom_age > lost) { return Measurements::Lost; }
+    if (hold <= 0.0) { return Measurements::Use; }
+    return odom_age > hold || (imu_age > hold && imu_age <= lost) ? Measurements::Hold : Measurements::Use;
+}
+
 // A late reference moves on at its last velocity. Held still, it falls behind by speed x age: 5 m at 16 m/s before the
 // loss is declared at 0.3 s, and the law brakes for an error that does not exist. Returns the time by which to move the
 // stored reference in this cycle: its whole age when it becomes late, then one period. after <= 0: never.
@@ -64,6 +76,31 @@ public:
 
 private:
     bool on_ = false;
+};
+
+// The reference of the first seconds after an engagement in the air: from the vehicle's own state to the one it is given, along a
+// quintic of the given length. The landing guidance aims at the pad centre at once: 1 m to the side was a step of 1 m and 1 m/s,
+// and 20 to 39 deg of lean half a second after the switch (SITL, 26 Dec). length <= 0: the reference as given.
+class EngageBlend {
+public:
+    void start(const Vec3 &p, const Vec3 &v, double psi, double length) { p0_ = p; v0_ = v; psi0_ = psi; T_ = length; t_ = 0.0; }
+    bool running() const { return t_ < T_; }
+    void apply(Vec3 &p, Vec3 &v, Vec3 &a, double &psi, double dt) {
+        if (!running()) { return; }
+        const double x = t_ / T_, w = x * x * x * (10.0 - 15.0 * x + 6.0 * x * x);
+        const double dw = 30.0 * x * x * (1.0 - x) * (1.0 - x) / T_, ddw = 60.0 * x * (1.0 - x) * (1.0 - 2.0 * x) / (T_ * T_);
+        const Vec3 p0 = p0_ + v0_ * (t_ - 0.5 * t_ * x), v0 = v0_ * (1.0 - x), a0 = -v0_ / T_;   // the vehicle's own path, slowing to a stop
+        const Vec3 e = p - p0, de = v - v0, dde = a - a0;
+        p = p0 + w * e;
+        v = v0 + w * de + dw * e;
+        a = a0 + w * dde + 2.0 * dw * de + ddw * e;
+        psi = psi0_ + w * std::remainder(psi - psi0_, 2.0 * M_PI);
+        t_ += dt;
+    }
+
+private:
+    Vec3 p0_ = Vec3::Zero(), v0_ = Vec3::Zero();
+    double psi0_ = 0.0, T_ = 0.0, t_ = 0.0;
 };
 
 // Servo indices: every one inside the message and used once. A surface may be absent (-1), a tilt servo may not.

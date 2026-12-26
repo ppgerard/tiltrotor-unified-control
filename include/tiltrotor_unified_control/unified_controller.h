@@ -417,6 +417,7 @@ public:
         f_meas_lp_.setZero(); f_mod_lp_.setZero();
         t_meas_lp_.setZero(); t_mod_lp_.setZero();
         dob_init_ = false;
+        warm_ = false;
         direct_init_ = false;
         gust_init_ = false;
         C_F_.setZero();
@@ -433,6 +434,10 @@ public:
         mz_air_signed_ = 0.0;
         hover_time_ = 0.0;
     }
+
+    // After reset(), for an engagement in a steady hover: the mean specific force measured before it (world axes) [m/s^2]. The force
+    // observer then starts from the wind force the aircraft was already leaning against, not from zero (level).
+    void warmStart(const Vec3 &spf_W) { warm_ = true; warm_spf_ = spf_W; }
 
     // Prediction horizon for the latency compensation [s]: the age of the
     // state sample at this cycle. The node sets it from the odometry's own
@@ -529,6 +534,8 @@ public:
             f_meas_lp_ = f_mod; f_mod_lp_ = f_mod; t_meas_lp_ = Wm.M; t_mod_lp_ = Wm.M;
             jwd_lp_ = Wm.M - omega_.cross(m.inertia * omega_);
             msync_ = Wm.M;
+            if (warm_ && !grounded_) { f_meas_lp_ = m.mass * warm_spf_; }
+            warm_ = false;
             dob_init_ = true;
         }
         if (grounded_) { w_sta_.setZero(); }
@@ -1217,6 +1224,8 @@ private:
     Headroom headroom_;
     px4_offboard::StaGains sta_;
     Vec3 w_sta_ = Vec3::Zero();
+    bool warm_ = false;
+    Vec3 warm_spf_ = Vec3::Zero();
     Vec3 w_R_ = Vec3::Zero();
 
     // State and measurements.

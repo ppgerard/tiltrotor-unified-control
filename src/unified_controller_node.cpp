@@ -37,6 +37,7 @@
 #include <px4_msgs/msg/distance_sensor.hpp>
 #include <px4_msgs/msg/offboard_control_mode.hpp>
 #include <px4_msgs/msg/sensor_combined.hpp>
+#include <px4_msgs/msg/vehicle_command.hpp>
 #include <px4_msgs/msg/vehicle_angular_velocity.hpp>
 #include <px4_msgs/msg/vehicle_odometry.hpp>
 #include <px4_msgs/msg/vehicle_land_detected.hpp>
@@ -250,6 +251,10 @@ public:
         // Engagement in the air (offboard entered while PX4 reports the vehicle flying): start at hover thrust with
         // the observers running, instead of the pad's idle rotors, which drop the aircraft 1 m (SITL, 6 Dec).
         air_engage_ = declare_parameter<bool>("air_engage", false);
+        // Engagement in the air: length of the blend from the vehicle's own state to the reference (EngageBlend, output_guard.h), and
+        // the force observer started from the specific force of the hover before it (warmStart). 0, false: off.
+        engage_blend_s_ = declare_parameter<double>("engage_blend_s", 0.0);
+        engage_warm_ = declare_parameter<bool>("engage_warm_start", false);
         // Odometry older than this: stop commanding, so that PX4's offboard-loss failsafe takes over. A reference
         // older than this: brake it to a hold. A stale IMU sample is not used. 0: no guard.
         stale_timeout_ = 1e-3 * declare_parameter<double>("stale_timeout_ms", 0.0);
@@ -260,6 +265,14 @@ public:
         // Odometry lost for longer than this while engaged: stay out until the pilot has left offboard once (TakeoverLatch,
         // output_guard.h). Below PX4's COM_OF_LOSS_T, above stale_timeout_ms. 0: no latch.
         takeover_latch_ = 1e-3 * declare_parameter<double>("takeover_latch_ms", 0.0);
+        // Odometry or IMU older than this: the last command is held (judge(), output_guard.h). 0: off.
+        late_hold_ = 1e-3 * declare_parameter<double>("late_hold_ms", 0.0);
+        // Odometry lost (stale_timeout_ms): also ask PX4 for Position mode. When only its messages to this computer are lost
+        // it obeys at once, instead of waiting for its own offboard timeout.
+        position_on_loss_ = declare_parameter<bool>("position_mode_on_loss", false);
+        if ((late_hold_ > 0.0 || position_on_loss_) && !(stale_timeout_ > late_hold_)) {
+            throw std::invalid_argument("late_hold_ms and position_mode_on_loss need a larger stale_timeout_ms");
+        }
         if (takeover_latch_ > 0.0 && !(stale_timeout_ > 0.0 && takeover_latch_ > stale_timeout_)) {
             throw std::invalid_argument("takeover_latch_ms needs stale_timeout_ms > 0 and must be larger than it");
         }
@@ -494,6 +507,7 @@ public:
         motors_pub_ = create_publisher<px4_msgs::msg::ActuatorMotors>("/fmu/in/actuator_motors", 10);
         servos_pub_ = create_publisher<px4_msgs::msg::ActuatorServos>("/fmu/in/actuator_servos", 10);
         offboard_pub_ = create_publisher<px4_msgs::msg::OffboardControlMode>("/fmu/in/offboard_control_mode", 10);
+        if (position_on_loss_) { command_pub_ = create_publisher<px4_msgs::msg::VehicleCommand>("/fmu/in/vehicle_command", 10); }
         diag_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>("/unified/diag", 10);
         // The landing guidance aims upwind of the pad with this (commit_wind_lead),
         // as it does with the multirotor laws' external-force estimate.
@@ -669,6 +683,8 @@ private:
         controller_.reset();   // hover thrust, nacelles up
         baseline_.reset();
         guard_.reset(controller_.actuatorState());
+        blend_.start(p_, v_, psi_r_, engage_blend_s_);
+        if (engage_warm_ && spf_cycles_ >= 100) { controller_.warmStart(spf_hover_); }
         landed_ = false;
         airborne_ = true;
         if (t_airborne_ < 0.0) { t_airborne_ = now().seconds(); }
@@ -732,22 +748,56 @@ private:
         offboard_pub_->publish(m);
     }
 
+    // Three times in 0.2 s, as one may be lost; no longer, so that it never overrides a mode the pilot then chooses.
+    void requestPositionMode(double t) {
+        if (position_requests_ >= 3 || (position_requests_ > 0 && t - position_request_ < 0.1)) { return; }
+        ++position_requests_;
+        position_request_ = t;
+        px4_msgs::msg::VehicleCommand c;
+        c.command = px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE;
+        c.param1 = 1.0f;   // custom mode
+        c.param2 = 3.0f;   // PX4_CUSTOM_MAIN_MODE_POSCTL
+        c.target_system = c.target_component = c.source_system = c.source_component = 1;
+        c.from_external = true;
+        c.timestamp = now().nanoseconds() / 1000;
+        command_pub_->publish(c);
+    }
+
     void step() {
+        const double t = now().seconds();
+        // This process may have been stopped itself (a computer that freezes): its fresh odometry then hides the gap.
+        const double gap = step_stamp_ > 0.0 ? t - step_stamp_ : 0.0;
+        step_stamp_ = t;
         if (burst_on_) { releaseHeld(); }
         if (!have_odom_) {
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Waiting for odometry on %s.", odom_topic_.c_str());
             return;
         }
-        if (!active_) { return; }
-        if (latch_.update(now().seconds() - odom_stamp_, takeover_latch_)) {
-            active_ = false;   // the next engagement starts from fresh states
-            RCLCPP_ERROR(get_logger(), "Odometry lost for more than %.0f ms: out until the pilot leaves offboard.", 1e3 * takeover_latch_);
+        if (!active_) {   // the mean specific force of the last second or so, for warmStart
+            const Eigen::Vector3d f = R_ * a_spf_;
+            spf_hover_ = spf_cycles_ > 0 ? Eigen::Vector3d(spf_hover_ + 0.02 * (f - spf_hover_)) : f;
+            ++spf_cycles_;
             return;
         }
-        if (stale(odom_stamp_)) {
+        spf_cycles_ = 0;
+        if (latch_.update(std::max(t - odom_stamp_, gap), takeover_latch_)) {
+            active_ = false;   // the next engagement starts from fresh states
+            RCLCPP_ERROR(get_logger(), "Odometry lost, or this process stopped, for more than %.0f ms: out until the pilot leaves offboard.", 1e3 * takeover_latch_);
+            return;
+        }
+        const unified::Measurements meas = unified::judge(t - odom_stamp_, t - accel_stamp_, late_hold_, stale_timeout_);
+        if (meas == unified::Measurements::Lost) {
             RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
                                   "Odometry lost for %.0f ms: commands stopped, PX4's offboard-loss failsafe takes over.",
                                   1e3 * (now().seconds() - odom_stamp_));
+            if (position_on_loss_) { requestPositionMode(t); }
+            return;
+        }
+        position_requests_ = 0;
+        if (meas == unified::Measurements::Hold) {
+            ++held_cycles_;
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "Measurements late: last command held (%d cycles so far).", held_cycles_);
+            publishActuators(guard_.last());
             return;
         }
         if (stale_timeout_ > 0.0) {
@@ -866,10 +916,13 @@ private:
             }
         }
         tellInjected();
+        Eigen::Vector3d p_r = p_r_, v_r = v_r_, a_r = a_r_;
+        double psi_r = psi_r_;
+        blend_.apply(p_r, v_r, a_r, psi_r, 0.01);
         if (law_ == 1) {
             baseline_.setState(p_, v_, R_, omega_);
             baseline_.setImu(a_spf_, omega_dot_, accel_fresh_);
-            baseline_.setReference(p_r_, v_r_, a_r_, psi_r_);
+            baseline_.setReference(p_r, v_r, a_r, psi_r);
             baseline_.setReferencePitch(pitch_r_, dive_force_weight_);
             const unified::Act &bcmd = baseline_.update();
             publishActuators(bcmd);
@@ -878,7 +931,7 @@ private:
         }
         controller_.setState(p_, v_, R_, omega_);
         controller_.setImu(a_spf_, omega_dot_, accel_fresh_);
-        controller_.setReference(p_r_, v_r_, a_r_, psi_r_);
+        controller_.setReference(p_r, v_r, a_r, psi_r);
         controller_.setReferencePitch(pitch_r_);
         if (oracle_wind_ && have_wind_) { controller_.setWindOverride(true, wind_true_); }
         const unified::Act &cmd = controller_.update();
@@ -1162,6 +1215,15 @@ private:
     bool touchdown_idle_ = true, takeoff_idle_ = true, landed_ = false;
     bool air_engage_ = false, px4_flying_ = false;
     double land_stamp_ = -1.0, odom_stamp_ = 0.0, accel_stamp_ = 0.0, ref_stamp_ = 0.0;
+    double engage_blend_s_ = 0.0;
+    bool engage_warm_ = false;
+    int spf_cycles_ = 0;
+    Eigen::Vector3d spf_hover_ = Eigen::Vector3d::Zero();
+    unified::EngageBlend blend_;
+    double late_hold_ = 0.0, position_request_ = -1.0, step_stamp_ = -1.0;
+    bool position_on_loss_ = false;
+    int held_cycles_ = 0, position_requests_ = 0;
+    rclcpp::Publisher<px4_msgs::msg::VehicleCommand>::SharedPtr command_pub_;
     double stale_timeout_ = 0.0, ref_brake_ = 1.0, takeover_latch_ = 0.0, ref_coast_ = 0.0;
     unified::ReferenceCoast coast_;
     unified::TakeoverLatch latch_;

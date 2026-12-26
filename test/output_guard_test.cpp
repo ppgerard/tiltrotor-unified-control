@@ -1,4 +1,4 @@
-// CommandGuard, TakeoverLatch and checkServoIndices (output_guard.h).
+// CommandGuard, TakeoverLatch, judge, EngageBlend and checkServoIndices (output_guard.h).
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -46,6 +46,38 @@ int main() {
     check(!l.latched() && !l.update(0.0, 0.8), "released once the pilot asks for another mode");
 
     // 16 m/s, the last reference 0.3 s old: it has moved on by 4.8 m, and by nothing when messages are on time.
+    using unified::judge;
+    using unified::Measurements;
+    check(judge(5.0, 5.0, 0.0, 0.0) == Measurements::Use, "both limits off by default: always used");
+    check(judge(0.2, 0.2, 0.0, 0.3) == Measurements::Use, "no hold: as before, used up to the loss");
+    check(judge(0.31, 0.0, 0.0, 0.3) == Measurements::Lost, "no hold: lost after the limit");
+    check(judge(0.05, 0.05, 0.06, 0.25) == Measurements::Use, "both recent: used");
+    check(judge(0.07, 0.01, 0.06, 0.25) == Measurements::Hold, "late odometry: held");
+    check(judge(0.01, 0.07, 0.06, 0.25) == Measurements::Hold, "late IMU: held");
+    check(judge(0.01, 0.30, 0.06, 0.25) == Measurements::Use, "an IMU that stays silent does not hold for ever");
+    check(judge(0.26, 0.26, 0.06, 0.25) == Measurements::Lost, "both gone: lost");
+
+    {   // the pad 1 m to the side, the guidance sending its centre and 1 m/s towards it at once; engaged at 0.3 m/s
+        const unified::Vec3 p0(1.0, 0.0, 5.0), v0(0.0, 0.3, 0.0);
+        unified::EngageBlend b, b0;
+        b.start(p0, v0, 3.0, 2.0);
+        unified::Vec3 p = p0, v, a, last = p0;
+        double psi = 0.0, a_max = 0.0, jump = 0.0, slip = 0.0;
+        for (int i = 0; i < 230; ++i) {
+            p = unified::Vec3(0, 0, 5); v.setZero(); a.setZero(); psi = -3.0;
+            b.apply(p, v, a, psi, 0.01);
+            if (i == 0) { check((p - p0).norm() < 1e-12 && (v - v0).norm() < 1e-12 && std::abs(psi - 3.0) < 1e-12, "blend: starts at the vehicle's own state"); }
+            a_max = std::max(a_max, a.norm()); jump = std::max(jump, (p - last).norm());
+            if (i > 0) { slip = std::max(slip, ((p - last) / 0.01 - v).norm()); }
+            last = p;
+        }
+        check(a_max < 1.7 && jump < 0.011, "blend: 1 m in 2 s stays under 1.7 m/s2 (10 deg), no step");
+        check(slip < 0.02, "blend: the speed is the derivative of the position");
+        check(p == unified::Vec3(0, 0, 5) && v.norm() == 0.0 && psi == -3.0 && !b.running(), "blend: then the reference exactly as given");
+        p = unified::Vec3(0, 0, 5); b0.apply(p, v, a, psi, 0.01);
+        check(p == unified::Vec3(0, 0, 5) && !b0.running(), "blend: off by default");
+    }
+
     unified::ReferenceCoast c, c0;
     double x = 0.0, x0 = 0.0;
     for (int i = 1; i <= 30; ++i) { x += 16.0 * c.advance(0.01 * i, 0.01, 0.05); x0 += 16.0 * c0.advance(0.01 * i, 0.01, 0.0); }
