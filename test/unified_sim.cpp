@@ -123,6 +123,13 @@ struct Options {
     int swap = 0;          // 1 (law=1): the baseline flies the roll and pitch our configuration layer plans;
                            // 2 (law=0): our controller flies the roll and pitch the baseline plans
     double lamz = -1.0;    // our outer loop's vertical surface slope alone, after lam
+    // Force-error budget (docs of the workspace, 2026-12-26-force-error-budget): bud=1 prints it, canc cancels terms by a
+    // force on the plant the accelerometer does not see (bits 1: not allocated, 2: attitude not there, 4: actuators not
+    // there, 8: disturbance not known), budcsv writes it at 100 Hz.
+    int bud = 0, canc = 0;
+    std::string budcsv;
+    double bffhz = 0.0, bangf = 0.0, binv = 0.0;   // baseline: rate feedforward [Hz], angular filter [Hz], lag inversion [ms]
+    double wrefhz = -1.0;                          // ours: rate feedforward's low-pass [Hz] (0: none; < 0: the default)
     std::string trace;   // per-cycle trace for figures: reference, airspeed, band, detector, actuators
     std::string fault;   // plant-side faults, see parseFaults()
     double ffdi = -1.0;  // tell the controller the true fault this long after it [s] (<0: never)
@@ -426,6 +433,13 @@ Options parse(int argc, char **argv) {
         else if (k == "bcin") { o.bcin = std::stod(v); }
         else if (k == "swap") { o.swap = std::stoi(v); }
         else if (k == "lamz") { o.lamz = std::stod(v); }
+        else if (k == "bud") { o.bud = std::stoi(v); }
+        else if (k == "canc") { o.canc = std::stoi(v); }
+        else if (k == "budcsv") { o.budcsv = v; }
+        else if (k == "bffhz") { o.bffhz = std::stod(v); }
+        else if (k == "bangf") { o.bangf = std::stod(v); }
+        else if (k == "binv") { o.binv = std::stod(v); }
+        else if (k == "wrefhz") { o.wrefhz = std::stod(v); }
         else if (k == "bftw") { o.bftw = std::stoi(v); }
         else if (k == "bkvs") { o.bkvs = std::stod(v); }
         else if (k == "bslam") { o.bslam = std::stod(v); }
@@ -559,6 +573,7 @@ struct Plant {
     Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
     Act x = Act::Zero();
     Vec3 a_spf = Vec3(0, 0, 9.81);
+    Vec3 a_ext = Vec3::Zero();   // study only: an acceleration added to the airframe, not seen by the accelerometer [m/s^2]
     // Wind.
     Vec3 wind_mean = Vec3::Zero();
     Vec3 turb_sigma = Vec3::Zero(), turb_L = Vec3(100, 100, 15), turb = Vec3::Zero();
@@ -601,7 +616,7 @@ struct Plant {
         const Wrench w = totalWrench(m, x, v_air_b, omega);
         const Vec3 Mg = gyroscopicTorque(m, x, tilt_rate, omega);
         a_spf = w.F / m.mass;
-        const Vec3 acc = R * a_spf - m.gravity * Vec3::UnitZ();
+        const Vec3 acc = R * a_spf - m.gravity * Vec3::UnitZ() + a_ext;
         const Vec3 wdot = m.inertia.inverse() * (w.M + Mg - omega.cross(m.inertia * omega));
         v += acc * dt;
         p += v * dt;
@@ -800,6 +815,7 @@ int main(int argc, char **argv) {
     if (o.k2s >= 0) { cfg.gains.k2 *= o.k2s; }
     if (o.kw >= 0) { cfg.gains.K_W *= o.kw; }
     if (o.cin >= 0) { cfg.gains.config_input_hz = o.cin; }
+    if (o.wrefhz >= 0) { cfg.gains.omega_ref_hz = o.wrefhz; }
     if (o.joint >= 0) { cfg.config.joint = o.joint != 0; }
     if (o.jtb >= 0) { cfg.config.joint_moment_bias = o.jtb != 0; }
     if (o.jit_iters >= 0) { cfg.config.joint_iterations = o.jit_iters; }
@@ -810,6 +826,7 @@ int main(int argc, char **argv) {
     C.configure(cfg);
     C.setHeadingWeight(o.heading_w);
     IndiNcaController B;
+    IndiNcaGains bud_gains[2];   // the translational law each controller flies: [0] ours, [1] the baseline's
     {
         IndiNcaGains bg;
         if (o.bkp > 0) { bg.kp_pos *= o.bkp; }
@@ -847,6 +864,8 @@ int main(int argc, char **argv) {
         bg.cascaded = o.bcasc;   // the cascaded allocation (Mancinelli, Voss and Smeur 2025)
         bg.ftc_weights = o.bftw != 0;
         bg.cas_plan_hz = o.bcin;
+        bg.att_ff_hz = o.bffhz; bg.ang_filt_hz = o.bangf; bg.inv_tau = o.binv * 1e-3;
+        bud_gains[1] = bg;
         if (o.bhrhz > 0) { bg.hr_plan_hz = o.bhrhz; }
         B.configure(cfg.model, cfg.dyn, cfg.air, bg, cfg.dt);
         B.setStateDelay(cfg.state_delay);
@@ -973,6 +992,78 @@ int main(int argc, char **argv) {
                           "wind_x,wind_y,wind_z,west_x,west_y,west_z,rx,rz,fpx,fpy,fpz,gx,gz,sat,mz,ymargin,hw,fcx,fcy,fcz,fdx,fdy,fdz,tdz,hoff,frx,fry,frz,rsx,rsy,rsz,rmx,rmy,rmz,sx,sy,sz,wsx,wsy,wsz,Pxx,Pzz,Sxx,Szz,bx,by,bz,kt,hmu,hmb,hmm,hku,hkb,hkm,hviol,hok,kap,gc,fix,fiy,fiz,rmsat,gwe\n");
     }
 
+    // ---- Force-error budget ----
+    // T1 not allocated, T2 attitude not there, T3 actuators not there, T4 disturbance not known; [4] T1+T2, [5] the sum of the
+    // five terms; [6] T5, state not known: the demand made minus what the same law asks on the true state, at every instant.
+    struct Budget {
+        enum { K = 8 };                        // six signals through the arm's own law, [6] the sum through the other arm's, [7] T5
+        Vec3 T[7];                             // [m/s^2], world
+        Vec3 p_r = Vec3::Zero(), v_r = Vec3::Zero(), a_r = Vec3::Zero(), w_true = Vec3::Zero();
+        double h = 0.0;                        // time since the control cycle [s]
+        Vec3 e[K], ev[K], w[K];                // position error each one makes alone
+        double t2[7] = {0}, p2[K] = {0}, pp2[K] = {0}, act2 = 0, actp2 = 0, diff2 = 0;
+        long n = 0;
+        bool on = false;
+        Vec3 a_cmd = Vec3::Zero(), F_req = Vec3::Zero(), wind = Vec3::Zero(), u_dir = Vec3::Zero();
+        Act u = Act::Zero();
+        Mat3 Rs = Mat3::Identity();
+    } bu;
+    for (int k = 0; k < 7; ++k) { bu.T[k].setZero(); }
+    for (int k = 0; k < Budget::K; ++k) { bu.e[k].setZero(); bu.ev[k].setZero(); bu.w[k].setZero(); }
+    bud_gains[0].sta_lambda = cfg.gains.lambda; bud_gains[0].sta_k1 = cfg.gains.k1; bud_gains[0].sta_k2 = cfg.gains.k2;
+    bud_gains[0].sta_beta = cfg.gains.beta; bud_gains[0].sta_w_limit = cfg.gains.sta_w_limit;
+    const bool budget = o.bud != 0 || o.canc != 0;
+    FILE *bcsv = o.budcsv.empty() ? nullptr : std::fopen(o.budcsv.c_str(), "w");
+    if (bcsv) {
+        std::fprintf(bcsv, "t,seg,vref,airspeed");
+        for (const char *n : {"t1", "t2", "t3", "t4", "t12", "sum"}) { std::fprintf(bcsv, ",%s_a,%s_c,%s_z", n, n, n); }
+        for (const char *n : {"t1", "t2", "t3", "t4", "t12", "sum", "sumx", "t5"}) { std::fprintf(bcsv, ",e_%s_a,e_%s_c,e_%s_z", n, n, n); }
+        std::fprintf(bcsv, ",e_a,e_c,e_z\n");
+    }
+    // along the horizontal reference velocity, across it, up (world axes below 0.5 m/s)
+    auto pathFrame = [&](const Vec3 &a) {
+        const Vec3 &d = bu.u_dir;
+        return d.norm() < 0.5 ? a : Vec3(a.dot(d), a.y() * d.x() - a.x() * d.y(), a.z());
+    };
+    auto budgetStep = [&]() {   // at the plant's rate, on the state just reached
+        if (!bu.on) { return; }
+        const VehicleModel &mc = cfg.model;
+        const Mat3 R = P.q.toRotationMatrix();
+        const Vec3 va = P.v - bu.wind, g3 = mc.gravity * Vec3::UnitZ();
+        auto Fm = [&](const Act &u, const Mat3 &Rx) { return Vec3(Rx * totalWrench(mc, u, Rx.transpose() * va, P.omega).F); };
+        const Vec3 f1 = Fm(bu.u, bu.Rs), f2 = Fm(bu.u, R), f3 = Fm(P.x, R), Fd = mc.mass * (bu.a_cmd + g3) - bu.F_req;
+        bu.T[0] = (f1 - bu.F_req) / mc.mass;
+        bu.T[1] = (f2 - f1) / mc.mass;
+        bu.T[2] = (f3 - f2) / mc.mass;
+        bu.T[3] = R * P.a_spf - (f3 + Fd) / mc.mass;
+        {   // T5: the law on the true state, with an integral state of its own
+            bu.h += dt_sim;
+            const IndiNcaGains &G1 = bud_gains[o.law == 1 ? 1 : 0];
+            px4_offboard::StaGains sg;
+            sg.k1 = G1.sta_k1; sg.k2 = G1.sta_k2; sg.beta = G1.sta_beta;
+            const Vec3 et = P.p - (bu.p_r + bu.v_r * bu.h + 0.5 * bu.a_r * bu.h * bu.h), ev = P.v - (bu.v_r + bu.a_r * bu.h);
+            const Vec3 al = bu.a_r - G1.sta_lambda.cwiseProduct(ev) +
+                            px4_offboard::staReachingStep(ev + G1.sta_lambda.cwiseProduct(et), bu.w_true, sg, G1.sta_w_limit, false, dt_sim);
+            bu.T[6] = bu.a_cmd - al;
+        }
+        P.a_ext.setZero();
+        for (const int k : {0, 1, 2, 3, 6}) {   // bit 16 for T5
+            if (o.canc & (k == 6 ? 16 : 1 << k)) { P.a_ext -= bu.T[k]; bu.T[k].setZero(); }
+        }
+        bu.T[4] = bu.T[0] + bu.T[1];
+        bu.T[5] = bu.T[4] + bu.T[2] + bu.T[3] + bu.T[6];
+        for (int k = 0; k < Budget::K; ++k) {
+            const IndiNcaGains &G1 = bud_gains[(o.law == 1) != (k == 6) ? 1 : 0];
+            px4_offboard::StaGains sg;
+            sg.k1 = G1.sta_k1; sg.k2 = G1.sta_k2; sg.beta = G1.sta_beta;
+            const Vec3 s = bu.ev[k] + G1.sta_lambda.cwiseProduct(bu.e[k]);
+            const Vec3 a = px4_offboard::staReachingStep(s, bu.w[k], sg, G1.sta_w_limit, false, dt_sim) -
+                           G1.sta_lambda.cwiseProduct(bu.ev[k]) + bu.T[k < 6 ? k : k == 6 ? 5 : 6];
+            bu.ev[k] += a * dt_sim;
+            bu.e[k] += bu.ev[k] * dt_sim;
+        }
+    };
+
     std::map<int, SegStats> stats;
     std::vector<double> ctl_us;
     long fault_evals_max = 0;   // the most fault-mode trim evaluations in one cycle
@@ -1040,6 +1131,7 @@ int main(int argc, char **argv) {
             }
         }
         P.step(cmd_hist.front(), dt_sim);
+        if (budget) { budgetStep(); }
         // PX4-style angular acceleration: differentiate the gyro, 2x 30 Hz low-pass.
         const Vec3 gyro = P.omega + n3(0.003 * o.noise * o.nz_gyro);
         wdot_f += a30 * ((gyro - gyro_prev) / dt_sim - wdot_f);
@@ -1190,6 +1282,44 @@ int main(int argc, char **argv) {
             C.setExternalAttitude(B.attitudeCommand()(0), B.attitudeCommand()(1));
         }
         cmd = (o.law == 2) ? M.update() : (o.law == 1) ? B.update() : C.update();
+        if (budget) {   // what this cycle's allocation was asked, chose, and the attitude it chose it for
+            const auto &dg = C.diagnostics();
+            const Vec3 vr2(r.v.x(), r.v.y(), 0.0);
+            bu.u_dir = vr2.norm() > 0.5 ? Vec3(vr2.normalized()) : Vec3(Vec3::Zero());
+            bu.wind = windEst();
+            if (o.law == 1) {
+                const Vec3 eu = ConfigSolver::euler(d.R), ac = B.attitudeCommand();
+                const bool joint = o.bcasc == 0 && o.swap != 1;   // the cascaded forms allocate at the measured attitude
+                bu.Rs = joint ? Mat3((Eigen::AngleAxisd(eu(2), Vec3::UnitZ()) * Eigen::AngleAxisd(ac(1), Vec3::UnitY()) *
+                                      Eigen::AngleAxisd(ac(0), Vec3::UnitX())).toRotationMatrix())
+                              : d.R;
+                bu.a_cmd = B.accelerationDemand(); bu.u = B.solution();
+                bu.F_req = cfg.model.mass * (B.linearTarget() + cfg.model.gravity * Vec3::UnitZ());
+            } else {
+                bu.Rs = dg.R_alloc; bu.a_cmd = dg.a_cmd; bu.F_req = dg.F_req; bu.u = C.allocator().solution();
+            }
+            bu.p_r = r.p; bu.v_r = r.v; bu.a_r = r.a; bu.h = 0.0;
+            const Vec3 ea = P.p - r.p;
+            if (bu.on) {
+                ++bu.n;
+                for (int k = 0; k < 7; ++k) { bu.t2[k] += bu.T[k].squaredNorm(); }
+                for (int k = 0; k < Budget::K; ++k) {
+                    bu.p2[k] += bu.e[k].squaredNorm();
+                    bu.pp2[k] += bu.u_dir.norm() < 0.5 ? bu.e[k].squaredNorm() : pathFrame(bu.e[k]).tail<2>().squaredNorm();
+                }
+                bu.act2 += ea.squaredNorm();
+                bu.actp2 += bu.u_dir.norm() < 0.5 ? ea.squaredNorm() : pathFrame(ea).tail<2>().squaredNorm();
+                bu.diff2 += (ea - bu.e[5]).squaredNorm();
+                if (bcsv) {
+                    std::fprintf(bcsv, "%.2f,%d,%.2f,%.2f", t, r.segment, r.v.head<2>().norm(), (P.v - P.wind()).norm());
+                    for (const int k : {0, 1, 2, 3, 4, 5}) { const Vec3 q = pathFrame(bu.T[k]); std::fprintf(bcsv, ",%.4f,%.4f,%.4f", q(0), q(1), q(2)); }
+                    for (int k = 0; k < Budget::K; ++k) { const Vec3 q = pathFrame(bu.e[k]); std::fprintf(bcsv, ",%.4f,%.4f,%.4f", q(0), q(1), q(2)); }
+                    const Vec3 q = pathFrame(ea);
+                    std::fprintf(bcsv, ",%.4f,%.4f,%.4f\n", q(0), q(1), q(2));
+                }
+            }
+            bu.on = true;
+        }
         {   // planned attitude (roll, pitch): how fast it moves, how far the aircraft is from it
             const Vec3 pl = (o.law == 1) ? B.attitudeCommand() : ConfigSolver::euler(C.diagnostics().R_d);
             const Vec3 at = ConfigSolver::euler(d.R);
@@ -1317,6 +1447,7 @@ int main(int argc, char **argv) {
     if (csv) { std::fclose(csv); }
     if (trc) { std::fclose(trc); }
     if (imu) { std::fclose(imu); }
+    if (bcsv) { std::fclose(bcsv); }
 
     // Report.
     double e2 = 0; int n = 0; double emax = 0;
@@ -1375,6 +1506,17 @@ int main(int argc, char **argv) {
                     std::sqrt(r2 / plan_rate.size()) * 180 / M_PI,
                     plan_rate[static_cast<size_t>(0.999 * (plan_rate.size() - 1))] * 180 / M_PI,
                     std::sqrt(plan_lag2 / plan_n) * 180 / M_PI);
+    }
+    if (budget) {   // order: T1, T2, T3, T4, T1+T2, sum (and the sum through the other controller's law)
+        const double n = std::max(1L, bu.n);
+        std::printf("  BUDGET acc [m/s2]");
+        for (int k = 0; k < 7; ++k) { std::printf(" %.4f", std::sqrt(bu.t2[k] / n)); }
+        std::printf("\n  BUDGET pos [cm]");
+        for (int k = 0; k < Budget::K; ++k) { std::printf(" %.3f", 100 * std::sqrt(bu.p2[k] / n)); }
+        std::printf("\n  BUDGET path [cm]");
+        for (int k = 0; k < Budget::K; ++k) { std::printf(" %.3f", 100 * std::sqrt(bu.pp2[k] / n)); }
+        std::printf("\n  BUDGET check actual %.3f path %.3f replay minus actual %.3f [cm]\n", 100 * std::sqrt(bu.act2 / n),
+                    100 * std::sqrt(bu.actp2 / n), 100 * std::sqrt(bu.diff2 / n));
     }
     std::printf("  AIRDATA rejected %d, gate recoveries %d\n", C.airData().rejected(), C.airData().recoveries());
     {

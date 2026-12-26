@@ -114,6 +114,10 @@ struct IndiNcaGains {
     // Study switch, with `cascaded`: stage 1 plans the attitude for a low-passed linear demand (reference
     // acceleration unfiltered, feedback low-passed at this frequency, as our configuration layer) [Hz]; 0 = off.
     double cas_plan_hz = 0.0;
+    // Study switches (force-error budget; 0 = off, bit-exact): three elements of our controller given to the baseline.
+    double att_ff_hz = 0.0;     // rate of the planned roll and pitch fed forward, low-passed at this frequency [Hz] (ours: 2)
+    double ang_filt_hz = 0.0;   // first-order filter of the angular increment instead of filt_wn's [Hz] (ours: 8)
+    double inv_tau = 0.0;       // actuators' lag inverted, the solution reached with this common time constant [s] (ours: 0.04)
 };
 
 class IndiNcaController {
@@ -160,6 +164,8 @@ public:
     }
     void reset(const Act &x0) {
         x_ = x0;
+        x_now_ = x0;
+        att_ff_.setZero(); ff_init_ = false; ang_init_ = false;
         cmd_ = x_;
         cmd_hist_.clear();
         w_sta_.setZero();
@@ -207,6 +213,18 @@ public:
         filty(fy1_, dfy_, y_meas, dt);
         const VecZ z0 = fz1_;
         const Eigen::Matrix<double, 6, 1> ydot0 = fy1_;
+        if (g_.ang_filt_hz > 0.0) {   // the angular increment through one first-order filter on both sides
+            const Vec3 fa = f(z_meas, v_air_W, eul(2)).tail<3>();
+            if (!ang_init_ || grounded_) { fa_lp_ = fa; wd_lp_ = grounded_ ? fa : wdot_; ang_init_ = true; }
+            const double aa = 1.0 - std::exp(-dt * 2.0 * M_PI * g_.ang_filt_hz);
+            fa_lp_ += aa * (fa - fa_lp_);
+            wd_lp_ += aa * (wdot_ - wd_lp_);
+        }
+        if (g_.att_ff_hz > 0.0) {   // rate of the last two planned attitudes
+            const Eigen::Vector2d rp = ff_init_ ? Eigen::Vector2d((att_cmd_ - att_prev_).head<2>() / dt) : Eigen::Vector2d(0.0, 0.0);
+            att_prev_ = att_cmd_; ff_init_ = true;
+            att_ff_ += (1.0 - std::exp(-dt * 2.0 * M_PI * g_.att_ff_hz)) * (rp - att_ff_);
+        }
 
         // ---- Error controller ----
         const double psi = eul(2);
@@ -248,6 +266,7 @@ public:
         if (g_.r_max > 0.0) { r_cmd = std::clamp(r_cmd, -g_.r_max, g_.r_max); }
         if (imposed_) { r_cmd = 0.0; }   // the heading is free
         Vec3 om_cmd(Kv * g_.k_att(0) * (att_cmd_(0) - eul(0)), Kv * g_.k_att(1) * (att_cmd_(1) - eul(1)), r_cmd);
+        if (g_.att_ff_hz > 0.0) { om_cmd(0) += att_ff_(0); om_cmd(1) += att_ff_(1); }
         // Euler-rate to body-rate (small-angle is enough for roll/pitch here)
         const Vec3 nu_ang(Kv * g_.k_rate(0) * (om_cmd(0) - om_(0)), Kv * g_.k_rate(1) * (om_cmd(1) - om_(1)),
                           Kv * g_.k_rate(2) * (om_cmd(2) - om_(2)));
@@ -257,7 +276,9 @@ public:
         // ---- Incremental nonlinear allocation with attitude as virtual actuator ----
         // On the ground the plant cannot answer (the pad holds it), so the increment would
         // wind up; until airborne the allocation inverts the model directly (NDI).
-        const Eigen::Matrix<double, 6, 1> target = grounded_ ? ydes : Eigen::Matrix<double, 6, 1>(f(z0, v_air_W, psi) - ydot0 + ydes);
+        Eigen::Matrix<double, 6, 1> target = grounded_ ? ydes : Eigen::Matrix<double, 6, 1>(f(z0, v_air_W, psi) - ydot0 + ydes);
+        if (g_.ang_filt_hz > 0.0 && !grounded_) { target.tail<3>() = fa_lp_ - wd_lp_ + nu_ang; }
+        a_des_ = a_des; lin_target_ = target.head<3>();
         // bounds
         VecZ lo, hi, sc;
         for (int i = 0; i < 3; ++i) { lo(i) = m_.rotors[i].w_min; hi(i) = m_.rotors[i].w_max; sc(i) = 100.0; }
@@ -384,11 +405,13 @@ public:
         }
         att_cmd_ = Vec3(z(kNumAct), z(kNumAct + 1), psi);
         cmd_ = z.head<kNumAct>();
+        if (g_.inv_tau > 0.0) { cmd_ = invertLag(cmd_, dt); }
         // modelled actuator state (no feedback on the vehicle), from the command the actuators see now
         cmd_hist_.push_back(cmd_);
         const size_t nd = static_cast<size_t>(std::lround(std::max(g_.act_delay, 0.0) / dt)) + 1;
         while (cmd_hist_.size() > nd) { cmd_hist_.pop_front(); }
         x_ = dyn_.step(x_, cmd_hist_.front(), dt);
+        if (g_.inv_tau > 0.0) { x_now_ = dyn_.step(x_now_, cmd_, dt); }
         if (fault_ && !band_.ready()) {
             if (!band_.started()) { band_.configure(SurvivableBandConfig()); band_.start(m_, dyn_.lo, dyn_.hi, va_); }
             band_.step();
@@ -397,6 +420,11 @@ public:
     }
 
     const Vec3 &attitudeCommand() const { return att_cmd_; }
+    // For the force-error budget: the acceleration asked for, the one the allocation was given after the disturbance
+    // estimate (world, gravity removed), and the actuators it chose.
+    const Vec3 &accelerationDemand() const { return a_des_; }
+    const Vec3 &linearTarget() const { return lin_target_; }
+    Act solution() const { return sol_.head<kNumAct>(); }
     // Study switches (off unless called): roll and pitch planned by another controller (the actuators are then
     // allocated at the current attitude, stage 2 of the cascaded form), and the actuators driven by another
     // allocation when this controller only plans.
@@ -413,6 +441,19 @@ public:
     const Act &command() const { return cmd_; }
 
 private:
+    // The command that takes every actuator the same fraction of the way to the solution, its own lag inverted (as
+    // wrench_allocator.h, without its saturation flags), from the modelled state without the transport delay.
+    Act invertLag(const Act &u, double dt) const {
+        const double cl = 1.0 - std::exp(-dt / g_.inv_tau);
+        Act c = u;
+        for (int i = 0; i < kNumAct; ++i) {
+            const double up = 1.0 - std::exp(-dt / dyn_.tau_up(i)), dn = 1.0 - std::exp(-dt / dyn_.tau_down(i)), r = dyn_.rate_max(i) * dt;
+            const double hi = std::min(up * (dyn_.hi(i) - x_now_(i)), r), lo = std::max(dn * (dyn_.lo(i) - x_now_(i)), -r);
+            const double dx = std::max(std::min(cl * (u(i) - x_now_(i)), hi), lo);
+            c(i) = std::clamp(x_now_(i) + dx / (dx >= 0.0 ? up : dn), dyn_.lo(i), dyn_.hi(i));
+        }
+        return c;
+    }
     // Box-constrained Gauss-Newton on ||wv (f(z) - target)||^2 + gamma ||wu (z - ud)||^2 (+ the differential-tilt
     // term), the same arithmetic as the combined allocation without the headroom term.
     VecZ gnSolve(VecZ z, const Eigen::Matrix<double, 6, 1> &target, const VecZ &lo, const VecZ &hi, const VecZ &sc,
@@ -481,7 +522,9 @@ private:
                        VecZ wu, const VecZ &ud, double wdt, const Vec3 &v_air_W, double psi) {
         const bool fw = fault_ && g_.ftc_weights;
         auto incr = [&](const Eigen::Matrix<double, 6, 1> &ydes) {
-            return grounded_ ? ydes : Eigen::Matrix<double, 6, 1>(f(z0, v_air_W, psi) - ydot0 + ydes);
+            Eigen::Matrix<double, 6, 1> t = grounded_ ? ydes : Eigen::Matrix<double, 6, 1>(f(z0, v_air_W, psi) - ydot0 + ydes);
+            if (g_.ang_filt_hz > 0.0 && !grounded_) { t.tail<3>() = fa_lp_ - wd_lp_ + ydes.tail<3>(); }
+            return t;
         };
         // stage 1: the attitude, for the linear demand (angular demand zero)
         Eigen::Matrix<double, 6, 1> y1;
@@ -505,7 +548,9 @@ private:
         else { sol1_ = gnSolve(sol1_, incr(y1), lo, hi, sc, wv1, wu1, ud, wdt, v_air_W, psi); }
         const double phi_c = sol1_(kNumAct), th_c = sol1_(kNumAct + 1);
         // attitude error controller: Euler rates, then body rates by the ZYX kinematics (their Eq. 11)
-        const double phid = Kv * g_.k_att(0) * (phi_c - eul(0)), thd = Kv * g_.k_att(1) * (th_c - eul(1)), psid = r_cmd;
+        double phid = Kv * g_.k_att(0) * (phi_c - eul(0)), thd = Kv * g_.k_att(1) * (th_c - eul(1));
+        const double psid = r_cmd;
+        if (g_.att_ff_hz > 0.0) { phid += att_ff_(0); thd += att_ff_(1); }
         const double sf = std::sin(eul(0)), cf = std::cos(eul(0)), st = std::sin(eul(1)), ct = std::cos(eul(1));
         const Vec3 om_cmd(phid - st * psid, cf * thd + ct * sf * psid, -sf * thd + ct * cf * psid);
         const Vec3 nu_ang = Kv * g_.k_rate.cwiseProduct(om_cmd - om_);
@@ -598,6 +643,11 @@ private:
     bool ext_att_ = false, imposed_ = false;
     double imposed_fw_ = 1.0;
     double ext_roll_ = 0.0, ext_pitch_ = 0.0;
+    Vec3 a_des_ = Vec3::Zero(), lin_target_ = Vec3::Zero();
+    Vec3 fa_lp_ = Vec3::Zero(), wd_lp_ = Vec3::Zero(), att_prev_ = Vec3::Zero();
+    Eigen::Vector2d att_ff_ = Eigen::Vector2d::Zero();
+    bool ff_init_ = false, ang_init_ = false;
+    Act x_now_ = Act::Zero();
 };
 
 }  // namespace unified
