@@ -50,6 +50,22 @@ private:
     bool latched_ = false;
 };
 
+// A late reference moves on at its last velocity. Held still, it falls behind by speed x age: 5 m at 16 m/s before the
+// loss is declared at 0.3 s, and the law brakes for an error that does not exist. Returns the time by which to move the
+// stored reference in this cycle: its whole age when it becomes late, then one period. after <= 0: never.
+class ReferenceCoast {
+public:
+    double advance(double age, double dt, double after) {
+        if (after <= 0.0 || age <= after) { on_ = false; return 0.0; }
+        const double s = on_ ? dt : age;
+        on_ = true;
+        return s;
+    }
+
+private:
+    bool on_ = false;
+};
+
 // Servo indices: every one inside the message and used once. A surface may be absent (-1), a tilt servo may not.
 struct ServoIndex { const char *name; int index; bool required; };
 inline void checkServoIndices(const std::vector<ServoIndex> &servos, int n) {

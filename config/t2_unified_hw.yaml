@@ -102,6 +102,8 @@ unified_controller:
     # ---- engagement and lost inputs (offboard is entered in flight on the real T2) ----
     air_engage: true               # hover thrust and observers on at once when PX4 reports the vehicle flying
     stale_timeout_ms: 300.0        # [BENCH] well above the largest message age the node logs on the bench
+    offboard_mode_hz: 50.0         # with COM_OF_LOSS_T 0.3 s, 10 Hz would leave three messages of margin
+    ref_coast_ms: 50.0             # a later reference moves on at its last velocity (else 5 m behind at 16 m/s after 0.3 s)
     takeover_latch_ms: 800.0       # after a longer loss the pilot must leave offboard before the controller can fly again
 
     # ---- topics (check the names the flashed firmware publishes: ros2 topic list) ----
