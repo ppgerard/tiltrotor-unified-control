@@ -246,6 +246,7 @@ public:
                           0.5 * g_.k_psi * wrap(psir_ - psi) + psi_dot_d;
         double r_cmd = (1.0 - kc) * r_cmd_low + kc * r_cmd_hi;
         if (g_.r_max > 0.0) { r_cmd = std::clamp(r_cmd, -g_.r_max, g_.r_max); }
+        if (imposed_) { r_cmd = 0.0; }   // the heading is free
         Vec3 om_cmd(Kv * g_.k_att(0) * (att_cmd_(0) - eul(0)), Kv * g_.k_att(1) * (att_cmd_(1) - eul(1)), r_cmd);
         // Euler-rate to body-rate (small-angle is enough for roll/pitch here)
         const Vec3 nu_ang(Kv * g_.k_rate(0) * (om_cmd(0) - om_(0)), Kv * g_.k_rate(1) * (om_cmd(1) - om_(1)),
@@ -291,6 +292,7 @@ public:
         ud(kNumAct) = 0.0; ud(kNumAct + 1) = 0.0; wu(kNumAct) = wu(kNumAct + 1) = wa;
         Eigen::Matrix<double, 6, 1> wv;
         wv << g_.w_lin, g_.w_lin, g_.w_lin_z, g_.w_ang, g_.w_ang, g_.w_ang;
+        if (imposed_) { wv.head<3>() *= imposed_fw_; }   // the moments first
 
         const double wdt = g_.w_dtilt / (m_.tilt_max - m_.tilt_min);
         const int extra = g_.w_dtilt > 0.0 ? 1 : 0;
@@ -399,6 +401,11 @@ public:
     // allocated at the current attitude, stage 2 of the cascaded form), and the actuators driven by another
     // allocation when this controller only plans.
     void setExternalAttitude(double roll, double pitch) { ext_att_ = true; ext_roll_ = roll; ext_pitch_ = pitch; }
+    // The governor's dive recovery: wings level at this pitch, heading free, force rows scaled by fw; NaN: off.
+    void setReferencePitch(double pitch, double fw) {
+        if (std::isfinite(pitch)) { imposed_ = true; imposed_fw_ = fw; setExternalAttitude(0.0, pitch); }
+        else if (imposed_) { imposed_ = ext_att_ = false; }
+    }
     void overrideActuators(const Act &x, const Act &cmd) {
         x_ = x; cmd_ = cmd;
         if (!cmd_hist_.empty()) { cmd_hist_.back() = cmd; }
@@ -588,7 +595,8 @@ private:
     VecZ sol1_ = VecZ::Zero(), sol2_ = VecZ::Zero();
     bool cas_init_ = false;
     Vec3 a_fb_lp_ = Vec3::Zero();
-    bool ext_att_ = false;
+    bool ext_att_ = false, imposed_ = false;
+    double imposed_fw_ = 1.0;
     double ext_roll_ = 0.0, ext_pitch_ = 0.0;
 };
 

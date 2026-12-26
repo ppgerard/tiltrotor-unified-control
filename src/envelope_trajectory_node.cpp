@@ -43,6 +43,10 @@ public:
             gc.v_air_max = declare_parameter<double>("gov_v_air_max", gc.v_air_max);
             gc.kappa_min = declare_parameter<double>("gov_kappa_min", gc.kappa_min);
             gc.kappa_max = declare_parameter<double>("gov_kappa_max", gc.kappa_max);
+            gc.dive = declare_parameter<bool>("gov_dive", false);   // dive recovery after a fault (reference_governor.h)
+            gc.dive_pitch = declare_parameter<double>("gov_dive_pitch_deg", gc.dive_pitch * 180.0 / M_PI) * M_PI / 180.0;
+            gc.dive_alpha = declare_parameter<double>("gov_dive_alpha_deg", gc.dive_alpha * 180.0 / M_PI) * M_PI / 180.0;
+            gc.dive_speed = declare_parameter<double>("gov_dive_speed", gc.dive_speed);
             gov_.configure(gc);
         }
         const auto qp = rmw_qos_profile_sensor_data;
@@ -116,6 +120,15 @@ private:
         const Eigen::Quaterniond q(Eigen::AngleAxisd(r.psi, Eigen::Vector3d::UnitZ()));
         tr.rotation.w = q.w(); tr.rotation.x = q.x(); tr.rotation.y = q.y(); tr.rotation.z = q.z();
         m.transforms.push_back(tr);
+        if (std::isfinite(r.pitch)) {   // a second transform: the attitude itself is imposed (wings level at this pitch)
+            const Eigen::Quaterniond qi(Eigen::AngleAxisd(r.psi, Eigen::Vector3d::UnitZ()) * Eigen::AngleAxisd(r.pitch, Eigen::Vector3d::UnitY()));
+            tr.rotation.w = qi.w(); tr.rotation.x = qi.x(); tr.rotation.y = qi.y(); tr.rotation.z = qi.z();
+            m.transforms.push_back(tr);
+        }
+        if (gov_.divePhase() != dive_reported_) {
+            dive_reported_ = gov_.divePhase();
+            RCLCPP_WARN(get_logger(), "Dive recovery: phase %d (1 dive, 2 pull-out, 3 done) at height %.1f m.", dive_reported_, p_.z());
+        }
         geometry_msgs::msg::Twist v;
         v.linear.x = r.v.x(); v.linear.y = r.v.y(); v.linear.z = r.v.z();
         m.velocities.push_back(v);
@@ -140,6 +153,7 @@ private:
     double takeoff_alt_ = 25.0, climb_rate_ = 1.5;
     unified::EnvelopeTrajectory traj_;
     unified::ReferenceGovernor gov_;
+    int dive_reported_ = 0;
     Eigen::Vector3d wind_ = Eigen::Vector3d::Zero();
     double t_prev_ = 0.0, t_end_wall_ = -1.0;
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr diag_sub_;

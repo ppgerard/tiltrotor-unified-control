@@ -283,6 +283,8 @@ public:
         cfg.gains.fault_eval_budget = declare_parameter<int>("fault_eval_budget", 0);
         cfg.gains.fault_map_outward = declare_parameter<bool>("fault_map_outward", false);
         cfg.gains.fault_trim_stagnation = declare_parameter<int>("fault_trim_stagnation", 0);
+        cfg.gains.dive_force_weight = declare_parameter<double>("dive_force_weight", cfg.gains.dive_force_weight);
+        dive_force_weight_ = cfg.gains.dive_force_weight;
         cfg.gains.fdi.threshold = declare_parameter<double>("fdi_threshold", cfg.gains.fdi.threshold);
         // Evidence that opens a test (baseline frozen while one is open); independent of the threshold, so a
         // calibration flight (threshold out of reach) keeps the flying value and the statistic evolves as it would.
@@ -675,7 +677,17 @@ private:
         if (!msg.accelerations.empty()) {
             const auto &l = msg.accelerations[0].linear; sum += l.x + l.y + l.z;
         }
+        const bool imposed = msg.transforms.size() > 1;   // the governor's dive recovery imposes the attitude
+        if (imposed) {
+            const auto &q = msg.transforms[1].rotation; sum += q.w + q.x + q.y + q.z;
+        }
         if (!std::isfinite(sum)) { return rejected("reference"); }   // the sum is NaN or inf if any term is
+        pitch_r_ = std::nan("");
+        if (imposed) {
+            const auto &q = msg.transforms[1].rotation;
+            const Eigen::Matrix3d Ri = Eigen::Quaterniond(q.w, q.x, q.y, q.z).normalized().toRotationMatrix();
+            pitch_r_ = std::asin(std::clamp(-Ri(2, 0), -1.0, 1.0));
+        }
         p_r_ = Eigen::Vector3d(tr.translation.x, tr.translation.y, tr.translation.z);
         psi_r_ = yawOf(Eigen::Quaterniond(tr.rotation.w, tr.rotation.x, tr.rotation.y, tr.rotation.z));
         v_r_.setZero();
@@ -828,6 +840,7 @@ private:
             baseline_.setState(p_, v_, R_, omega_);
             baseline_.setImu(a_spf_, omega_dot_, accel_fresh_);
             baseline_.setReference(p_r_, v_r_, a_r_, psi_r_);
+            baseline_.setReferencePitch(pitch_r_, dive_force_weight_);
             const unified::Act &bcmd = baseline_.update();
             publishActuators(bcmd);
             publishBaselineDiagnostics(bcmd);
@@ -836,6 +849,7 @@ private:
         controller_.setState(p_, v_, R_, omega_);
         controller_.setImu(a_spf_, omega_dot_, accel_fresh_);
         controller_.setReference(p_r_, v_r_, a_r_, psi_r_);
+        controller_.setReferencePitch(pitch_r_);
         if (oracle_wind_ && have_wind_) { controller_.setWindOverride(true, wind_true_); }
         const unified::Act &cmd = controller_.update();
         if (controller_.airData().recoveries() != air_recoveries_) {
@@ -1122,6 +1136,8 @@ private:
     Eigen::Vector3d a_spf_ = Eigen::Vector3d(0, 0, 9.81), omega_dot_ = Eigen::Vector3d::Zero();
     Eigen::Vector3d p_r_ = Eigen::Vector3d::Zero(), v_r_ = Eigen::Vector3d::Zero(), a_r_ = Eigen::Vector3d::Zero();
     double psi_r_ = 0.0;
+    double dive_force_weight_ = 1.0;
+    double pitch_r_ = std::nan("");   // finite: imposed by the governor (dive recovery)
     bool have_odom_ = false, have_ref_ = false, accel_fresh_ = false, active_ = false, airborne_ = false;
     unified::Act last_pub_ = unified::Act::Zero();
     unified::CommandGuard guard_;

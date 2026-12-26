@@ -1152,6 +1152,7 @@ int main(int argc, char **argv) {
         B.setState(d.p, v_db, d.R, d.omega);
         B.setImu(d.a_spf, d.omega_dot, true);
         B.setReference(r.p, r.v, r.a, r.psi);
+        B.setReferencePitch(r.pitch, cfg.gains.dive_force_weight);
         if (o.law == 2) {
             M.setState(d.p, v_db, d.R, d.omega);
             M.setImu(d.a_spf, d.omega_dot, true);
