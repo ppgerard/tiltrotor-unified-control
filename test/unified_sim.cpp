@@ -50,6 +50,7 @@ namespace {
 
 double g_ptau = -1.0, g_pservo = -1.0;   // overrides of the drawn actuator-lag multipliers
 // Single-parameter perturbations of the NOMINAL plant (plant=0), for isolation.
+double g_wing = 1, g_mass = 1;   // another aircraft, plant and controller model alike (scaleAircraft)
 double g_pmass = 1, g_pin = 1, g_pct = 1, g_pcla = 1, g_pcp = 0, g_pcda = 1, g_pcd0 = 1, g_pelev = 1;
 // STRUCTURAL plant variants, which the controller's model class cannot represent by a parameter (applied to
 // every plant, drawn or nominal): pinflow=0 the propellers keep their static thrust at any airspeed (what the
@@ -187,6 +188,8 @@ Options parse(int argc, char **argv) {
         else if (k == "cjin") { g_cin = std::stod(v); }
         else if (k == "ccda") { g_ccda = std::stod(v); }
         else if (k == "csurf") { g_csurf = std::stod(v); }
+        else if (k == "gwing") { g_wing = std::stod(v); }
+        else if (k == "gmass") { g_mass = std::stod(v); }
         else if (k == "iclass") { g_iclass = std::stoi(v); }
         else if (k == "nobound") { g_nobound = std::stoi(v); }
         else if (k == "eff") { g_eff = std::stod(v); }
@@ -455,6 +458,7 @@ Options parse(int argc, char **argv) {
 // in a bound (the Monte-Carlo campaign's ranges where they exist).
 VehicleModel perturbedPlant(unsigned seed, ActuatorDynamics *dyn, double cdax) {
     VehicleModel m = g_pthesis ? makeT2ModelThesis() : makeT2Model();
+    if (g_wing != 1.0 || g_mass != 1.0) { scaleAircraft(m, g_wing, g_mass); }
     if (cdax >= 0.0) { m.cdA.x() = cdax; }
     *dyn = ActuatorDynamics::t2(m, g_pthesis ? 0.010 : 0.030);
     if (g_pinflow == 0) { m.inflow = false; }
@@ -640,6 +644,7 @@ int main(int argc, char **argv) {
 
     UnifiedConfig cfg;
     if (g_cthesis) { cfg.model = makeT2ModelThesis(); cfg.dyn = ActuatorDynamics::t2(cfg.model, 0.010); }
+    if (g_wing != 1.0 || g_mass != 1.0) { scaleAircraft(cfg.model, g_wing, g_mass); cfg.gains.wing_scla *= g_wing; }
     scaleModel(cfg.model, g_cct, g_ckm, g_cin, g_ccda, g_csurf);
     if (g_ctau_up > 0) { for (int i = 0; i < 3; ++i) { cfg.dyn.tau_up(i) = g_ctau_up; cfg.dyn.tau_down(i) = g_ctau_dn; } }
     cfg.gains.indi_classical = g_iclass != 0;

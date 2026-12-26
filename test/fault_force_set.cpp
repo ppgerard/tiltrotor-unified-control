@@ -7,7 +7,7 @@
 // Quasi-static: no body rate, no actuator dynamics, no rotation time. Whatever keeps its attitude under control needs
 // at least the height computed from these sets; a recovery that lets the aircraft spin is not covered.
 //
-//   fault_force_set fault=loss:0:0 | stuck:3:90 [vmax=30] [dv=1] > set.csv
+//   fault_force_set fault=loss:0:0 | stuck:3:90 [vmax=30] [dv=1] [gwing=1] [gmass=1] > set.csv
 //   (loss:ROTOR:KEPT  or  stuck:ACTUATOR:DEG)
 // CSV: V,alpha_deg,beta_deg,dir_deg,F_along,F_normal,moment_residual   (only solutions within the tolerance)
 #include <cmath>
@@ -88,15 +88,16 @@ Act solve(const Problem &p, Act u) {
 
 int main(int argc, char **argv) {
     std::string fault = "loss:0:0";
-    double vmax = 30.0, dv = 1.0;
+    double vmax = 30.0, dv = 1.0, wing = 1.0, mass = 1.0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i]; const auto e = a.find('=');
         if (e == std::string::npos) { std::fprintf(stderr, "key=value expected: %s\n", a.c_str()); return 2; }
         const std::string k = a.substr(0, e), v = a.substr(e + 1);
         if (k == "fault") { fault = v; } else if (k == "vmax") { vmax = std::stod(v); } else if (k == "dv") { dv = std::stod(v); }
+        else if (k == "gwing") { wing = std::stod(v); } else if (k == "gmass") { mass = std::stod(v); }
         else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
     }
-    Problem p; p.m = makeT2Model();
+    Problem p; p.m = makeT2Model(); scaleAircraft(p.m, wing, mass);
     char kind[16]; int act = -1; double val = 0.0;
     if (std::sscanf(fault.c_str(), "%15[^:]:%d:%lf", kind, &act, &val) != 3 || act < 0 || act >= kNumAct) { std::fprintf(stderr, "fault %s?\n", fault.c_str()); return 2; }
     const ActuatorDynamics d = ActuatorDynamics::t2(p.m);

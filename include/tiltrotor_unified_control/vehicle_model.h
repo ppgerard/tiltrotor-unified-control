@@ -347,6 +347,13 @@ inline void scaleModel(VehicleModel &m, double ct, double km, double inertia, do
     for (auto &s : m.surfaces) { s.area *= surf; }
 }
 
+// Another aircraft of the same layout: the wing panels' area scaled (tail unchanged), the mass and the inertia scaled together.
+inline void scaleAircraft(VehicleModel &m, double wing, double mass) {
+    for (auto &s : m.surfaces) { if (s.up.z() > 0.9 && s.area > 0.05) { s.area *= wing; } }
+    m.mass *= mass;
+    m.inertia *= mass;
+}
+
 }  // namespace unified
 
 #endif  // TILTROTOR_UNIFIED_CONTROL_VEHICLE_MODEL_H
