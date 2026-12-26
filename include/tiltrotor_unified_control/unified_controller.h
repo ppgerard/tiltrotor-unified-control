@@ -304,6 +304,7 @@ struct UnifiedDiagnostics {
     Vec3 e_R = Vec3::Zero();
     Vec3 tau_req = Vec3::Zero();
     Mat3 R_d = Mat3::Identity();
+    Mat3 R_alloc = Mat3::Identity();   // the attitude the allocation was solved at
     Vec3 omega_ref = Vec3::Zero();
     Vec3 v_air_b = Vec3::Zero();
     Eigen::Vector2d tilt_band = Eigen::Vector2d::Zero();   // fault mode: propulsive direction band [rad]
@@ -1028,6 +1029,7 @@ public:
                            ? std::numeric_limits<long>::max() - fault_budget : fault_budget0 - fault_budget;
         alloc_.setWeights(aw);
         const Act &cmd = alloc_.step(target, v_air_b, omega_);
+        diag_.R_alloc = R_;
         diag_.alloc_saturated = alloc_.saturated();
         if (refine_t_ >= 0.0) {   // declared rotor losses are re-estimated for a few seconds after any declaration
             refine_t_ += dt;
