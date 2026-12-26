@@ -64,7 +64,7 @@ void phases() {
     check(p.z() - q.z() > 5.0 && p.z() - q.z() < 40.0, "height lost by the point mass between 5 and 40 m");
     const double h = std::atan2(r.v.y(), r.v.x()), track = std::atan2(v.y(), v.x());
     check(std::abs(std::remainder(h - track, 2 * M_PI)) < 1e-6, "it goes on along the track it came out on");
-    GovernorConfig high = on; high.dive_min_height = 20.0;
+    GovernorConfig high = on; high.dive_height_factor = 1.5;
     ReferenceGovernor C, D, E;
     C.configure(high); D.configure(high); E.configure(high);
     D.setHeightAboveGround(15.0); E.setHeightAboveGround(25.0);

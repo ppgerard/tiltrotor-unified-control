@@ -108,8 +108,10 @@ struct GovernorConfig {
     double dive_alpha = 10.0 * M_PI / 180.0;   // angle of attack held in the pull-out [rad]
     double dive_exit_accel = 1.5;   // change of the reference velocity after the pull-out [m/s^2]
     double dive_rate = 3.0;       // slew of the imposed pitch [rad/s]
-    double dive_min_height = 0.0;   // no dive is started closer to the ground than this [m]; 0: no check. With too little height the dive costs
-                                    // aircraft (offline, 25 m used from hover: worse than no dive at 15 m, better from 25 m on)
+    // No dive is started with less height above the ground than this many times 3 V_t^2 / 2g, the least height that brings an aircraft at rest to
+    // level flight at its lowest trimmable airspeed V_t; 0: no check. With too little height the dive costs aircraft (offline: worse than no dive
+    // with 15 m, even with 20 m, better from 25 m on, V_t 10 m/s).
+    double dive_height_factor = 0.0;
 };
 
 class ReferenceGovernor {
@@ -124,7 +126,7 @@ public:
     double feasibilityCorrection() const { return c_; }
     // Run-time airspeed band (after an actuator fault); 0 leaves the configured value.
     void setAirspeedBand(double v_min, double v_max) { band_min_ = v_min; band_max_ = v_max; }
-    // The vehicle's height above the ground, for dive_min_height; never given, no dive starts when the check is on.
+    // The vehicle's height above the ground, for dive_height_factor; never given, no dive starts when the check is on.
     void setHeightAboveGround(double h) { height_ = h; }
     // The vehicle's estimated airspeed (magnitude), for the underspeed protection.
     void setAirspeed(double v) { v_air_ = v; }
@@ -251,7 +253,7 @@ private:
         if (dive_ == kDiveDone || v_air_ < 0.0) { return false; }
         if (dive_ == kNoDive) {
             if (v_air_ >= v_trim) { return false; }
-            if (cfg_.dive_min_height > 0.0 && !(height_ >= cfg_.dive_min_height)) { return false; }   // not given (NaN): no dive
+            if (cfg_.dive_height_factor > 0.0 && !(height_ >= cfg_.dive_height_factor * 3.0 * v_trim * v_trim / (2.0 * 9.81))) { return false; }   // not given (NaN): no dive
             dive_ = kDive; dive_t_ = 0.0;
             pu_ = protectDirection(wind, r.psi);
             dive_pitch_ref_ = 0.0;

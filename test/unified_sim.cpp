@@ -138,6 +138,7 @@ struct Options {
     int fgov = 1;        // the governor takes the survivable airspeed band after a fault
     int fyield = 1;      // ... and yields height below its floor (underspeed protection)
     int fband = 1;       // gains.fault_envelope
+    double dhf = -1, havail = -1;   // governor dive_height_factor; height above the ground at the fault [m]
     int fdive = 0;       // governor dive recovery after a fault (GovernorConfig::dive)
     double dexa = -1;    // governor dive_exit_accel
     double dkh = -1;     // gains.dive_path_heading
@@ -224,6 +225,8 @@ Options parse(int argc, char **argv) {
         else if (k == "fyield") { o.fyield = std::stoi(v); }
         else if (k == "fband") { o.fband = std::stoi(v); }
         else if (k == "fdive") { o.fdive = std::stoi(v); }
+        else if (k == "dhf") { o.dhf = std::stod(v); }
+        else if (k == "havail") { o.havail = std::stod(v); }
         else if (k == "dfwd") { o.dfwd = std::stod(v); }
         else if (k == "dexa") { o.dexa = std::stod(v); }
         else if (k == "dkh") { o.dkh = std::stod(v); }
@@ -918,6 +921,7 @@ int main(int argc, char **argv) {
         if (o.gcmax > 0) { gc.feas_c_max = o.gcmax; }
         gc.protect = o.fprot != 0;
         gc.dive = o.fdive != 0;
+        if (o.dhf >= 0) { gc.dive_height_factor = o.dhf; }
         gc.floor_margin = cfg.gains.fault_speed_margin;
         if (o.dfwd >= 0) { gc.dive_fwd = o.dfwd; }
         if (o.ddown >= 0) { gc.dive_down = o.ddown; }
@@ -1225,11 +1229,13 @@ int main(int argc, char **argv) {
             G.setAirspeedBand(B.band().floor(), B.band().ceiling());
             G.setAirspeed(o.fyield ? B.airspeed() : -1.0);
             G.setVehicleVelocity(d.v);
+            if (o.havail >= 0 && !std::isnan(z_fault)) { G.setHeightAboveGround(o.havail - (z_fault - P.p.z())); }
         }
         if (o.fgov && o.law != 1 && C.faultMapReady()) {
             G.setAirspeedBand(C.faultAirspeedFloor(), C.faultAirspeedCeiling());
             G.setAirspeed(o.fyield ? C.diagnostics().v_air_b.norm() : -1.0);
             G.setVehicleVelocity(d.v);
+            if (o.havail >= 0 && !std::isnan(z_fault)) { G.setHeightAboveGround(o.havail - (z_fault - P.p.z())); }
         }
         G.setInfeasibleAccel((o.law == 1 ? Vec3::Zero() : Vec3(C.diagnostics().F_infeasible_W)) / cfg.model.mass);
         const RefPoint r = G.step(traj, t, dt_ctl, d.p, windEst());

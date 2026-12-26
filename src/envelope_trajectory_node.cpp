@@ -48,7 +48,7 @@ public:
             gc.dive_alpha = declare_parameter<double>("gov_dive_alpha_deg", gc.dive_alpha * 180.0 / M_PI) * M_PI / 180.0;
             gc.dive_speed = declare_parameter<double>("gov_dive_speed", gc.dive_speed);
             gc.dive_rate = declare_parameter<double>("gov_dive_rate", gc.dive_rate);
-            gc.dive_min_height = declare_parameter<double>("gov_dive_min_height", gc.dive_min_height);
+            gc.dive_height_factor = declare_parameter<double>("gov_dive_height_factor", gc.dive_height_factor);
             gov_.configure(gc);
         }
         const auto qp = rmw_qos_profile_sensor_data;
