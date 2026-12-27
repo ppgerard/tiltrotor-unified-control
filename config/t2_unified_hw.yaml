@@ -96,9 +96,10 @@ unified_controller:
     # Rotor speed <-> normalised motor command, linear between ec_min and ec_max [rad/s]. Two measurements of the 12 Sep flights:
     # hover at a command of 0.61 (= 699 rad/s, the model's hover speed) and a thrust that changes there by a relative s = 2.3 per
     # unit of command (1.9 to 2.7; roll, pitch and heave of 271 s in Position mode): ec_max - ec_min = s 699 / 2. The simulator's
-    # 10 to 1139 is s = 3.2. [BENCH] after any change of motors, ESCs or PWM range: tools/t2_bench/motor_slope_bag.py.
-    ec_min: 209.0
-    ec_max: 1013.0
+    # 10 to 1139 is s = 3.2. The file takes the LOW end, 1.9: with eff_theta 1.3 the gain k of the inner loop is then 0.77 to 1.09
+    # over the measured range. In SITL (26 Dec) landings diverge under k = 0.5; with s = 3.2 in the file, 4 of 6 failed. [BENCH] after any change of motors, ESCs or PWM range: tools/t2_bench/motor_slope_bag.py.
+    ec_min: 294.0
+    ec_max: 958.0
 
     # ---- engagement and lost inputs (offboard is entered in flight on the real T2) ----
     air_engage: true               # hover thrust and observers on at once when PX4 reports the vehicle flying
