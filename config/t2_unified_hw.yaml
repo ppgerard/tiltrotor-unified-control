@@ -103,7 +103,7 @@ unified_controller:
     air_engage: true               # hover thrust and observers on at once when PX4 reports the vehicle flying
     engage_blend_s: 2.0            # from the aircraft's own state to the reference: no step at the switch
     engage_from_px4: false         # start from the commands PX4 was hovering with: no gain in SITL (26 Dec)
-    touchdown_stop_ratio: 0.5      # a contact ends the landing only if it also halves the descent speed
+    touchdown_stop_ratio: 0.5      # a contact ends the landing only if it stops a descent under way, below half the reference's speed
     idle_leave_from_touch: true
     engage_warm_start: true        # start leaning into the wind as PX4 was, not level
     stale_timeout_ms: 250.0        # [BENCH] above the longest gap of the link (163 ms in the 12 Sep flights)

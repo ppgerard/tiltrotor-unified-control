@@ -262,8 +262,8 @@ public:
         // Start from the actuator commands PX4 was holding the hover with (their mean of the last instants), not from the model's
         // hover: the real trim (CG, unequal motors) is then right from the first cycle. Needs engage_warm_start.
         engage_from_px4_ = declare_parameter<bool>("engage_from_px4", false);
-        // A detected contact ends the landing only if the ground also slows the descent: the vertical speed must be under this
-        // share of the reference's. SITL, 26 Dec: "contact" 0.25 m above the pad while leaning 18 deg in the gusts, rotors to idle,
+        // A detected contact ends the landing only if it stops a descent under way (DescentStop, output_guard.h): the vertical speed
+        // was over this share of the reference's in the last half second and is now under it. SITL, 26 Dec: "contact" 0.25 m above the pad while leaning 18 deg in the gusts, rotors to idle,
         // drop at 1.7 m/s. 0: any contact, as before.
         touchdown_stop_ratio_ = declare_parameter<double>("touchdown_stop_ratio", 0.0);
         // After a touchdown the reference must climb above the height where it was declared, not above the body, which may still
@@ -714,6 +714,7 @@ private:
         }
         guard_.reset(controller_.actuatorState());
         blend_.start(p_, v_, psi_r_, engage_blend_s_);
+        descent_.reset();
         if (engage_warm_ && spf_cycles_ >= 100) { controller_.warmStart(spf_hover_, trimmed); }
         landed_ = false;
         airborne_ = true;
@@ -868,7 +869,7 @@ private:
             const bool impact = down && a_z_lp_ > 5.0;
             // Contact on a descending reference: the pad is holding part of the aircraft, so the landing is
             // finished; flying on would mean fighting the contact.
-            const bool slowed = touchdown_stop_ratio_ <= 0.0 || v_.z() > touchdown_stop_ratio_ * v_r_.z();
+            const bool slowed = descent_.update(v_.z(), v_r_.z(), touchdown_stop_ratio_, dt);
             const bool contact = controller_.contact() && slowed && v_r_.z() < -0.1 && p_.z() - z_engage_ < 0.5;
             const bool settled = down && std::abs(a_z_lp_) < 1.0 && v_.norm() < 0.25;
             touchdown_timer_ = settled ? touchdown_timer_ + dt : 0.0;
@@ -1262,6 +1263,7 @@ private:
     bool touchdown_idle_ = true, takeoff_idle_ = true, landed_ = false;
     bool air_engage_ = false, px4_flying_ = false;
     double land_stamp_ = -1.0, odom_stamp_ = 0.0, accel_stamp_ = 0.0, ref_stamp_ = 0.0;
+    unified::DescentStop descent_;
     double engage_blend_s_ = 0.0, touchdown_stop_ratio_ = 0.0;
     bool engage_warm_ = false, engage_from_px4_ = false, idle_leave_from_touch_ = false;
     unified::HoverCommands px4_cmd_;

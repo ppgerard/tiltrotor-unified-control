@@ -91,6 +91,19 @@ int main() {
         check(!h.fresh(0.62), "PX4 commands: not used after a motor without a value");
     }
 
+    {
+        unified::DescentStop d;
+        bool any = false;
+        for (int i = 0; i < 30; ++i) { any = any || d.update(0.0, -0.56, 0.5, 0.01); }
+        check(!any, "contact: refused while the body has not started down (handover close to the ground)");
+        for (int i = 0; i < 100; ++i) { any = any || d.update(-0.55, -0.6, 0.5, 0.01); }
+        check(!any, "contact: refused while the body follows the descent");
+        check(d.update(-0.2, -0.6, 0.5, 0.01), "contact: accepted when the descent is stopped");
+        for (int i = 0; i < 60; ++i) { d.update(0.0, -0.6, 0.5, 0.01); }
+        check(!d.update(0.0, -0.6, 0.5, 0.01), "contact: a descent of long ago does not count");
+        d.reset(); check(!d.update(0.0, -0.6, 0.5, 0.01) && d.update(0.0, -0.6, 0.0, 0.01), "contact: any one counts with ratio 0 (default)");
+    }
+
     unified::ReferenceCoast c, c0;
     double x = 0.0, x0 = 0.0;
     for (int i = 1; i <= 30; ++i) { x += 16.0 * c.advance(0.01 * i, 0.01, 0.05); x0 += 16.0 * c0.advance(0.01 * i, 0.01, 0.0); }

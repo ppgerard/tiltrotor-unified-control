@@ -3,6 +3,7 @@
 
 // Last checks between the control law, the link and the actuators (ROS-free, test/output_guard_test.cpp).
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <stdexcept>
@@ -102,6 +103,23 @@ public:
 private:
     Vec3 p0_ = Vec3::Zero(), v0_ = Vec3::Zero();
     double psi0_ = 0.0, T_ = 0.0, t_ = 0.0;
+};
+
+// A contact ends the landing only if it stops a descent that was under way: in the last half second the body went down at `ratio`
+// of the reference's speed or more, and now it does not. Slower than the reference is not enough: just after a handover close to
+// the ground the reference already descends and the body does not yet, and the rotors went to idle 0.29 m up (SITL, 26 Dec).
+// ratio <= 0: any contact counts.
+class DescentStop {
+public:
+    void reset() { down_ = 0.0; }
+    bool update(double vz, double vz_ref, double ratio, double dt) {
+        down_ = std::max(-vz, down_ * std::exp(-dt / 0.5));
+        const double half = -ratio * vz_ref;
+        return ratio <= 0.0 || (down_ >= half && -vz < half);
+    }
+
+private:
+    double down_ = 0.0;   // [m/s] largest recent descent speed, forgotten over 0.5 s
 };
 
 // The mean of the commands the autopilot holds the hover with, over the last 0.2 s or so (100 Hz messages). A channel it does not
