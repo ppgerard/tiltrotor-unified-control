@@ -259,6 +259,16 @@ public:
         // the force observer started from the specific force of the hover before it (warmStart). 0, false: off.
         engage_blend_s_ = declare_parameter<double>("engage_blend_s", 0.0);
         engage_warm_ = declare_parameter<bool>("engage_warm_start", false);
+        // Start from the actuator commands PX4 was holding the hover with (their mean of the last instants), not from the model's
+        // hover: the real trim (CG, unequal motors) is then right from the first cycle. Needs engage_warm_start.
+        engage_from_px4_ = declare_parameter<bool>("engage_from_px4", false);
+        // A detected contact ends the landing only if the ground also slows the descent: the vertical speed must be under this
+        // share of the reference's. SITL, 26 Dec: "contact" 0.25 m above the pad while leaning 18 deg in the gusts, rotors to idle,
+        // drop at 1.7 m/s. 0: any contact, as before.
+        touchdown_stop_ratio_ = declare_parameter<double>("touchdown_stop_ratio", 0.0);
+        // After a touchdown the reference must climb above the height where it was declared, not above the body, which may still
+        // be dropping: else the rotors start again on the ground and the aircraft slides (same flight, 44 cm).
+        idle_leave_from_touch_ = declare_parameter<bool>("idle_leave_from_touch", false);
         // Odometry older than this: stop commanding, so that PX4's offboard-loss failsafe takes over. A reference
         // older than this: brake it to a hold. A stale IMU sample is not used. 0: no guard.
         stale_timeout_ = 1e-3 * declare_parameter<double>("stale_timeout_ms", 0.0);
@@ -488,6 +498,12 @@ public:
             std::bind(&UnifiedControllerNode::onAngularVelocity, this, _1));
         rng_sub_ = create_subscription<px4_msgs::msg::DistanceSensor>(
             "/fmu/out/distance_sensor", qos, std::bind(&UnifiedControllerNode::onRange, this, _1));
+        if (engage_from_px4_) {   // while this law flies these topics echo its own commands: not read
+            px4_motors_sub_ = create_subscription<px4_msgs::msg::ActuatorMotors>("/fmu/out/actuator_motors", qos,
+                [this](const px4_msgs::msg::ActuatorMotors::SharedPtr m) { if (!active_) { px4_cmd_.onMotors(m->control.data(), now().seconds()); } });
+            px4_servos_sub_ = create_subscription<px4_msgs::msg::ActuatorServos>("/fmu/out/actuator_servos", qos,
+                [this](const px4_msgs::msg::ActuatorServos::SharedPtr m) { if (!active_) { px4_cmd_.onServos(m->control.data(), now().seconds()); } });
+        }
         traj_sub_ = create_subscription<trajectory_msgs::msg::MultiDOFJointTrajectoryPoint>(
             traj_topic_, 10, std::bind(&UnifiedControllerNode::onTrajectory, this, _1));
         if (!inject_.empty()) {   // fault injection times on the scenario clock when the trajectory node gives it
@@ -684,11 +700,21 @@ private:
         // The engagement height is not the ground: touchdown and contact use the rangefinder's ground level, and stay
         // off if it never saw the ground.
         z_engage_ = std::isfinite(ground_height_.z_ground) ? ground_height_.z_ground : -1e3;
-        controller_.reset();   // hover thrust, nacelles up
-        baseline_.reset();
+        const bool trimmed = engage_from_px4_ && engage_warm_ && spf_cycles_ >= 100 && px4_cmd_.fresh(now().seconds());
+        if (trimmed) {
+            const unified::Act x0 = fromPx4();
+            controller_.reset(x0);
+            baseline_.reset(x0);
+            RCLCPP_INFO(get_logger(), "Start from PX4's commands: rotors %.0f %.0f %.0f rad/s, tilts %.1f %.1f deg.", x0(0), x0(1), x0(2),
+                        x0(unified::CHI0) * 180.0 / M_PI, x0(unified::CHI1) * 180.0 / M_PI);
+        } else {
+            if (engage_from_px4_) { RCLCPP_WARN(get_logger(), "No recent actuator commands from PX4: start from the model's hover."); }
+            controller_.reset();   // hover thrust, nacelles up
+            baseline_.reset();
+        }
         guard_.reset(controller_.actuatorState());
         blend_.start(p_, v_, psi_r_, engage_blend_s_);
-        if (engage_warm_ && spf_cycles_ >= 100) { controller_.warmStart(spf_hover_); }
+        if (engage_warm_ && spf_cycles_ >= 100) { controller_.warmStart(spf_hover_, trimmed); }
         landed_ = false;
         airborne_ = true;
         if (t_airborne_ < 0.0) { t_airborne_ = now().seconds(); }
@@ -842,7 +868,8 @@ private:
             const bool impact = down && a_z_lp_ > 5.0;
             // Contact on a descending reference: the pad is holding part of the aircraft, so the landing is
             // finished; flying on would mean fighting the contact.
-            const bool contact = controller_.contact() && v_r_.z() < -0.1 && p_.z() - z_engage_ < 0.5;
+            const bool slowed = touchdown_stop_ratio_ <= 0.0 || v_.z() > touchdown_stop_ratio_ * v_r_.z();
+            const bool contact = controller_.contact() && slowed && v_r_.z() < -0.1 && p_.z() - z_engage_ < 0.5;
             const bool settled = down && std::abs(a_z_lp_) < 1.0 && v_.norm() < 0.25;
             touchdown_timer_ = settled ? touchdown_timer_ + dt : 0.0;
             if (impact || contact || touchdown_timer_ >= touchdown_hold_) {
@@ -858,7 +885,8 @@ private:
             // Leave idle when the reference climbs: either its position is above the body or it
             // commands a climb rate. The landing guidance re-anchors its Phase 1 position reference
             // to the vehicle every cycle, so there only the velocity says the climb has started.
-            if (p_r_.z() > p_.z() + 0.1 || v_r_.z() > 0.2) {
+            const double z_idle = idle_leave_from_touch_ ? std::max(p_.z(), z_engage_) : p_.z();
+            if (p_r_.z() > z_idle + 0.1 || v_r_.z() > 0.2) {
                 landed_ = false;
                 RCLCPP_INFO(get_logger(), "Reference above the body: leaving idle.");
             } else {
@@ -1048,6 +1076,21 @@ private:
         return out;
     }
 
+    // PX4's own commands before the engagement, as this law's actuators: the inverse of publishActuators().
+    unified::Act fromPx4() const {
+        unified::Act x = unified::Act::Zero();
+        for (int i = 0; i < 3; ++i) { x(i) = ec_min_ + (ec_max_ - ec_min_) * px4_cmd_.motors[i]; }
+        auto surf = [&](int idx, double travel, double sign) { return idx < 0 ? 0.0 : sign * px4_cmd_.servos[idx] * travel * M_PI / 180.0; };
+        auto tilt = [&](int idx, double lo, double hi, double sign) { return (lo + 0.5 * (sign * px4_cmd_.servos[idx] + 1.0) * (hi - lo)) * M_PI / 180.0; };
+        x(unified::AIL_L) = surf(idx_ail_l_, travel_ail_, sign_ail_);
+        x(unified::AIL_R) = surf(idx_ail_r_, travel_ail_, sign_ail_);
+        x(unified::ELEV) = surf(idx_elev_, travel_elev_, sign_elev_);
+        x(unified::RUD) = surf(idx_rud_, travel_rud_, sign_rud_);
+        x(unified::CHI0) = tilt(idx_tilt0_, tilt0_min_, tilt0_max_, sign_tilt0_);
+        x(unified::CHI1) = tilt(idx_tilt1_, tilt1_min_, tilt1_max_, sign_tilt1_);
+        return x;
+    }
+
     void publishActuators(const unified::Act &u_ctl) {
         using unified::ActIdx;
         const unified::Act u = injected(guarded(u_ctl));
@@ -1219,8 +1262,11 @@ private:
     bool touchdown_idle_ = true, takeoff_idle_ = true, landed_ = false;
     bool air_engage_ = false, px4_flying_ = false;
     double land_stamp_ = -1.0, odom_stamp_ = 0.0, accel_stamp_ = 0.0, ref_stamp_ = 0.0;
-    double engage_blend_s_ = 0.0;
-    bool engage_warm_ = false;
+    double engage_blend_s_ = 0.0, touchdown_stop_ratio_ = 0.0;
+    bool engage_warm_ = false, engage_from_px4_ = false, idle_leave_from_touch_ = false;
+    unified::HoverCommands px4_cmd_;
+    rclcpp::Subscription<px4_msgs::msg::ActuatorMotors>::SharedPtr px4_motors_sub_;
+    rclcpp::Subscription<px4_msgs::msg::ActuatorServos>::SharedPtr px4_servos_sub_;
     int spf_cycles_ = 0;
     Eigen::Vector3d spf_hover_ = Eigen::Vector3d::Zero();
     unified::EngageBlend blend_;

@@ -3,6 +3,7 @@
 
 // Last checks between the control law, the link and the actuators (ROS-free, test/output_guard_test.cpp).
 
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -101,6 +102,30 @@ public:
 private:
     Vec3 p0_ = Vec3::Zero(), v0_ = Vec3::Zero();
     double psi0_ = 0.0, T_ = 0.0, t_ = 0.0;
+};
+
+// The mean of the commands the autopilot holds the hover with, over the last 0.2 s or so (100 Hz messages). A channel it does not
+// drive (NaN) reads 0. Fresh: both messages received in the last 0.3 s, for at least 50 messages, and the motors finite.
+class HoverCommands {
+public:
+    std::array<double, 3> motors{};
+    std::array<double, 8> servos{};
+    void onMotors(const float *c, double t) { update(motors, c, n_m_, t_m_, t); }
+    void onServos(const float *c, double t) { update(servos, c, n_s_, t_s_, t); }
+    bool fresh(double t) const { return n_m_ >= 50 && n_s_ >= 50 && t - t_m_ < 0.3 && t - t_s_ < 0.3; }
+
+private:
+    template <size_t N> static void update(std::array<double, N> &lp, const float *c, int &n, double &last, double t) {
+        if (t - last > 0.3) { n = 0; }   // a hole: start again
+        if (N == 3 && !(std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2]))) { n = 0; return; }
+        for (size_t i = 0; i < N; ++i) {
+            const double x = std::isfinite(c[i]) ? static_cast<double>(c[i]) : 0.0;
+            lp[i] = n == 0 ? x : lp[i] + 0.05 * (x - lp[i]);
+        }
+        ++n; last = t;
+    }
+    int n_m_ = 0, n_s_ = 0;
+    double t_m_ = -1.0, t_s_ = -1.0;
 };
 
 // Servo indices: every one inside the message and used once. A surface may be absent (-1), a tilt servo may not.

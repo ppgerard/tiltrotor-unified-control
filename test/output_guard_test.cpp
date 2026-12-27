@@ -1,4 +1,4 @@
-// CommandGuard, TakeoverLatch, judge, EngageBlend and checkServoIndices (output_guard.h).
+// CommandGuard, TakeoverLatch, judge, EngageBlend, HoverCommands and checkServoIndices (output_guard.h).
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -76,6 +76,19 @@ int main() {
         check(p == unified::Vec3(0, 0, 5) && v.norm() == 0.0 && psi == -3.0 && !b.running(), "blend: then the reference exactly as given");
         p = unified::Vec3(0, 0, 5); b0.apply(p, v, a, psi, 0.01);
         check(p == unified::Vec3(0, 0, 5) && !b0.running(), "blend: off by default");
+    }
+
+    {
+        unified::HoverCommands h;
+        const float nan = std::nanf("1"), m[3] = {0.59f, 0.60f, 0.63f}, bad[3] = {0.59f, nan, 0.63f};
+        const float s[8] = {0.1f, nan, 0.0f, 0.0f, -0.86f, -0.84f, nan, nan};
+        for (int i = 0; i < 49; ++i) { h.onMotors(m, 0.01 * i); h.onServos(s, 0.01 * i); }
+        check(!h.fresh(0.49), "PX4 commands: not used before half a second of them");
+        for (int i = 49; i < 60; ++i) { h.onMotors(m, 0.01 * i); h.onServos(s, 0.01 * i); }
+        check(h.fresh(0.6) && !h.fresh(0.95), "PX4 commands: used while recent only");
+        check(std::abs(h.motors[2] - 0.63) < 1e-6 && std::abs(h.servos[4] + 0.86) < 1e-6 && h.servos[1] == 0.0, "PX4 commands: the values, 0 for an absent channel");
+        h.onMotors(bad, 0.61);
+        check(!h.fresh(0.62), "PX4 commands: not used after a motor without a value");
     }
 
     unified::ReferenceCoast c, c0;

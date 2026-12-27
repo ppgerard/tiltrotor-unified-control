@@ -104,6 +104,9 @@ unified_controller:
     # ---- engagement and lost inputs (offboard is entered in flight on the real T2) ----
     air_engage: true               # hover thrust and observers on at once when PX4 reports the vehicle flying
     engage_blend_s: 2.0            # from the aircraft's own state to the reference: no step at the switch
+    engage_from_px4: true          # from the commands PX4 was hovering with
+    touchdown_stop_ratio: 0.5      # a contact ends the landing only if it also halves the descent speed
+    idle_leave_from_touch: true
     engage_warm_start: true        # start leaning into the wind as PX4 was, not level
     stale_timeout_ms: 250.0        # [BENCH] above the longest gap of the link (163 ms in the 12 Sep flights)
     late_hold_ms: 60.0             # hold the last command from here: the law must not run on a frozen measurement
