@@ -31,11 +31,9 @@ unified_controller:
     wing_pitch_bw: 1.3
     # ---- inner loop: incremental cancellation, no bound on the estimate ----
     indi_classical: true
-    # Increment gain k = (true / modelled effectiveness) / eff_theta. The Gazebo campaign flies 1.0 on a
-    # plant whose rotor lag matches the model. On the REAL T2 nothing is identified yet (thrust
-    # coefficient, inertia, rotor lag 25-56 ms against the model's 36/72): start at 1.3 (5 dB worst-case
-    # gain margin over e in [0.68, 1.44] even with rotors 3x faster than modelled; offline cost +11 %
-    # path error). Lower it toward 1.0 only after block A shows no pitch/roll oscillation.
+    # Increment gain k = (true / modelled effectiveness) / eff_theta. With the motor map below, k = 0.77 to 1.09 on
+    # the slopes measured on the T2 on 12 Sep. In SITL (26 Dec, the serial link of 12 Sep) landings diverge under 0.5 and
+    # from 2.2, and are clean from 0.59 to 1.69: 1.3 sits in the middle. 1.0 lost 3 of 4 strong aircraft.
     eff_theta: 1.3
     # Ground contact is recognised, not cancelled. [BENCH] the hull box in BODY axes (centre, size): the
     # lowest points that can touch (skids, wingtips, tail). The defaults are the simulator's collision
@@ -97,14 +95,14 @@ unified_controller:
     # hover at a command of 0.61 (= 699 rad/s, the model's hover speed) and a thrust that changes there by a relative s = 2.3 per
     # unit of command (1.9 to 2.7; roll, pitch and heave of 271 s in Position mode): ec_max - ec_min = s 699 / 2. The simulator's
     # 10 to 1139 is s = 3.2. The file takes the LOW end, 1.9: with eff_theta 1.3 the gain k of the inner loop is then 0.77 to 1.09
-    # over the measured range. In SITL (26 Dec) landings diverge under k = 0.5; with s = 3.2 in the file, 4 of 6 failed. [BENCH] after any change of motors, ESCs or PWM range: tools/t2_bench/motor_slope_bag.py.
+    # over the measured range (see eff_theta). In SITL (26 Dec), with s = 3.2 in the file, 4 of 6 failed. [BENCH] after any change of motors, ESCs or PWM range: tools/t2_bench/motor_slope_bag.py.
     ec_min: 294.0
     ec_max: 958.0
 
     # ---- engagement and lost inputs (offboard is entered in flight on the real T2) ----
     air_engage: true               # hover thrust and observers on at once when PX4 reports the vehicle flying
     engage_blend_s: 2.0            # from the aircraft's own state to the reference: no step at the switch
-    engage_from_px4: true          # from the commands PX4 was hovering with
+    engage_from_px4: false         # start from the commands PX4 was hovering with: no gain in SITL (26 Dec)
     touchdown_stop_ratio: 0.5      # a contact ends the landing only if it also halves the descent speed
     idle_leave_from_touch: true
     engage_warm_start: true        # start leaning into the wind as PX4 was, not level
