@@ -28,6 +28,7 @@ cross the conversion corridor.
 """
 
 import os
+from datetime import datetime
 
 from ament_index_python.packages import get_package_share_directory
 
@@ -53,6 +54,8 @@ def generate_launch_description():
     landing_share = get_package_share_directory('tiltrotor_stsmc_landing')
     guidance = [os.path.join(landing_share, 'config', 'exp', f) for f in ('t2_hw_param.yaml', 'exp_params.yaml')]
     camera_launch = os.path.join(get_package_share_directory('apriltag_ros'), 'launch', 'camera_36h11.launch.yml')
+
+    stamp = datetime.now().strftime('_%Y%m%d_%H%M%S')   # ros2 bag refuses an existing folder: without it only the first flight is recorded
 
     scenario = LaunchConfiguration('scenario')
     controller = LaunchConfiguration('controller')
@@ -113,10 +116,10 @@ def generate_launch_description():
                                      'topics_names.status_topic': status_topic}], output='screen', condition=landing),
         ExecuteProcess(
             cmd=['ros2', 'bag', 'record', '--regex', '/landing/.*|/apriltag/detections|/fmu/out/distance_sensor|'
-                 '/fmu/out/vehicle_local_position.*|/fmu/out/vehicle_land_detected', '-o', 'unified_landing_guidance'],
+                 '/fmu/out/vehicle_local_position.*|/fmu/out/vehicle_land_detected', '-o', 'unified_landing_guidance' + stamp],
             output='screen', condition=IfCondition(PythonExpression(is_landing + [" and '", record, "' == 'true'"]))),
         ExecuteProcess(
-            cmd=['ros2', 'bag', 'record', '-o', ['unified_', scenario, '_', controller],
+            cmd=['ros2', 'bag', 'record', '-o', ['unified_', scenario, '_', controller, stamp],
                  '/unified/diag', '/unified/reference_info', '/command/trajectory',
                  '/fmu/out/vehicle_odometry', '/fmu/out/sensor_combined', '/fmu/out/vehicle_angular_velocity',
                  '/fmu/in/actuator_motors', '/fmu/in/actuator_servos',
