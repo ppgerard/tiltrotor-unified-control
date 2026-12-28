@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.8)
 project(tiltrotor_unified_control)
 
+# Optimised unless asked otherwise: without it one control cycle takes about 30 times longer (5 to 14 ms on a laptop) and the 100 Hz loop is lost.
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
