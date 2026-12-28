@@ -32,6 +32,7 @@
 //
 // Frames: NED, FRD. ROS-free, header-only.
 
+#include "tiltrotor_unified_control/common/wrap_angle.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -313,7 +314,7 @@ public:
     }
 
 private:
-    static double wrap(double a) { while (a > M_PI) a -= 2 * M_PI; while (a < -M_PI) a += 2 * M_PI; return a; }
+    static double wrap(double a) { return unified::wrapAngle(a); }
     double thrustMax(double Va) const {
         if (!fault_) { return kRot * m_.kT0 * kFactor(m_, Va) * m_.hi(OM) * m_.hi(OM); }   // the nominal form, bit-exact
         double s = 0.0;

@@ -30,6 +30,7 @@
 // gain retuned for this airframe (by the same automated search as the unified
 // controller's). ROS-free, header-only.
 
+#include "tiltrotor_unified_control/common/wrap_angle.h"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -569,7 +570,7 @@ private:
         out(kNumAct) = phi_c; out(kNumAct + 1) = th_c;
         return out;
     }
-    static double wrap(double a) { while (a > M_PI) a -= 2 * M_PI; while (a < -M_PI) a += 2 * M_PI; return a; }
+    static double wrap(double a) { return unified::wrapAngle(a); }
     static double over(double x) { return x > 0.0 ? x : 0.0; }
     // Rotor thrust of a candidate solution, body x-z [N] (what the headroom constrains).
     Eigen::Vector2d propulsive(const VecZ &z, const Vec3 &v_air_W, double psi) const {

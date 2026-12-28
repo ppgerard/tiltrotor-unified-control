@@ -14,6 +14,7 @@
 // whenever it moves faster than 1 m/s. Precomputed at 200 Hz, looked up with
 // linear interpolation. ROS-free; the simulator and the ROS node share it.
 
+#include "tiltrotor_unified_control/common/wrap_angle.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -113,9 +114,7 @@ public:
         r.p += a * (b.p - r.p);
         r.v += a * (b.v - r.v);
         r.a += a * (b.a - r.a);
-        double d = b.psi - r.psi;
-        while (d > M_PI) { d -= 2 * M_PI; }
-        while (d < -M_PI) { d += 2 * M_PI; }
+        const double d = wrapAngle(b.psi - r.psi);
         r.psi += a * d;
         return r;
     }

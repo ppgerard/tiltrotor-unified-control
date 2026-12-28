@@ -39,6 +39,7 @@
 // previous cycle, a few iterations per cycle, with numerical Jacobians of the
 // vehicle model. ROS-free, header-only.
 
+#include "tiltrotor_unified_control/common/wrap_angle.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -536,11 +537,7 @@ private:
         }
     }
 
-    static double wrap(double a) {
-        while (a > M_PI) { a -= 2.0 * M_PI; }
-        while (a < -M_PI) { a += 2.0 * M_PI; }
-        return a;
-    }
+    static double wrap(double a) { return wrapAngle(a); }
     static double over(double x) { return x > 0.0 ? x : 0.0; }
 
     // Yaw from the heading terms only (decoupled): reference heading, sideslip and

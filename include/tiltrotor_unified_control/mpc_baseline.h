@@ -36,6 +36,7 @@
 //
 // Frames: ENU world, FLU body (the T2 model's). ROS-free, header-only.
 
+#include "tiltrotor_unified_control/common/wrap_angle.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -243,7 +244,7 @@ public:
     }
 
 private:
-    static double wrap(double a) { while (a > M_PI) a -= 2 * M_PI; while (a < -M_PI) a += 2 * M_PI; return a; }
+    static double wrap(double a) { return unified::wrapAngle(a); }
     static Mat3 rot(double ph, double th, double ps) {
         return (Eigen::AngleAxisd(ps, Vec3::UnitZ()) * Eigen::AngleAxisd(th, Vec3::UnitY()) *
                 Eigen::AngleAxisd(ph, Vec3::UnitX())).toRotationMatrix();

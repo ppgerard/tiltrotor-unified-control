@@ -16,6 +16,7 @@
 //
 // ROS-free, header-only, allocation-free per call.
 
+#include "tiltrotor_unified_control/common/wrap_angle.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -156,9 +157,7 @@ inline Vec3 surfaceForce(const Surface &s, const Vec3 &v_b, double d_alpha, doub
     const Vec3 vLD = v_b - v_b.dot(span) * span;
     const double speed = vLD.norm();
     if (speed < 1e-6) { return Vec3::Zero(); }
-    double alpha = std::atan2(-vLD.dot(s.up), vLD.dot(s.fwd)) + s.a0 + d_alpha;
-    while (alpha > M_PI) { alpha -= 2.0 * M_PI; }
-    while (alpha < -M_PI) { alpha += 2.0 * M_PI; }
+    const double alpha = wrapAngle(std::atan2(-vLD.dot(s.up), vLD.dot(s.fwd)) + s.a0 + d_alpha);
     const double eN = std::exp(-M * (alpha - s.alpha_stall));
     const double eP = std::exp(M * (alpha + s.alpha_stall));
     const double sigma = (1.0 + eN + eP) / ((1.0 + eN) * (1.0 + eP));

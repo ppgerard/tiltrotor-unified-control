@@ -23,6 +23,7 @@
 //
 // Frames: NED, FRD. ROS-free, header-only.
 
+#include "tiltrotor_unified_control/common/wrap_angle.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -364,7 +365,7 @@ private:
         }
         return z;
     }
-    static double wrap(double a) { while (a > M_PI) a -= 2 * M_PI; while (a < -M_PI) a += 2 * M_PI; return a; }
+    static double wrap(double a) { return unified::wrapAngle(a); }
     // Model accelerations (Eq. 43) at z: linear in NED with the force rotated by the virtual attitude, angular in
     // body axes at the current rates; the aerodynamics at Va (pitot), beta (vane) and alpha = theta - gamma (Eq. 19)
     // with theta the VIRTUAL pitch, as in their allocation.

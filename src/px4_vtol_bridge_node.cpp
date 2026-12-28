@@ -30,6 +30,8 @@
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <trajectory_msgs/msg/multi_dof_joint_trajectory_point.hpp>
 
+#include "tiltrotor_unified_control/common/wrap_angle.h"
+
 using namespace std::chrono_literals;
 
 namespace {
@@ -37,7 +39,6 @@ namespace {
 // ENU <-> NED for vectors (x_ned = y_enu, y_ned = x_enu, z_ned = -z_enu).
 Eigen::Vector3d enuToNed(const Eigen::Vector3d &v) { return Eigen::Vector3d(v.y(), v.x(), -v.z()); }
 Eigen::Vector3d nedToEnu(const Eigen::Vector3d &v) { return Eigen::Vector3d(v.y(), v.x(), -v.z()); }
-double wrapPi(double a) { while (a > M_PI) { a -= 2 * M_PI; } while (a < -M_PI) { a += 2 * M_PI; } return a; }
 
 }  // namespace
 
@@ -135,7 +136,7 @@ private:
             sp.acceleration[i] = fw_ ? std::nanf("") : static_cast<float>(an(i));
             sp.jerk[i] = std::nanf("");
         }
-        sp.yaw = static_cast<float>(wrapPi(M_PI / 2.0 - psi_r_));
+        sp.yaw = static_cast<float>(unified::wrapAngle(M_PI / 2.0 - psi_r_));
         sp.yawspeed = std::nanf("");
         sp_pub_->publish(sp);
         publishDiag();
